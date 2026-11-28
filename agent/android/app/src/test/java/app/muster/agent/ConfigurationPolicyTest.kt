@@ -232,6 +232,7 @@ class ConfigurationPolicyTest {
                 "wipe",
                 "reboot",
                 "wifi",
+                "private-dns",
             ),
             ConfigurationPolicy.MANAGED,
         )
@@ -257,6 +258,7 @@ class ConfigurationPolicyTest {
                 WipePolicy.FILE_NAME,
                 RebootPolicy.FILE_NAME,
                 WifiPolicy.FILE_NAME,
+                PrivateDnsPolicy.FILE_NAME,
             ),
             ConfigurationPolicy.MANAGED,
         )

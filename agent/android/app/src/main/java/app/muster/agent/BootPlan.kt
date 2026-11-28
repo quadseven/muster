@@ -86,6 +86,10 @@ object BootPlan {
         // the one most in need of it back, and the file arrived in the fetch
         // above, so this check-in both collects and applies it.
         "wifi" to { context: Context -> WifiSteward(context).reconcile() },
+        // RIGHT AFTER WIFI (muster#262): which resolver the device uses is part
+        // of reaching the network, and the restrictions after it hold the lock
+        // muster puts on the setting in the same mechanism.
+        "private-dns" to { context: Context -> PrivateDnsSteward(context).reconcile() },
         "restrictions" to { context: Context -> RestrictionSteward(context).reconcile() },
         // Set automatic OS update policy so the device does not wait for manual
         // taps in Settings (muster#191).

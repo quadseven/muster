@@ -243,6 +243,33 @@ network alone; muster never removes one. The configuration report names the
 SSID and security type and never the passphrase. Whether a handset rejoins is
 the live check on the issue.
 
+## The private-dns file (muster#262)
+
+`private-dns` names the DNS-over-TLS provider a device resolves through, with no
+provider app on the handset. It holds one instruction:
+
+    host dns.provider.example
+
+or `off`. `#` starts a comment and blank lines are ignored.
+
+**Any scope.** A hostname is not a credential, so `kith.private-dns`,
+`role-<name>.private-dns` and `<key_id>.private-dns` are all served, and the
+nearest one wins, as for telephony. The server does not parse it; the agent
+owns the vocabulary.
+
+**On the device.** `PrivateDnsSteward` runs right after wifi. With `host`, it
+sets Private DNS to that provider hostname as Device Owner and adds
+`DISALLOW_CONFIG_PRIVATE_DNS`, so the setting is locked in Settings. With `off`,
+it hands Private DNS back to automatic and lifts the lock muster set. An absent
+file, an empty one, or one the agent refuses changes nothing, the lock
+included: a typo never turns DNS off. Each check-in compares with the mode and
+host in force, so a setting changed on the device is put back.
+
+**The host is checked first.** Android asks the host for DNS over TLS before it
+switches. A host that does not answer leaves the setting as it was, and the
+configuration report says `private DNS was not set - host not serving DNS over
+TLS`. Otherwise the report names the mode, the host and whether it is locked.
+
 ## The telephony file
 
 `telephony` is a managed file like `restrictions` and `visible-apps`, and it

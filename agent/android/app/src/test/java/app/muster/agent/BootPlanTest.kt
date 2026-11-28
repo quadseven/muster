@@ -148,6 +148,15 @@ class BootPlanTest {
     }
 
     @Test
+    fun privateDnsIsReconciledRightAfterWifiAndBeforeRestrictions() {
+        // muster#262. The file arrives in the configuration step; the resolver
+        // is part of reaching the network, so it follows wifi.
+        assertTrue("private-dns must be run at boot, not merely implemented", names.contains("private-dns"))
+        assertTrue(names.indexOf("wifi") < names.indexOf("private-dns"))
+        assertTrue(names.indexOf("private-dns") < names.indexOf("restrictions"))
+    }
+
+    @Test
     fun appConfigurationIsReconciledAtBoot() {
         // The whole point of managed app configuration is that nobody has to
         // touch the phone. A steward that is written and never run leaves the
