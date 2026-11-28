@@ -18,7 +18,7 @@ class PrivateDnsPolicyTest {
 
     @Test
     fun commentsBlankLinesAndCaseAreIgnored() {
-        val text = "# the filtering resolver\n\nHOST   Dns.Example.COM   # trailing\n"
+        val text = "# the filtering resolver\n\nHOST   DNS.Provider.example   # trailing\n"
         assertEquals(PrivateDnsPolicy.Desired.Host("dns.provider.example"), read(text))
     }
 
