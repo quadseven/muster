@@ -34,7 +34,6 @@ from muster.api import State, create_app
 from muster.device_channel import _take_diagnostic_slot
 from muster.ca import Authority
 from muster.enroll import (
-    DEFAULT_CODE_TTL_S,
     DEFAULT_SCANNED_CODE_TTL_S,
     MAX_ATTEMPTS,
     Enrollment,
@@ -3200,28 +3199,10 @@ def test_multi_replica_mode_starts_when_shared_configuration_is_present(
     assert ready.json()["status"] == "ok"
 
 
-def test_rolling_restart_with_two_replicas_preserves_sign_in_refresh_and_check_ins(
-    monkeypatch, tmp_path, provider
-):
-    """muster#250: a rolling restart across two replicas sharing the flow key
-    and database store preserves administrator sign-in, rotating refresh-token
-    renewal across replicas, and enrolled device check-ins."""
+def _rotating_refresh_transport(provider):
+    """Simulate rotation and revoke the token family on reuse."""
     import httpx as httpx_lib
 
-    from muster import administrator
-    from muster import kith as kith_store
-    from muster.api import app_from_env
-
-    _ca_on_disk(tmp_path, monkeypatch)
-    _configure_sign_in(monkeypatch)
-    monkeypatch.setenv("MUSTER_ADMIN_SUBJECTS", provider.subject)
-    monkeypatch.setenv("MUSTER_OIDC_FLOW_KEY", Fernet.generate_key().decode())
-    monkeypatch.delenv("MUSTER_MULTI_REPLICA", raising=False)
-
-    shared_records = kith_store.MemoryRecords()
-    monkeypatch.setattr(kith_store, "records_from_env", lambda: shared_records)
-
-    # Rotating refresh provider with reuse detection.
     family_revoked = False
     active_refresh = "refresh-v1"
     used_refreshes: set[str] = set()
@@ -3234,9 +3215,7 @@ def test_rolling_restart_with_two_replicas_preserves_sign_in_refresh_and_check_i
             provider.jwks_fetches += 1
             return httpx_lib.Response(200, json=provider.jwks())
         if url.startswith(provider.config.token_url):
-            form = dict(
-                urllib.parse.parse_qsl(request.content.decode())
-            )
+            form = dict(urllib.parse.parse_qsl(request.content.decode()))
             provider.token_requests.append({"form": form})
             if form.get("grant_type") == "authorization_code":
                 return httpx_lib.Response(
@@ -3249,7 +3228,11 @@ def test_rolling_restart_with_two_replicas_preserves_sign_in_refresh_and_check_i
                 )
             presented = form.get("refresh_token", "")
             refresh_calls += 1
-            if family_revoked or presented in used_refreshes or presented != active_refresh:
+            if (
+                family_revoked
+                or presented in used_refreshes
+                or presented != active_refresh
+            ):
                 family_revoked = True
                 return httpx_lib.Response(400, json={"error": "invalid_grant"})
             used_refreshes.add(presented)
@@ -3264,7 +3247,48 @@ def test_rolling_restart_with_two_replicas_preserves_sign_in_refresh_and_check_i
             )
         raise AssertionError(f"unexpected URL {url}")
 
-    transport = httpx_lib.MockTransport(rotating_handler)
+    def assert_single_refresh():
+        assert not family_revoked
+        assert refresh_calls == 1
+
+    return httpx_lib.MockTransport(rotating_handler), assert_single_refresh
+
+
+def _present_device_for_restart(client):
+    code = client.post("/v1/enroll/codes", json={})
+    assert code.status_code == 201
+    csr_pem, device_key = _csr_pem(common_name="Pixel 6a")
+    presented = client.post(
+        "/v1/enroll/requests",
+        json={
+            "code": code.json()["code"],
+            "csr_pem": csr_pem,
+            "device_name": "Pixel 6a",
+        },
+    )
+    assert presented.status_code == 202
+    return device_key, presented.json()
+
+
+def test_rolling_restart_with_two_replicas_preserves_sign_in_refresh_and_check_ins(
+    monkeypatch, tmp_path, provider
+):
+    """muster#250: a rolling restart across two replicas sharing the flow key
+    and database store preserves administrator sign-in, rotating refresh-token
+    renewal across replicas, and enrolled device check-ins."""
+    from muster import administrator
+    from muster.api import app_from_env
+
+    _ca_on_disk(tmp_path, monkeypatch)
+    _configure_sign_in(monkeypatch)
+    monkeypatch.setenv("MUSTER_ADMIN_SUBJECTS", provider.subject)
+    monkeypatch.setenv("MUSTER_OIDC_FLOW_KEY", Fernet.generate_key().decode())
+    monkeypatch.delenv("MUSTER_MULTI_REPLICA", raising=False)
+
+    shared_records = kith_store.MemoryRecords()
+    monkeypatch.setattr(kith_store, "records_from_env", lambda: shared_records)
+
+    transport, assert_single_refresh = _rotating_refresh_transport(provider)
     clock = [dt.datetime.now(dt.timezone.utc).timestamp()]
     real_sign_in = administrator.SignIn
 
@@ -3296,36 +3320,18 @@ def test_rolling_restart_with_two_replicas_preserves_sign_in_refresh_and_check_i
     assert replica_2.get("/v1/session").json()["signed_in"] is True
 
     # 2. Enroll a device via replica 2, then bring up replacement replica 3.
-    device_key = ec.generate_private_key(ec.SECP256R1())
-    code_resp = replica_2.post("/v1/enroll/codes", json={})
-    assert code_resp.status_code == 201
-    csr = (
-        x509.CertificateSigningRequestBuilder()
-        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Pixel 6a")]))
-        .sign(device_key, hashes.SHA256())
-    )
-    presented = replica_2.post(
-        "/v1/enroll/requests",
-        json={
-            "code": code_resp.json()["code"],
-            "csr_pem": csr.public_bytes(serialization.Encoding.PEM).decode(),
-            "device_name": "Pixel 6a",
-        },
-    )
-    assert presented.status_code == 202
-    request_id = presented.json()["request_id"]
+    device_key, presented = _present_device_for_restart(replica_2)
+    request_id = presented["request_id"]
 
     # Replacement replica 3 comes up during rolling restart; vouches and device collects.
     replica_3 = TestClient(app_from_env(), base_url="https://enroll.muster.example")
     replica_3.cookies.update(replica_2.cookies)
     vouched = replica_3.post(
         f"/v1/enroll/requests/{request_id}/vouch",
-        json={"fingerprint": presented.json()["fingerprint"]},
+        json={"fingerprint": presented["fingerprint"]},
     )
     assert vouched.status_code == 200
-    collected = replica_2.get(f"/v1/enroll/requests/{request_id}/identity")
-    assert collected.status_code == 200
-    cert_pem = collected.json()["certificate_pem"].encode()
+    cert_pem = _collect_pem(replica_2, presented).encode()
 
     # Enrolled device check-ins succeed on both replica 2 and replica 3.
     assert _prove(replica_2, device_key, cert_pem).status_code == 200
@@ -3343,8 +3349,7 @@ def test_rolling_restart_with_two_replicas_preserves_sign_in_refresh_and_check_i
     res_3 = replica_3.get("/v1/session")
     assert res_2.status_code == 200 and res_2.json()["signed_in"] is True
     assert res_3.status_code == 200 and res_3.json()["signed_in"] is True
-    assert not family_revoked
-    assert refresh_calls == 1
+    assert_single_refresh()
 
     # Replica 2 now shuts down; replica 3 continues serving admin + device check-ins.
     replica_2.close()
