@@ -87,6 +87,9 @@ object ConfigurationPolicy {
         // WifiSteward. It holds a passphrase, so the server serves it at device
         // scope only, and nothing on this side prints it.
         "wifi",
+        // The Private DNS provider hostname (muster#262), read by
+        // PrivateDnsSteward. Not a credential, so any scope may carry it.
+        "private-dns",
     )
 
     /** How much of a name muster does not manage is worth putting in logcat. */

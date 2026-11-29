@@ -1104,3 +1104,22 @@ def test_wifi_network_has_no_unused_qr_projection():
     method claiming the QR and the policy file share one description was a
     promise nothing kept."""
     assert not hasattr(policy.WifiNetwork, "qr_fields")
+
+
+# ---- the Private DNS file (muster#262) ------------------------------------
+
+
+def test_private_dns_is_served_at_every_scope_and_the_nearest_wins(tmp_path):
+    """A hostname is not a credential: the kith, a role or one device may name
+    the resolver, and the device's own file beats its role's, which beats the
+    kith's, as for telephony."""
+    _shared(tmp_path, "private-dns").write_text("host kith.provider.example\n")
+    _role(tmp_path, "relay", "private-dns").write_text("host role.provider.example\n")
+    _own(tmp_path, A, "private-dns").write_text("off\n")
+    policies = policy.Policies(root=tmp_path)
+
+    assert policies.for_device(A, role="relay").files["private-dns"] == "off\n"
+    assert policies.for_device(B, role="relay").files["private-dns"] == "host role.provider.example\n"
+    assert policies.for_device(B).files["private-dns"] == "host kith.provider.example\n"
+    assert "private-dns" in policy.ROLE_FILES
+    assert "private-dns" in policy.SHARED_FILES

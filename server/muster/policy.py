@@ -149,6 +149,9 @@ MANAGED_FILES: tuple[str, ...] = (
     # The network this device must be able to join. Text like everything else
     # here; the credential travels only to the device it names (muster#195).
     WIFI_FILE,
+    # The Private DNS provider hostname (muster#262). The agent owns its
+    # vocabulary and refuses a file it cannot read, as with telephony.
+    "private-dns",
 )
 
 # The half of that vocabulary a device may inherit from the kith.
@@ -172,6 +175,9 @@ SHARED_FILES: tuple[str, ...] = (
     # none of which is a credential, and "every device carries the agent" is
     # the ordinary case rather than the exception.
     "install-apps",
+    # A hostname, not a credential: one resolver for a role or the whole kith
+    # is the ordinary case (muster#262).
+    "private-dns",
 )
 
 # The one managed file that merges across scopes instead of falling back per
