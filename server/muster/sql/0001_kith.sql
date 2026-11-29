@@ -300,3 +300,19 @@ CREATE TABLE IF NOT EXISTS ceremony_pending (
     shape           text NOT NULL,
     role            text NOT NULL DEFAULT ''
 );
+
+-- CROSS-REPLICA ADMINISTRATOR REFRESH COORDINATION (muster#250).
+--
+-- Two replicas receiving concurrent requests with the same expired session and
+-- rotating refresh token must not both spend the refresh token at the identity
+-- provider. Keyed on the SHA-256 hex digest of the presented refresh token so
+-- no plaintext refresh token ever reaches the database. `sealed_result` is
+-- Fernet-encrypted with the deployment's shared flow key (`MUSTER_OIDC_FLOW_KEY`)
+-- so the database never holds plaintext session or refresh tokens either.
+CREATE TABLE IF NOT EXISTS admin_renewal (
+    token_hash    text PRIMARY KEY,
+    owner         text NOT NULL,
+    leased_until  double precision NOT NULL,
+    completed_at  double precision,
+    sealed_result text
+);

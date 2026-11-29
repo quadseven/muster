@@ -2219,3 +2219,72 @@ def test_awaiting_collection_answers_the_newest_match_like_postgres():
 
     assert held is not None
     assert held.serial == "BBBB"
+
+
+# ---- shared administrator renewal coordination (muster#250) -----------------
+
+
+def test_memory_records_coordinates_renewal_claim_wait_complete_and_expiry():
+    records = MemoryRecords()
+
+    assert records.claim_renewal("hash-1", "owner-a", 100.0, 15.0, 30.0) == (
+        "claimed",
+        None,
+    )
+    assert records.claim_renewal("hash-1", "owner-b", 101.0, 15.0, 30.0) == (
+        "wait",
+        None,
+    )
+
+    records.complete_renewal("hash-1", "owner-a", "sealed-payload", 102.0)
+    assert records.claim_renewal("hash-1", "owner-b", 110.0, 15.0, 30.0) == (
+        "cached",
+        "sealed-payload",
+    )
+
+    # Past memory_s: a new owner can claim again.
+    assert records.claim_renewal("hash-1", "owner-c", 133.0, 15.0, 30.0) == (
+        "claimed",
+        None,
+    )
+    # Releasing lets another owner claim immediately.
+    records.release_renewal("hash-1", "owner-c")
+    assert records.claim_renewal("hash-1", "owner-d", 133.5, 15.0, 30.0) == (
+        "claimed",
+        None,
+    )
+    # Expired lease can be taken over even without explicit release.
+    assert records.claim_renewal("hash-1", "owner-e", 150.0, 15.0, 30.0) == (
+        "claimed",
+        None,
+    )
+
+
+def test_schema_declares_admin_renewal_table():
+    statements = "\n".join(
+        line
+        for line in kith_store.SCHEMA.read_text().splitlines()
+        if not line.lstrip().startswith("--")
+    )
+    assert "CREATE TABLE IF NOT EXISTS admin_renewal" in statements
+
+
+def test_postgres_records_renewal_sql_uses_admin_renewal_table():
+    connection = FakeConnection(rows=[("hash-1",)])
+    records = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: connection
+    )
+
+    status, sealed = records.claim_renewal("hash-1", "owner-a", 100.0, 15.0, 30.0)
+    assert (status, sealed) == ("claimed", None)
+    assert any("admin_renewal" in sql for sql, _ in connection.log)
+
+    records.complete_renewal("hash-1", "owner-a", "sealed-bytes", 101.0)
+    sql, params = connection.log[-1]
+    assert "UPDATE admin_renewal" in sql
+    assert params == (101.0, "sealed-bytes", "hash-1", "owner-a")
+
+    records.release_renewal("hash-1", "owner-a")
+    sql, params = connection.log[-1]
+    assert "DELETE FROM admin_renewal" in sql
+    assert params == ("hash-1", "owner-a")

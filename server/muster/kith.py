@@ -408,6 +408,9 @@ class MemoryRecords:
         # because claiming a code is check-and-spend and must be atomic.
         self._codes: dict[str, PairingCode] = {}
         self._pending: dict[str, Pending] = {}
+        # Cross-replica administrator refresh coordination (muster#250):
+        # token_hash -> (owner, leased_until, completed_at, sealed_result).
+        self._renewals: dict[str, tuple[str, float, float | None, str | None]] = {}
         # RLock, not Lock: `claim_code` holds it across a `find_code` lookup.
         self._ceremony_lock = threading.RLock()
         # Outstanding proof challenges (muster#274), by nonce, in the same
@@ -797,6 +800,60 @@ class MemoryRecords:
     def list_pending(self) -> list[Pending]:
         with self._ceremony_lock:
             return list(self._pending.values())
+
+    def claim_renewal(
+        self,
+        token_hash: str,
+        owner: str,
+        now: float,
+        lease_s: float,
+        memory_s: float,
+    ) -> tuple[str, str | None]:
+        """Coordinate one administrator refresh across replicas (muster#250).
+
+        Returns ("cached", sealed) when a recent completed renewal exists,
+        ("wait", None) when another owner holds an active lease, or
+        ("claimed", None) when this caller now owns the exchange lease.
+        """
+        with self._ceremony_lock:
+            existing = self._renewals.get(token_hash)
+            if existing is not None:
+                _, leased_until, completed_at, sealed_result = existing
+                if completed_at is not None and now - completed_at <= memory_s:
+                    return ("cached", sealed_result)
+                if completed_at is None and leased_until > now:
+                    return ("wait", None)
+            expired = [
+                key
+                for key, (_, leased_until, completed_at, _) in self._renewals.items()
+                if key != token_hash
+                and (
+                    (completed_at is not None and now - completed_at > memory_s)
+                    or (completed_at is None and leased_until <= now)
+                )
+            ]
+            for key in expired:
+                del self._renewals[key]
+            self._renewals[token_hash] = (owner, now + lease_s, None, None)
+            return ("claimed", None)
+
+    def complete_renewal(
+        self, token_hash: str, owner: str, sealed_result: str, now: float
+    ) -> None:
+        with self._ceremony_lock:
+            existing = self._renewals.get(token_hash)
+            if existing is not None and existing[0] == owner:
+                self._renewals[token_hash] = (owner, existing[1], now, sealed_result)
+
+    def release_renewal(self, token_hash: str, owner: str) -> None:
+        with self._ceremony_lock:
+            existing = self._renewals.get(token_hash)
+            if (
+                existing is not None
+                and existing[0] == owner
+                and existing[2] is None
+            ):
+                del self._renewals[token_hash]
 
 
 def _close_quietly(connection) -> None:
@@ -1616,6 +1673,85 @@ class PostgresRecords:
             return cursor.fetchall()
 
         return [_pending_from_row(row) for row in self._run(work)]
+
+    def claim_renewal(
+        self,
+        token_hash: str,
+        owner: str,
+        now: float,
+        lease_s: float,
+        memory_s: float,
+    ) -> tuple[str, str | None]:
+        """Atomically claim, reuse, or wait on an administrator refresh lease."""
+
+        def work(cursor):
+            lease_end = now + lease_s
+            for _ in range(2):
+                cursor.execute(
+                    "INSERT INTO admin_renewal"
+                    " (token_hash, owner, leased_until, completed_at, sealed_result)"
+                    " VALUES (%s, %s, %s, NULL, NULL)"
+                    " ON CONFLICT (token_hash) DO NOTHING"
+                    " RETURNING token_hash",
+                    (token_hash, owner, lease_end),
+                )
+                if cursor.fetchone() is not None:
+                    cursor.execute(
+                        "DELETE FROM admin_renewal"
+                        " WHERE token_hash <> %s"
+                        "   AND ((completed_at IS NOT NULL AND completed_at + %s < %s)"
+                        "        OR (completed_at IS NULL AND leased_until <= %s))",
+                        (token_hash, memory_s, now, now),
+                    )
+                    return ("claimed", None)
+
+                cursor.execute(
+                    "SELECT owner, leased_until, completed_at, sealed_result"
+                    "  FROM admin_renewal WHERE token_hash = %s FOR UPDATE",
+                    (token_hash,),
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    continue
+                _, leased_until, completed_at, sealed_result = row
+                if completed_at is not None and now - completed_at <= memory_s:
+                    return ("cached", sealed_result)
+                if completed_at is None and leased_until > now:
+                    return ("wait", None)
+                cursor.execute(
+                    "UPDATE admin_renewal"
+                    "   SET owner = %s, leased_until = %s,"
+                    "       completed_at = NULL, sealed_result = NULL"
+                    " WHERE token_hash = %s",
+                    (owner, lease_end, token_hash),
+                )
+                return ("claimed", None)
+            return ("wait", None)
+
+        return self._run(work)
+
+    def complete_renewal(
+        self, token_hash: str, owner: str, sealed_result: str, now: float
+    ) -> None:
+        def work(cursor):
+            cursor.execute(
+                "UPDATE admin_renewal"
+                "   SET completed_at = %s, sealed_result = %s"
+                " WHERE token_hash = %s AND owner = %s",
+                (now, sealed_result, token_hash, owner),
+            )
+
+        self._run(work)
+
+    def release_renewal(self, token_hash: str, owner: str) -> None:
+        def work(cursor):
+            cursor.execute(
+                "DELETE FROM admin_renewal"
+                " WHERE token_hash = %s AND owner = %s AND completed_at IS NULL",
+                (token_hash, owner),
+            )
+
+        self._run(work)
 
 
 def _member_from_row(row) -> Member:
