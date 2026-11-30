@@ -16,7 +16,9 @@ name: build - server image
 #
 # ONE IMMUTABLE TAG PER COMMIT. `sha-<12>`, no :latest, no :main. A mutable tag
 # makes "what is running" unanswerable, which is the question a control plane
-# holding a CA should never be vague about.
+# holding a CA should never be vague about. `sha-<12>` is a multi-arch index
+# (linux/amd64 + linux/arm64); the per-arch `sha-<12>-amd64` and
+# `sha-<12>-arm64` it is built from are immutable too, and are not for pinning.
 
 #
 # THE IMAGE CARRIES THE AGENT APK. /agent.apk serves bytes and /agent.json
@@ -57,10 +59,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # ONE IMAGE PER ARCHITECTURE, EACH BUILT AND TESTED ON ITS OWN HARDWARE
+  # (muster#249). A digest built only on x64 and scheduled onto an arm64 worker
+  # dies with "exec format error", and only on the restart that happens to
+  # place it there. Each leg builds natively (no emulation, so the smoke tests
+  # below run the real binary for that platform) and pushes an arch-suffixed
+  # tag; the `index` job then joins the two into the one `sha-<12>` tag a
+  # deployment pins.
   build:
-    name: server image (build + publish)
-    runs-on: ubuntu-24.04
+    name: server image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -74,6 +91,7 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           THIS_REPO: ${{ github.repository }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           image="ghcr.io/$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')/muster-server"
@@ -96,10 +114,10 @@ jobs:
 
           {
             echo "image=$image"
-            echo "tag=sha-${sha:0:12}"
+            echo "tag=sha-${sha:0:12}-$ARCH"
             echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
-          echo "will build $image:sha-${sha:0:12} (publish=$publish)"
+          echo "will build $image:sha-${sha:0:12}-$ARCH (publish=$publish)"
 
       - name: Find the newest agent APK the mini published
         id: apk
@@ -249,7 +267,19 @@ jobs:
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
           TAG: ${{ steps.meta.outputs.tag }}
-        run: docker build -t "$IMAGE:$TAG" .
+          ARCH: ${{ matrix.arch }}
+        # The runner's own architecture decides the image's. Checked, not
+        # assumed: a runner label that resolved to the wrong hardware would
+        # otherwise publish an amd64 image under the arm64 tag.
+        run: |
+          set -euo pipefail
+          docker build -t "$IMAGE:$TAG" .
+          built="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE:$TAG")"
+          if [ "$built" != "linux/$ARCH" ]; then
+            echo "::error::built $built on the $ARCH leg"
+            exit 1
+          fi
+          echo "::notice::built $IMAGE:$TAG for $built"
 
       - name: The image must refuse to start without administrator sign-in
         env:
@@ -356,6 +386,39 @@ jobs:
           echo "::notice::baked APK signing-certificate checksum: $sum"
           echo "APK signing-certificate checksum: \`$sum\`" >> "$GITHUB_STEP_SUMMARY"
 
+      # What this leg baked, read back out of its image: the APK's SHA-256, its
+      # signing-certificate checksum and its versionCode. The `index` job
+      # refuses to join two legs whose records differ. Each leg looks up the
+      # newest agent build on its own, so an agent build finishing between the
+      # two lookups would otherwise publish one tag serving two agents.
+      - name: Record the baked agent for the cross-architecture check
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/agent-record"
+          docker run --rm "$IMAGE:$TAG" python -c '
+          import hashlib
+          from pathlib import Path
+
+          from muster import provisioning
+
+          apk = Path("/app/agent/muster-agent.apk")
+          print("apk_sha256=" + hashlib.sha256(apk.read_bytes()).hexdigest())
+          print("signing_checksum=" + provisioning.signature_checksum(str(apk)))
+          print("version_code=" + Path("/app/agent/agent-version.txt").read_text().strip())
+          ' > "$RUNNER_TEMP/agent-record/agent-$ARCH.txt"
+          cat "$RUNNER_TEMP/agent-record/agent-$ARCH.txt"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: agent-record-${{ matrix.arch }}
+          path: ${{ runner.temp }}/agent-record/agent-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Push
         if: steps.meta.outputs.publish == 'true'
         env:
@@ -366,3 +429,95 @@ jobs:
           digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$TAG")"
           echo "::notice::published $digest"
           echo "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+  # The one tag a deployment pins: an OCI image index over both legs. Created
+  # only after both legs passed every smoke test and baked the same agent, and
+  # its platform list is read back before the digest is reported.
+  index:
+    name: server image (multi-arch index)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: agent-record-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/agent-record
+
+      - name: Both architectures must carry the same agent
+        working-directory: ${{ runner.temp }}/agent-record
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            [ -s "agent-$arch.txt" ] || { echo "::error::no agent record from the $arch leg"; exit 1; }
+            cat "agent-$arch.txt"
+          done
+          if ! cmp -s agent-amd64.txt agent-arm64.txt; then
+            echo "::error::the amd64 and arm64 images baked different agents; re-run so both legs bake the same build"
+            exit 1
+          fi
+          echo "::notice::both architectures carry the same agent APK, signing certificate and versionCode"
+
+      - name: Resolve the index ref and whether to publish
+        id: meta
+        env:
+          OWNER: ${{ github.repository_owner }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')/muster-server"
+          sha="${PR_HEAD_SHA:-$GITHUB_SHA}"
+          publish=true
+          if [ -n "$PR_HEAD_REPO" ] && [ "$PR_HEAD_REPO" != "$THIS_REPO" ]; then
+            publish=false
+            echo "fork PR ($PR_HEAD_REPO): the legs did not publish, so there is no index to make"
+          fi
+          {
+            echo "image=$image"
+            echo "tag=sha-${sha:0:12}"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR for the index
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+          REGISTRY_USER: ${{ github.actor }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+
+      - name: Publish the multi-arch index and verify its platforms
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "$IMAGE:$TAG" "$IMAGE:$TAG-amd64" "$IMAGE:$TAG-arm64"
+          raw="$(docker buildx imagetools inspect --raw "$IMAGE:$TAG")"
+          platforms="$(printf '%s' "$raw" | python3 -c '
+          import json, sys
+          index = json.load(sys.stdin)
+          platforms = [m.get("platform", {}) for m in index.get("manifests", [])]
+          seen = sorted(
+              p.get("os", "") + "/" + p.get("architecture", "")
+              for p in platforms
+              if p.get("os") not in (None, "unknown")
+          )
+          print(" ".join(seen))
+          ')"
+          echo "index platforms: $platforms"
+          if [ "$platforms" != "linux/amd64 linux/arm64" ]; then
+            echo "::error::the index lists [$platforms], expected exactly linux/amd64 and linux/arm64"
+            exit 1
+          fi
+          digest="$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' \
+                      | python3 -c 'import json,sys; print(json.load(sys.stdin)["digest"])')"
+          echo "::notice::published $IMAGE@$digest (linux/amd64, linux/arm64)"
+          {
+            echo "Multi-arch index: \`$IMAGE@$digest\`"
+            echo ""
+            echo "Platforms: linux/amd64, linux/arm64. Pin this digest, not a per-arch tag."
+          } >> "$GITHUB_STEP_SUMMARY"
