@@ -3,17 +3,16 @@ name: build - server image
 # Builds AND PUBLISHES the control plane image to GHCR.
 #
 # WHY GHCR AND NOT THE IN-CLUSTER REGISTRY. Pushing to the operator's
-# in-cluster registry needs the push password at SSM
-# /infra/cluster/registry/push_pass, and a repo
-# does not get to mint its own deploy credentials. GHCR needs no credential at
+# in-cluster registry needs a push credential in the operator's secret store,
+# and a repo does not get to mint its own deploy credentials. GHCR needs no credential at
 # all - GITHUB_TOKEN plus `packages: write` - and infra-public's own standard
 # asks for it in preference to the self-hosted registry. quadseven/zippie
 # reached the same conclusion in build.clienthome-image.yml after evaluating all
 # three; this follows that rather than re-deciding it.
 #
-# THE CONSEQUENCE, stated rather than discovered at deploy time: muster is a
-# PRIVATE repo, so the package is private, so pulling it into k8s-oke needs an
-# imagePullSecret in the muster namespace.
+# THE CONSEQUENCE, stated rather than discovered at deploy time: the package is
+# private (GHCR packages default to private even for a public repo), so pulling
+# it into the cluster needs an imagePullSecret in the muster namespace.
 #
 # ONE IMMUTABLE TAG PER COMMIT. `sha-<12>`, no :latest, no :main. A mutable tag
 # makes "what is running" unanswerable, which is the question a control plane
@@ -301,10 +300,11 @@ jobs:
         # passes both probes, issues certificates - and defers every single kith
         # write forever, with /readyz the only place that says so.
         #
-        # musl is the specific risk. psycopg publishes no musllinux binary
-        # wheels, so this alpine image runs the pure-Python implementation and
-        # needs libpq present at RUNTIME, from `apk add`. A base image bump that
-        # dropped it would not fail the build.
+        # musl is the specific risk. The image relies on psycopg[binary]
+        # carrying its own libpq for musl; server/pyproject.toml and
+        # server/Dockerfile record why alpine's libpq beside the pure-Python
+        # driver did not work. A dependency or base image change that lost the
+        # bundled libpq would not fail the build.
         #
         # Proven by CONNECTING to a port with nothing on it: ImportError would
         # mean libpq is missing, OperationalError means the driver loaded and
