@@ -636,7 +636,8 @@ agent *inside the built image*.
   half of the ceremony - pairing codes, pending requests, and the certificate
   held between a vouch and the device collecting it - now is too (muster#243,
   D36): any replica can serve any step of one ceremony, and the sweeper counts
-  a dead code once across replicas. The `Recreate` rollout and the replica
+  a dead code once across replicas. Proof challenges followed (muster#274), so
+  a nonce issued by one replica is answered on any other and spent once. The `Recreate` rollout and the replica
   count are the infrastructure manifest's decision, not this list's - shared
   state first, then the number, as two decisions rather than discovering both
   at once.

@@ -272,3 +272,68 @@ def test_concurrent_challenges_and_sweeps_do_not_collide(ca):
         thread.join()
 
     assert errors == []
+
+
+# ---- one store, several replicas (muster#274) ------------------------------
+
+
+def test_a_nonce_is_spent_once_when_two_instances_verify_it_together(ca):
+    """Two replicas over one store, handed the same answer at the same moment:
+    exactly one says OK and the other NO_SUCH_NONCE. A take that read and then
+    deleted in two steps would let both through, which is a replayed proof."""
+    import threading
+
+    from muster.kith import MemoryRecords
+
+    records = MemoryRecords()
+    issuer = x509.load_pem_x509_certificate(ca.certificate_pem)
+    clock = Clock()
+    replicas = [
+        Proofs(clock=clock, ca_certificate=issuer, store=records) for _ in range(2)
+    ]
+    key, cert_pem = _enrolled(ca)
+
+    for _ in range(50):
+        challenge = replicas[0].challenge()
+        signature = _sign(key, challenge.nonce)
+        start = threading.Barrier(len(replicas))
+        verdicts: list[Verdict] = []
+
+        def answer(
+            replica, nonce=challenge.nonce, signed=signature, gate=start, out=verdicts
+        ):
+            gate.wait()
+            out.append(replica.verify(nonce, signed, cert_pem))
+
+        threads = [threading.Thread(target=answer, args=(r,)) for r in replicas]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert sorted(v.value for v in verdicts) == ["no-such-nonce", "ok"]
+
+
+def test_a_store_that_cannot_answer_is_never_a_verdict(ca):
+    """A driver error out of the store is ChallengesUnreachable, which the
+    routes answer 503. Returning NO_SUCH_NONCE instead would blame the device
+    for the server's outage."""
+    from muster.kith import MemoryRecords
+    from muster.proof import ChallengesUnreachable
+
+    class Gone(MemoryRecords):
+        def take_challenge(self, nonce):
+            raise OSError("server closed the connection unexpectedly")
+
+        put_challenge = sweep_challenges = take_challenge
+
+    proofs = Proofs(
+        clock=Clock(),
+        ca_certificate=x509.load_pem_x509_certificate(ca.certificate_pem),
+        store=Gone(),
+    )
+    for step in (proofs.challenge, proofs.sweep):
+        with pytest.raises(ChallengesUnreachable):
+            step()
+    with pytest.raises(ChallengesUnreachable):
+        proofs.verify("nonce", b"signature", ca.certificate_pem)

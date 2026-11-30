@@ -27,9 +27,9 @@ from __future__ import annotations
 
 import datetime as dt
 import secrets
-import threading
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Protocol
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
@@ -68,27 +68,83 @@ class Challenge:
         return now - self.issued_at >= self.ttl_s
 
 
+class ChallengesUnreachable(Exception):
+    """The shared challenge store could not be read or written.
+
+    NOT "there is no such nonce". A challenge issued into one replica's memory
+    because the store did not answer is a nonce every other replica refuses,
+    so the device's next request fails with a verdict that blames the device.
+    The routes answer this with a 503 and an instruction to retry, the same
+    rule the kith and the ceremony follow: reads raise, never lie.
+    """
+
+
+class ChallengeStore(Protocol):
+    """Where outstanding challenges live (muster#274).
+
+    Two implementations, in muster/kith.py: memory (tests, and running without
+    a database) and Postgres (the estate's database, beside the kith and the
+    ceremony tables). Every replica talks to the SAME store, so a nonce issued
+    by one replica can be answered on any other.
+
+    `take_challenge` is one atomic step, not a read and then a delete: it is
+    what keeps a nonce single use when two replicas are handed the same answer
+    at the same moment. Exactly one of them gets the challenge back.
+    """
+
+    def put_challenge(self, challenge: Challenge) -> None:
+        """Store a freshly issued challenge."""
+        ...
+
+    def take_challenge(self, nonce: str) -> Challenge | None:
+        """Remove and return the challenge under a nonce, in one step. None if
+        there is none, including when another replica already took it."""
+        ...
+
+    def sweep_challenges(self, now: float) -> int:
+        """Delete every expired challenge; how many went. One pass over the
+        shared store, so replicas sweeping together count each one once."""
+        ...
+
+    def list_challenges(self) -> list[Challenge]:
+        """Every challenge currently stored."""
+        ...
+
+
+def _default_store() -> ChallengeStore:
+    """One in-process store, for tests and for running without a database.
+
+    Imported here rather than at module scope because muster/kith.py imports
+    this module for `Challenge`; the two must not import each other at module
+    level.
+    """
+    from muster.kith import MemoryRecords  # noqa: PLC0415
+
+    return MemoryRecords()
+
+
 @dataclass
 class Proofs:
     """Issues challenges and checks the answers.
 
     `clock` injected: every rule here is about time, and a test that cannot move
     time can only ever assert the happy path.
+
+    `store` is where outstanding challenges live (muster#274). They used to be
+    a dict on this object, so a nonce belonged to the process that issued it
+    and a second replica answered every nonce it had not issued with
+    NO_SUCH_NONCE. In production the store is the same database the kith and
+    the ceremony use; the default is one in-memory store, for tests and for
+    running without a database.
     """
 
     clock: object
     ca_certificate: x509.Certificate
-    challenges: dict = field(default_factory=dict)
     ca_chain: tuple[x509.Certificate, ...] = ()
-    # ONE LOCK FOR EVERY TOUCH OF `challenges` (muster#270). FastAPI runs the
-    # proof routes on its thread pool, and the challenge route sweeps and then
-    # issues on every request, so two devices checking in together overlap
-    # here. Unguarded, `sweep` walked the dict while another request inserted
-    # or popped, and the walk raised "dictionary changed size during
-    # iteration": a 500 to a device asking for a nonce.
-    _lock: threading.Lock = field(
-        default_factory=threading.Lock, repr=False, compare=False
-    )
+    # Locking moved into the store with the dict (muster#270): the memory store
+    # guards every touch with its own lock, and Postgres needs none because
+    # each call is one statement.
+    store: ChallengeStore = field(default_factory=_default_store)
 
     def __post_init__(self) -> None:
         if not self.ca_chain:
@@ -100,11 +156,32 @@ class Proofs:
     def _now(self) -> float:
         return self.clock()  # type: ignore[operator]
 
+    def _call(self, fn, *args):
+        """A store call, with a store failure turned into a refusal.
+
+        The store's own errors name drivers and hosts that must not reach an
+        HTTP response; they become `ChallengesUnreachable`, which the routes
+        answer with a 503 and the instruction to retry.
+        """
+        try:
+            return fn(*args)
+        except ChallengesUnreachable:
+            raise
+        except Exception as exc:
+            raise ChallengesUnreachable(
+                "the challenge store is unreachable; retry"
+            ) from exc
+
+    @property
+    def challenges(self) -> dict[str, Challenge]:
+        """The outstanding challenges, by nonce. A snapshot of the store, not
+        state: nothing challenge-shaped lives on this object (muster#274)."""
+        return {c.nonce: c for c in self._call(self.store.list_challenges)}
+
     def challenge(self, ttl_s: float = NONCE_TTL_S) -> Challenge:
         nonce = secrets.token_urlsafe(NONCE_BYTES)
         entry = Challenge(nonce=nonce, issued_at=self._now(), ttl_s=ttl_s)
-        with self._lock:
-            self.challenges[nonce] = entry
+        self._call(self.store.put_challenge, entry)
         return entry
 
     def verify(
@@ -115,9 +192,13 @@ class Proofs:
         The nonce is consumed on EVERY path out of here, including failures.
         Leaving it alive after a bad signature hands an attacker unlimited
         attempts against one challenge, which is the whole value of a nonce.
+
+        Consumed in the SHARED store, in one step (muster#274), so a nonce
+        answered on two replicas at once is OK on at most one of them. Raises
+        `ChallengesUnreachable` when the store cannot answer: that is not a
+        verdict on the device, and must not be reported as one.
         """
-        with self._lock:
-            entry = self.challenges.pop(nonce, None)
+        entry = self._call(self.store.take_challenge, nonce)
         if entry is None:
             return Verdict.NO_SUCH_NONCE
         if entry.expired_at(self._now()):
@@ -164,9 +245,4 @@ class Proofs:
 
     def sweep(self) -> int:
         """Drop expired challenges. Returns how many went."""
-        now = self._now()
-        with self._lock:
-            dead = [n for n, c in self.challenges.items() if c.expired_at(now)]
-            for nonce in dead:
-                del self.challenges[nonce]
-        return len(dead)
+        return self._call(self.store.sweep_challenges, self._now())

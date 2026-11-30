@@ -79,6 +79,7 @@ from typing import Callable, Protocol
 
 from muster import standing, telemetry
 from muster.enroll import MAX_ATTEMPTS, PairingCode, Pending, Shape
+from muster.proof import Challenge
 
 # How long to stop touching a store that just failed. Without this, every
 # request during an outage pays a full connect timeout - so "issuance does not
@@ -409,6 +410,11 @@ class MemoryRecords:
         self._pending: dict[str, Pending] = {}
         # RLock, not Lock: `claim_code` holds it across a `find_code` lookup.
         self._ceremony_lock = threading.RLock()
+        # Outstanding proof challenges (muster#274), by nonce, in the same
+        # store so a nonce issued by one replica can be answered on another.
+        # Under the ceremony lock: taking one is get-and-remove, and the
+        # challenge route sweeps while other requests issue (muster#270).
+        self._challenges: dict[str, Challenge] = {}
 
     def describe(self) -> str:
         return "memory"
@@ -671,6 +677,36 @@ class MemoryRecords:
             if certificate.request_id == request_id and certificate.collected_at is None
         ]
         return max(matches, key=lambda c: c.issued_at, default=None)
+
+    # ---- proof challenges, in the same store (muster#274) -----------------
+    #
+    # Like the ceremony below, nothing here is deferred: a challenge only one
+    # replica knows is a nonce every other replica refuses.
+
+    def put_challenge(self, challenge: Challenge) -> None:
+        with self._ceremony_lock:
+            self._challenges[challenge.nonce] = challenge
+
+    def take_challenge(self, nonce: str) -> Challenge | None:
+        """Get and remove in one step, so one nonce answered on two replicas
+        at once is handed to exactly one of them."""
+        with self._ceremony_lock:
+            return self._challenges.pop(nonce, None)
+
+    def sweep_challenges(self, now: float) -> int:
+        with self._ceremony_lock:
+            dead = [
+                nonce
+                for nonce, held in self._challenges.items()
+                if held.expired_at(now)
+            ]
+            for nonce in dead:
+                del self._challenges[nonce]
+            return len(dead)
+
+    def list_challenges(self) -> list[Challenge]:
+        with self._ceremony_lock:
+            return list(self._challenges.values())
 
     # ---- the ceremony, in the same store ---------------------------------
     #
@@ -1380,6 +1416,54 @@ class PostgresRecords:
         row = self._run(work)
         return _certificate_from_row(row) if row is not None else None
 
+    # ---- proof challenges (muster#274) ------------------------------------
+    #
+    # Same contract as `MemoryRecords`. Each call is one statement, so the
+    # take is atomic without a lock: two replicas running the same DELETE
+    # RETURNING for one nonce get one row between them.
+
+    def put_challenge(self, challenge: Challenge) -> None:
+        def work(cursor):
+            cursor.execute(
+                "INSERT INTO proof_challenge (nonce, issued_at, ttl_s)"
+                " VALUES (%s, %s, %s)",
+                (challenge.nonce, challenge.issued_at, challenge.ttl_s),
+            )
+
+        self._run(work)
+
+    def take_challenge(self, nonce: str) -> Challenge | None:
+        def work(cursor):
+            cursor.execute(
+                "DELETE FROM proof_challenge WHERE nonce = %s"
+                " RETURNING nonce, issued_at, ttl_s",
+                (nonce,),
+            )
+            return cursor.fetchone()
+
+        row = self._run(work)
+        return _challenge_from_row(row) if row is not None else None
+
+    def sweep_challenges(self, now: float) -> int:
+        def work(cursor):
+            # The same comparison as `Challenge.expired_at`, written as the
+            # indexed expression so the sweep does not read the whole table on
+            # a route anyone can call.
+            cursor.execute(
+                "DELETE FROM proof_challenge WHERE issued_at + ttl_s <= %s",
+                (now,),
+            )
+            return cursor.rowcount
+
+        return self._run(work)
+
+    def list_challenges(self) -> list[Challenge]:
+        def work(cursor):
+            cursor.execute("SELECT nonce, issued_at, ttl_s FROM proof_challenge")
+            return cursor.fetchall()
+
+        return [_challenge_from_row(row) for row in self._run(work)]
+
     # ---- the ceremony, in the same store ---------------------------------
     #
     # Same contract as `MemoryRecords` above, so the two cannot disagree: the
@@ -1577,6 +1661,10 @@ def _certificate_status_from_row(row) -> CertificateStatus:
         certificate=_certificate_from_row(row),
         revoked_at=row[7],
     )
+
+
+def _challenge_from_row(row) -> Challenge:
+    return Challenge(nonce=row[0], issued_at=row[1], ttl_s=row[2])
 
 
 def _code_from_row(row) -> PairingCode:

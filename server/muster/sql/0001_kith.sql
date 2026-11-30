@@ -273,6 +273,20 @@ CREATE TABLE IF NOT EXISTS ceremony_code (
     role        text NOT NULL DEFAULT ''
 );
 
+-- An outstanding proof challenge (muster#274): a nonce muster issued and no
+-- device has answered yet. Here rather than in process memory so a nonce
+-- issued by one replica can be answered on another. Answering it is one
+-- DELETE ... RETURNING, so a nonce is spent exactly once across replicas.
+-- Rows live for the nonce TTL (two minutes) and are swept by one DELETE on
+-- the expiry expression, which the index below serves.
+CREATE TABLE IF NOT EXISTS proof_challenge (
+    nonce      text PRIMARY KEY,
+    issued_at  double precision NOT NULL,
+    ttl_s      double precision NOT NULL
+);
+CREATE INDEX IF NOT EXISTS proof_challenge_expiry
+    ON proof_challenge ((issued_at + ttl_s));
+
 -- A device that presented a typed code and is waiting for a vouch. The CSR
 -- and its public key are held here - never the private key, which never
 -- left the device (CONTEXT.md). A scanned presentation is never stored:
