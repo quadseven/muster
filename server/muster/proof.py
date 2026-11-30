@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import datetime as dt
 import secrets
+import threading
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -79,6 +80,15 @@ class Proofs:
     ca_certificate: x509.Certificate
     challenges: dict = field(default_factory=dict)
     ca_chain: tuple[x509.Certificate, ...] = ()
+    # ONE LOCK FOR EVERY TOUCH OF `challenges` (muster#270). FastAPI runs the
+    # proof routes on its thread pool, and the challenge route sweeps and then
+    # issues on every request, so two devices checking in together overlap
+    # here. Unguarded, `sweep` walked the dict while another request inserted
+    # or popped, and the walk raised "dictionary changed size during
+    # iteration": a 500 to a device asking for a nonce.
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if not self.ca_chain:
@@ -93,7 +103,8 @@ class Proofs:
     def challenge(self, ttl_s: float = NONCE_TTL_S) -> Challenge:
         nonce = secrets.token_urlsafe(NONCE_BYTES)
         entry = Challenge(nonce=nonce, issued_at=self._now(), ttl_s=ttl_s)
-        self.challenges[nonce] = entry
+        with self._lock:
+            self.challenges[nonce] = entry
         return entry
 
     def verify(
@@ -105,7 +116,8 @@ class Proofs:
         Leaving it alive after a bad signature hands an attacker unlimited
         attempts against one challenge, which is the whole value of a nonce.
         """
-        entry = self.challenges.pop(nonce, None)
+        with self._lock:
+            entry = self.challenges.pop(nonce, None)
         if entry is None:
             return Verdict.NO_SUCH_NONCE
         if entry.expired_at(self._now()):
@@ -153,7 +165,8 @@ class Proofs:
     def sweep(self) -> int:
         """Drop expired challenges. Returns how many went."""
         now = self._now()
-        dead = [n for n, c in self.challenges.items() if c.expired_at(now)]
-        for nonce in dead:
-            del self.challenges[nonce]
+        with self._lock:
+            dead = [n for n, c in self.challenges.items() if c.expired_at(now)]
+            for nonce in dead:
+                del self.challenges[nonce]
         return len(dead)
