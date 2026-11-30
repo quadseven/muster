@@ -73,12 +73,12 @@ class RequestBodyLimit:
     """
 
     def __init__(self, app: ASGIApp, refused: Callable[[], None] | None = None) -> None:
-        self.app = app
+        self.downstream = app
         self.refused = refused or (lambda: None)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
-            await self.app(scope, receive, send)
+            await self.downstream(scope, receive, send)
             return
 
         ceiling = ceiling_for(scope["method"], scope["path"])
@@ -113,7 +113,7 @@ class RequestBodyLimit:
             await send(message)
 
         try:
-            await self.app(scope, bounded_receive, guarded_send)
+            await self.downstream(scope, bounded_receive, guarded_send)
         except Exception:
             # What the app raised about a body cut off under it is not news.
             if not overflowed or started:
