@@ -111,7 +111,7 @@ from muster import administrator, console, policy
 from muster import assets as asset_store
 from muster import kith as kith_store
 from muster import device_channel, routes_agent, routes_enroll, routes_kith
-from muster import routes_revocation, telemetry
+from muster import request_limits, routes_revocation, telemetry
 from muster.enroll import Enrollment
 from muster.short_renewal import ShortRenewals
 
@@ -297,6 +297,12 @@ def create_app(state: State) -> FastAPI:
         exclude_content_types=GZIP_EXCLUDED_CONTENT_TYPES,
     )
     console.install_middleware(app, state)
+    # OUTERMOST, so a body over its ceiling is refused before anything else
+    # runs or reads it, the sign-in check included (muster#268).
+    app.add_middleware(
+        request_limits.RequestBodyLimit,
+        refused=lambda: state.telemetry.count("request.body.too_large"),
+    )
     admin = Depends(_require_admin(state))
 
     # ---- administrator ---------------------------------------------------
