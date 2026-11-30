@@ -148,7 +148,18 @@ digest precisely so it cannot quietly deploy code it does not describe.
 Applying it without repinning sets `MUSTER_DATABASE_URL` on an image that has
 never heard of it: nothing breaks, and nothing is recorded either, with
 `/readyz` carrying no `kith` field at all to say so. The digest comes from
-the run summary of `build - server image` on main.
+the run summary of `build - server image` on main: the "Multi-arch index"
+line, not a per-arch `-amd64` or `-arm64` tag.
+
+Before repinning, confirm the digest lists both worker architectures. A digest
+that carries only one runs until a restart schedules the pod onto the other and
+it dies with `exec format error`:
+
+```sh
+docker buildx imagetools inspect ghcr.io/<owner>/muster-server@sha256:<digest> \
+  | grep -E 'Platform: +linux/(amd64|arm64)$'
+# Expect two lines: linux/amd64 and linux/arm64. Anything else: do not promote.
+```
 
 muster gets its OWN database rather than a schema inside an existing one. That
 is not tidiness: a different service in this estate once shared one database
