@@ -231,6 +231,130 @@ def test_one_ceremony_runs_across_two_instances_on_one_store(clock):
     assert client_b.get(f"/v1/enroll/requests/{request_id}/identity").status_code == 404
 
 
+# ---- one proof, two replicas (muster#274) ---------------------------------
+#
+# Every proven device request is two HTTP requests: a challenge, then the
+# signed answer. Behind one Service the two legs land on replicas
+# independently, so a nonce issued by one replica has to be answerable on the
+# other. These tests hold two app instances over one shared store, as the
+# ceremony tests above do, and split the legs across them.
+
+
+def _proving_replica(clock, records, authority):
+    state = State(
+        enrollment=Enrollment(clock=clock, store=records),
+        authority=authority,
+        sign_in=_ADMIN_PROVIDER.sign_in(),
+        kith=kith_store.Kith(records),
+        proofs=Proofs(
+            clock=clock,
+            ca_certificate=authority.certificate_chain[0],
+            ca_chain=authority.certificate_chain,
+            store=records,
+        ),
+    )
+    return state, TestClient(create_app(state))
+
+
+def _device_holding(authority):
+    key = ec.generate_private_key(ec.SECP256R1())
+    csr = (
+        x509.CertificateSigningRequestBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "x")]))
+        .sign(key, hashes.SHA256())
+    )
+    identity = authority.issue(csr.public_bytes(serialization.Encoding.DER), "pixel")
+    return key, identity.certificate_pem.decode()
+
+
+def _signed_answer(key, certificate_pem, nonce):
+    signature = key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
+    return {
+        "nonce": nonce,
+        "signature_b64": base64.b64encode(signature).decode(),
+        "certificate_pem": certificate_pem,
+    }
+
+
+def test_a_challenge_issued_by_one_instance_is_answered_on_another(clock):
+    """The challenge on A, the answer on B. On main the nonce lived in A's
+    memory only, so B answered NO_SUCH_NONCE (400) to a device that had done
+    everything right, about half of all proven requests with two replicas."""
+    records = kith_store.MemoryRecords()
+    authority = Authority.create(
+        "muster test CA",
+        clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
+    )
+    _state_a, client_a = _proving_replica(clock, records, authority)
+    _state_b, client_b = _proving_replica(clock, records, authority)
+    key, certificate_pem = _device_holding(authority)
+
+    nonce = client_a.post("/v1/auth/challenge", json={}).json()["nonce"]
+    answered = client_b.post("/v1/auth/verify", json=_signed_answer(key, certificate_pem, nonce))
+    assert answered.status_code == 200, answered.text
+    assert answered.json()["verdict"] == "ok"
+
+    # Still single use, across instances: the answer B accepted is refused by
+    # both, including A, which issued it.
+    for client in (client_a, client_b):
+        replayed = client.post("/v1/auth/verify", json=_signed_answer(key, certificate_pem, nonce))
+        assert replayed.status_code == 400
+        assert replayed.json()["detail"] == "no-such-nonce"
+
+
+def test_an_expired_challenge_is_swept_once_across_instances(clock):
+    """Two replicas sweeping one store count each dead challenge once."""
+    from muster.proof import NONCE_TTL_S
+
+    records = kith_store.MemoryRecords()
+    authority = Authority.create(
+        "muster test CA",
+        clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
+    )
+    state_a, client_a = _proving_replica(clock, records, authority)
+    state_b, _client_b = _proving_replica(clock, records, authority)
+    for _ in range(3):
+        client_a.post("/v1/auth/challenge", json={})
+    assert len(state_b.proofs.challenges) == 3
+
+    clock.advance(NONCE_TTL_S + 1)
+    assert state_a.proofs.sweep() + state_b.proofs.sweep() == 3
+
+
+class _UnreachableChallenges(kith_store.MemoryRecords):
+    """A store whose challenge table does not answer, as a database that has
+    gone away does not."""
+
+    def _gone(self, *_args):
+        raise OSError("server closed the connection unexpectedly")
+
+    put_challenge = take_challenge = sweep_challenges = list_challenges = _gone
+
+
+def test_an_unreachable_challenge_store_is_503_not_a_verdict(clock):
+    """A nonce issued into one replica's memory because the store did not
+    answer is one every other replica refuses, and a 400 on the answer blames
+    the device for the server's outage. Both legs say 503: retry."""
+    records = _UnreachableChallenges()
+    authority = Authority.create(
+        "muster test CA",
+        clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
+    )
+    _state, client = _proving_replica(clock, records, authority)
+    key, certificate_pem = _device_holding(authority)
+
+    issued = client.post("/v1/auth/challenge", json={})
+    assert issued.status_code == 503
+    assert issued.headers["cache-control"] == "no-store"
+    assert "server closed" not in issued.text, "a driver error reached the response"
+
+    answered = client.post(
+        "/v1/auth/verify", json=_signed_answer(key, certificate_pem, "any-nonce")
+    )
+    assert answered.status_code == 503
+    assert answered.headers["cache-control"] == "no-store"
+
+
 # ---- what a stranger cannot do -------------------------------------------
 
 

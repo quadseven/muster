@@ -43,7 +43,7 @@ from muster import kith as kith_store
 from muster import policy, short_renewal, standing, telemetry
 from muster.ca import BACKDATE, Identity, Untrusted
 from muster.enroll import fingerprint, key_id
-from muster.proof import Verdict
+from muster.proof import ChallengesUnreachable, Verdict
 
 if TYPE_CHECKING:
     from muster.api import State
@@ -390,7 +390,17 @@ def _proven_device(
             status_code=400, detail=f"signature is not base64: {exc}", headers=uncached
         ) from exc
 
-    verdict = state.proofs.verify(nonce, signature, certificate_pem.encode())
+    # 503 WHEN THE CHALLENGE STORE CANNOT ANSWER (muster#274), not a verdict.
+    # The nonce may be perfectly good and waiting in a store this replica
+    # cannot reach; a 400 would blame the device for the server's outage.
+    with refusing(
+        state,
+        ChallengesUnreachable,
+        detail="the challenge store is unreachable, so this proof cannot be "
+               "checked. Retry with a new challenge.",
+        counter="proof.store.unreachable",
+    ):
+        verdict = state.proofs.verify(nonce, signature, certificate_pem.encode())
     if verdict is not Verdict.OK:
         # Every failing verdict is its own operational story: a replayed nonce
         # is an attack, an expired certificate is a device that stopped
@@ -530,11 +540,22 @@ def _register_proof_routes(app: FastAPI, state: State) -> None:
         # tested, unreachable mechanism has to be wired up.
         #
         # On the way IN rather than on a timer: no background task to start and
-        # stop, and the work is proportional to the load that caused it. It is a
-        # walk of a dict whose size is bounded by the number of challenges issued
-        # in the last two minutes.
-        state.proofs.sweep()
-        issued = state.proofs.challenge()
+        # stop, and the work is proportional to the load that caused it. What it
+        # sweeps is bounded by the number of challenges issued in the last two
+        # minutes.
+        #
+        # In the SHARED store since muster#274, so any replica can check the
+        # answer; with Postgres the sweep is one indexed DELETE. A store that
+        # cannot answer is a 503: a nonce kept only in this replica's memory is
+        # one every other replica would refuse.
+        with refusing(
+            state,
+            ChallengesUnreachable,
+            detail="the challenge store is unreachable. Retry.",
+            counter="proof.store.unreachable",
+        ):
+            state.proofs.sweep()
+            issued = state.proofs.challenge()
         return {"nonce": issued.nonce, "ttl_s": issued.ttl_s}
 
     @_post(app, "/v1/auth/verify")

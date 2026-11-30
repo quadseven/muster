@@ -543,10 +543,13 @@ def app_from_env() -> FastAPI:
             sign_in=sign_in,
             cookie_secure=os.environ.get("MUSTER_COOKIE_SECURE", "true").lower()
             != "false",
+            # The same store as the ceremony and the kith (muster#274), so a
+            # nonce issued by one replica is answered on any other.
             proofs=Proofs(
                 clock=clock,
                 ca_certificate=authority.certificate_chain[0],
                 ca_chain=authority.certificate_chain,
+                store=records,
             ),
             base_url=base_url,
             agent_apk=agent_apk,

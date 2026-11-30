@@ -1085,6 +1085,59 @@ def test_the_sweep_is_one_delete_with_the_window_as_parameters():
     assert deleted == 1
 
 
+def test_a_proof_challenge_is_stored_with_its_nonce_as_a_parameter():
+    """muster#274. The nonce travels as a parameter, never in the statement."""
+    from muster.proof import Challenge
+
+    connection = FakeConnection()
+    records = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: connection
+    )
+    records.put_challenge(Challenge(nonce="n-123", issued_at=1000.0, ttl_s=120.0))
+
+    insert = next(sql for sql, _ in connection.log if "INSERT INTO proof_challenge" in sql)
+    assert "n-123" not in insert
+    assert ("n-123", 1000.0, 120.0) in [params for _, params in connection.log]
+
+
+def test_taking_a_proof_challenge_is_one_delete_returning():
+    """Get-and-remove in one statement, so two replicas answering one nonce at
+    once get one row between them: the second DELETE returns nothing and that
+    proof is NO_SUCH_NONCE."""
+    connection = FakeConnection(rows=[("n-123", 1000.0, 120.0)])
+    records = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: connection
+    )
+    taken = records.take_challenge("n-123")
+
+    delete = next(sql for sql, _ in connection.log if "FROM proof_challenge" in sql)
+    assert delete.startswith("DELETE FROM proof_challenge WHERE nonce = %s")
+    assert "RETURNING" in delete
+    assert not any(
+        sql.startswith("SELECT") and "proof_challenge" in sql for sql, _ in connection.log
+    ), "a read before the delete is two steps, and two replicas could both pass it"
+    assert (taken.nonce, taken.issued_at, taken.ttl_s) == ("n-123", 1000.0, 120.0)
+
+
+def test_the_challenge_sweep_is_one_delete_on_the_indexed_expiry():
+    """One DELETE, so replicas sweeping together count each challenge once, on
+    the same expression the schema indexes, so a sweep on an open route does
+    not read the whole table."""
+    connection = FakeConnection()
+    records = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: connection
+    )
+    records.sweep_challenges(5000.0)
+
+    delete = next(sql for sql, _ in connection.log if "DELETE FROM proof_challenge" in sql)
+    assert "issued_at + ttl_s <= %s" in delete
+    assert any(
+        "DELETE FROM proof_challenge" in sql and params == (5000.0,)
+        for sql, params in connection.log
+    )
+    assert "((issued_at + ttl_s))" in kith_store.SCHEMA.read_text()
+
+
 def test_taking_a_pending_request_is_one_delete_returning():
     """Get-and-remove in one statement, so two administrators vouching for the
     same request cannot both take it: the second DELETE returns nothing and

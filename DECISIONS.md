@@ -1756,7 +1756,9 @@ never asked. And the open challenge route has no per-source cap.
   keyed on it would cap the whole fleet. A per-source limit on that route belongs to
   the edge in front of the deployment, which this repository does not
   configure. A deployment exposed without one accepts that a single caller can
-  hold memory for 120 seconds at a time.
+  hold memory for 120 seconds at a time. (Since muster#274 the table is in the
+  shared store, so with Postgres that caller holds rows rather than memory, for
+  the same 120 seconds.)
 
 **Rejected.** `jobFinished(params, true)` so the platform backoff applies: it
 reruns the same job immediately on top of the periodic one, the shape the
@@ -1886,11 +1888,17 @@ Three properties came with the move, each with a test:
 - **The sweeper deletes once.** One DELETE over the shared table, so two
   instances sweeping at once count each dead code by the first pass only.
 
-**What that does not cover.** Proof challenges stay in process (D32): a
-challenge issued by one replica and verified by another is NO_SUCH_NONCE, a
-refused fetch that keeps the device's last configuration and comes back at
-its next check-in (D17) - odd, not broken, and worth sharing when replicas
-warm up. The `state.issued` cache keeps muster#34's outage behavior - a device
+**Proof challenges followed (muster#274).** They first stayed in process
+(D32), so a challenge issued by one replica and answered on another was
+NO_SUCH_NONCE: with two replicas, about half of all proven requests refused
+with a verdict that blamed the device. They now live in the same store, in a
+`proof_challenge` table beside the ceremony's, with the same three
+properties: an answer on any replica finds the nonce, taking it is one
+`DELETE ... RETURNING` so it is spent once across replicas, and the sweep is
+one DELETE on an indexed expiry. An unreachable store is a 503 on the
+challenge and on every proven route, never a local nonce.
+
+**What that does not cover.** The `state.issued` cache keeps muster#34's outage behavior - a device
 whose certificate was signed on a pod can still collect it while the store is
 down, because the store copy may still be in the kith backlog. REPLICA COUNT
 and rollout strategy are the infrastructure manifest's decision, deliberately
