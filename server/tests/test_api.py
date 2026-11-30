@@ -313,6 +313,38 @@ def test_an_expired_code_is_410_not_403(client, clock):
     assert response.status_code == 410
 
 
+@pytest.mark.parametrize(
+    "raw", ["NaN", "Infinity", "-Infinity", "0", "-5", "3601", "1e308"]
+)
+def test_a_ttl_that_is_not_a_window_of_minutes_is_422_and_mints_nothing(
+    state, raw
+):
+    """Python's JSON parser reads NaN and Infinity. On main a NaN or infinite
+    TTL stored a code that never expires or sweeps, then failed to render the
+    response, so the administrator got a 500 and never saw the code
+    (muster#272). The refusal must render too: a validation error that quotes
+    NaN back is itself a 500."""
+    client = TestClient(create_app(state), raise_server_exceptions=False)
+    client.cookies.update(ADMIN)
+    response = client.post(
+        "/v1/enroll/codes",
+        content=b'{"ttl_s": ' + raw.encode() + b"}",
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 422, response.text
+    assert "ttl_s" in response.json()["detail"]
+    assert state.enrollment.codes == {}
+
+
+def test_an_ordinary_ttl_still_mints(client, state):
+    response = client.post(
+        "/v1/enroll/codes", json={"ttl_s": 120.0}, cookies=ADMIN
+    )
+    assert response.status_code == 201
+    assert response.json()["ttl_s"] == 120.0
+    assert state.enrollment.codes[response.json()["code"]].ttl_s == 120.0
+
+
 def test_a_reused_code_is_409(client):
     code = client.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
     csr_pem, _ = _csr_pem()

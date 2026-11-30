@@ -12,6 +12,7 @@ calls `_proven_device`.
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -25,6 +26,7 @@ from muster.ca import Identity, Untrusted
 from muster.device_channel import _spki_der
 from muster.enroll import (
     DEFAULT_CODE_TTL_S,
+    MAX_CODE_TTL_S,
     CeremonyUnreachable,
     Outcome,
     Refused,
@@ -218,6 +220,18 @@ def register(app: FastAPI, state: State, admin) -> None:
         type, which is the exact opposite of both paths. /v1/provision/qr.svg is
         where the other shape is minted, and it never returns it as text either.
         """
+        # CHECKED BY HAND rather than with constraints on Body: a pydantic
+        # refusal quotes the input back, and a NaN or Infinity in a JSON
+        # response fails to render, so a constrained field turns the bad value
+        # into a 500 anyway (muster#272). This detail names no value.
+        if not (math.isfinite(ttl_s) and 0 < ttl_s <= MAX_CODE_TTL_S):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "ttl_s must be a finite number of seconds, more than 0 "
+                    f"and at most {MAX_CODE_TTL_S:g}"
+                ),
+            )
         try:
             code = state.enrollment.mint(ttl_s=ttl_s, shape=Shape.TYPED)
         except CeremonyUnreachable as unreachable:

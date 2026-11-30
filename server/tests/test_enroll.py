@@ -24,6 +24,7 @@ from muster.enroll import (
     DEFAULT_SCANNED_CODE_TTL_S,
     MAX_ATTEMPTS,
     MAX_CODE_LENGTH,
+    MAX_CODE_TTL_S,
     Enrollment,
     Outcome,
     Refused,
@@ -783,6 +784,36 @@ def test_a_role_that_looks_like_a_key_id_is_refused(enroll):
     one would let a QR address another device's policy scope."""
     with pytest.raises(ValueError):
         enroll.mint(shape=Shape.SCANNED, role="a" * 64)
+
+
+@pytest.mark.parametrize(
+    "ttl_s",
+    [float("nan"), float("inf"), float("-inf"), -1.0, MAX_CODE_TTL_S + 1, 1e308],
+)
+def test_a_ttl_that_is_not_a_window_of_minutes_is_refused(enroll, ttl_s):
+    """A NaN or infinite TTL is never expired and never swept: both checks
+    compare against it, and every comparison with NaN is false (muster#272).
+    Refused at mint, so no such record is ever stored."""
+    with pytest.raises(ValueError):
+        enroll.mint(ttl_s=ttl_s)
+    assert enroll.codes == {}
+
+
+def test_a_nan_ttl_would_outlive_the_sweep():
+    """Why the refusal above is not decoration: the record it keeps out of the
+    store is one that neither expiry nor the sweep can ever remove."""
+    from muster.enroll import PairingCode  # noqa: PLC0415
+
+    record = PairingCode(code="123456", created_at=0.0, ttl_s=float("nan"))
+    assert not record.expired_at(1e12)
+    assert not 1e12 - record.created_at >= record.ttl_s + CODE_RETENTION_S
+
+
+def test_the_ttl_bounds_themselves_mint(enroll):
+    born_dead = enroll.mint(ttl_s=0.0)
+    longest = enroll.mint(ttl_s=MAX_CODE_TTL_S)
+    assert enroll.codes[born_dead].ttl_s == 0.0
+    assert enroll.codes[longest].ttl_s == MAX_CODE_TTL_S
 
 
 # ---- the ceremony across two replicas sharing one store ------------------

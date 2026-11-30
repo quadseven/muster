@@ -74,6 +74,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import math
 import re
 import secrets
 import threading
@@ -162,6 +163,17 @@ DEFAULT_CODE_TTL_S = 300.0
 # 10 minutes strictly bounds that physical exposure window to minutes rather
 # than leaving an unspent QR alive for hours.
 DEFAULT_SCANNED_CODE_TTL_S = 600.0
+
+# The longest window an administrator may ask for, and the shortest is anything
+# above zero. Both defaults above stay in minutes for the reasons written beside
+# them; this ceiling is what keeps a caller-chosen TTL in the same range, so the
+# retention window below stays a sensible multiple of every code's life.
+#
+# FINITE, NOT JUST BOUNDED: Python's JSON parser reads NaN and Infinity, and
+# a code minted with either is never expired (`now - created_at >= nan` is
+# false) and never swept (the same comparison, plus retention), so it is a
+# stored record the server's own retention rule can never remove (muster#272).
+MAX_CODE_TTL_S = 3600.0
 
 # How many wrong guesses a single code tolerates before it is burned. Not the
 # primary defense, but it turns "seconds to brute force" into "you get 5 tries
@@ -580,6 +592,16 @@ class Enrollment:
                 DEFAULT_SCANNED_CODE_TTL_S
                 if shape is Shape.SCANNED
                 else DEFAULT_CODE_TTL_S
+            )
+        # REFUSED HERE too, for the same reason as a role: this is the one door
+        # a TTL comes through, and past it the value is a stored row that
+        # expiry and the sweep both compare against. Zero is allowed for an
+        # in-process caller that wants a code born dead; the HTTP route asks
+        # for more than zero.
+        if not (math.isfinite(ttl_s) and 0 <= ttl_s <= MAX_CODE_TTL_S):
+            raise ValueError(
+                f"a pairing code's TTL must be a finite number of seconds from 0 "
+                f"to {MAX_CODE_TTL_S:g}, not {ttl_s!r}"
             )
         # RETRIED ON COLLISION rather than overwritten: six digits has a
         # million values and the store refuses to overwrite a live code, so a
