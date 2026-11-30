@@ -227,3 +227,48 @@ def test_every_verdict_is_one_verify_can_return():
         "cert-expired",
         "cert-not-ours",
     }
+
+
+def test_concurrent_challenges_and_sweeps_do_not_collide(ca):
+    """muster#270. FastAPI runs the proof routes on a thread pool, and the
+    challenge route sweeps and then issues on every request, so two of them
+    overlap whenever two devices check in together. `sweep` walked the dict
+    while another thread inserted into it, and the walk raised
+    `dictionary changed size during iteration`: a 500 to a device asking for a
+    nonce. Many outstanding challenges make each walk long, which is the case
+    a stranger calling the open route in a loop creates."""
+    import threading
+    import time
+
+    proofs = Proofs(
+        clock=time.monotonic,
+        ca_certificate=x509.load_pem_x509_certificate(ca.certificate_pem),
+    )
+    for _ in range(20_000):
+        proofs.challenge()
+
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def keep_going(step):
+        while not stop.is_set():
+            try:
+                step()
+            except BaseException as exc:  # noqa: BLE001 - the failure under test
+                errors.append(exc)
+                stop.set()
+
+    # Four requests issuing while one sweeps, which is `POST
+    # /v1/auth/challenge` (sweep, then issue) with the steps of overlapping
+    # requests landing on each other.
+    threads = [threading.Thread(target=keep_going, args=(proofs.challenge,))
+               for _ in range(4)]
+    threads.append(threading.Thread(target=keep_going, args=(proofs.sweep,)))
+    for thread in threads:
+        thread.start()
+    stop.wait(0.5)
+    stop.set()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
