@@ -69,6 +69,17 @@ def sanitize_diagnostic(line: str) -> str:
     return safe[:DIAGNOSTIC_LINE_CHARS]
 
 
+def _redact_callback_query(record: logging.LogRecord) -> bool:
+    # Uvicorn logs the client, method, request target, HTTP version and status.
+    args = record.args
+    if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+        path, separator, _ = args[2].partition("?")
+        # The router redirects trailing slashes to the same callback.
+        if separator and path.rstrip("/") == "/auth/callback":
+            record.args = (*args[:2], path, *args[3:])
+    return True
+
+
 def configure_logging(stream=None) -> None:
     """One JSON object per line on stdout, which is what the agent collects.
 
@@ -94,6 +105,7 @@ def configure_logging(stream=None) -> None:
         # Do not ALSO emit through the root logger's handler, or every line is
         # duplicated: once as JSON here and once as plain text there.
         logger.propagate = False
+    logging.getLogger("uvicorn.access").addFilter(_redact_callback_query)
 
 
 class _JsonFormatter(logging.Formatter):
