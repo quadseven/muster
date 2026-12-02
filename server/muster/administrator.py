@@ -100,6 +100,8 @@ RENEWAL_LEASE_S = HTTP_TIMEOUT_S + 5.0
 
 # How often a waiting replica checks whether the lease holder finished.
 RENEWAL_POLL_INTERVAL_S = 0.05
+RENEWAL_COMPLETE_ATTEMPTS = 3
+RENEWAL_COMPLETE_RETRY_INTERVAL_S = 0.05
 
 
 class RenewalStore(Protocol):
@@ -614,18 +616,28 @@ class SignIn:
                 sealed_result = self._seal_renewal(
                     administrator, renewed, completed_at
                 )
-                try:
-                    await asyncio.to_thread(
-                        store.complete_renewal,
-                        token_hash,
-                        owner,
-                        sealed_result,
-                        completed_at,
-                    )
-                except Exception as complete_exc:  # noqa: BLE001 - renewal already succeeded
-                    telemetry.log.debug(
-                        "recording shared renewal result failed: %s", complete_exc
-                    )
+                for attempt in range(RENEWAL_COMPLETE_ATTEMPTS):
+                    try:
+                        await asyncio.to_thread(
+                            store.complete_renewal,
+                            token_hash,
+                            owner,
+                            sealed_result,
+                            completed_at,
+                        )
+                    except Exception as complete_exc:  # noqa: BLE001 - renewal already succeeded
+                        if attempt + 1 == RENEWAL_COMPLETE_ATTEMPTS:
+                            telemetry.log.error(
+                                "recording shared renewal result failed after %s attempts: %s",
+                                RENEWAL_COMPLETE_ATTEMPTS,
+                                complete_exc,
+                            )
+                        else:
+                            await asyncio.sleep(
+                                RENEWAL_COMPLETE_RETRY_INTERVAL_S * (attempt + 1)
+                            )
+                    else:
+                        break
                 self._last_renewal = (
                     renewal_token,
                     administrator,

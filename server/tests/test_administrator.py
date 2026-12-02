@@ -846,6 +846,41 @@ def test_sequential_refresh_across_replicas_reuses_sealed_result_until_ttl(provi
     assert len(provider.token_requests) == 2
 
 
+def test_transient_renewal_completion_failure_retries_before_returning(provider):
+    """A transient shared-store failure after token rotation must not lose the
+    cached result another replica needs to avoid spending the old token again."""
+    from cryptography.fernet import Fernet
+
+    from muster.kith import MemoryRecords
+
+    class FlakyStore(MemoryRecords):
+        completion_attempts = 0
+
+        def complete_renewal(self, *args, **kwargs):
+            self.completion_attempts += 1
+            if self.completion_attempts < 3:
+                raise RuntimeError("temporary database outage")
+            return super().complete_renewal(*args, **kwargs)
+
+    shared_seal = Fernet(Fernet.generate_key())
+    shared_store = FlakyStore()
+    clock = Clock()
+    replica_a = provider.sign_in(
+        clock=clock, flow_seal=shared_seal, renewal_store=shared_store
+    )
+    replica_b = provider.sign_in(
+        clock=clock, flow_seal=shared_seal, renewal_store=shared_store
+    )
+
+    admin_a, tokens_a = run(replica_a.renew("refresh-v1"))
+    admin_b, tokens_b = run(replica_b.renew("refresh-v1"))
+
+    assert shared_store.completion_attempts == 3
+    assert len(provider.token_requests) == 1
+    assert admin_b == admin_a
+    assert tokens_b == tokens_a
+
+
 def test_failed_refresh_releases_shared_lease_for_next_replica(provider):
     """If the winning replica's provider call fails, its lease is released
     immediately so a second replica can retry without waiting for lease expiry."""
