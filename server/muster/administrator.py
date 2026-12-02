@@ -628,10 +628,14 @@ class SignIn:
                     except Exception as complete_exc:  # noqa: BLE001 - renewal already succeeded
                         if attempt + 1 == RENEWAL_COMPLETE_ATTEMPTS:
                             telemetry.log.error(
-                                "recording shared renewal result failed after %s attempts: %s",
+                                "recording shared renewal result failed after %s attempts (%s)",
                                 RENEWAL_COMPLETE_ATTEMPTS,
-                                complete_exc,
+                                type(complete_exc).__name__,
                             )
+                            raise Refused(
+                                Outcome.PROVIDER_UNREACHABLE,
+                                "the shared renewal result could not be recorded",
+                            ) from None
                         else:
                             await asyncio.sleep(
                                 RENEWAL_COMPLETE_RETRY_INTERVAL_S * (attempt + 1)

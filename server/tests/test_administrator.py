@@ -881,6 +881,37 @@ def test_transient_renewal_completion_failure_retries_before_returning(provider)
     assert tokens_b == tokens_a
 
 
+def test_exhausted_renewal_completion_retries_refuse_and_log_error(provider, caplog):
+    """If the shared result cannot be recorded, do not report renewal success."""
+    from cryptography.fernet import Fernet
+
+    from muster.kith import MemoryRecords
+
+    class BrokenCompletionStore(MemoryRecords):
+        completion_attempts = 0
+
+        def complete_renewal(self, *args, **kwargs):
+            self.completion_attempts += 1
+            raise RuntimeError("temporary database outage")
+
+    shared_store = BrokenCompletionStore()
+    sign_in = provider.sign_in(
+        flow_seal=Fernet(Fernet.generate_key()), renewal_store=shared_store
+    )
+
+    with pytest.raises(Refused) as refused:
+        run(sign_in.renew("refresh-v1"))
+
+    assert refused.value.outcome is Outcome.PROVIDER_UNREACHABLE
+    assert shared_store.completion_attempts == 3
+    assert len(provider.token_requests) == 1
+    assert any(
+        record.levelname == "ERROR"
+        and "recording shared renewal result failed after 3 attempts" in record.message
+        for record in caplog.records
+    )
+
+
 def test_failed_refresh_releases_shared_lease_for_next_replica(provider):
     """If the winning replica's provider call fails, its lease is released
     immediately so a second replica can retry without waiting for lease expiry."""
