@@ -589,6 +589,7 @@ class SignIn:
 
             if status == "cached" and sealed:
                 administrator, renewed = self._open_renewal(sealed)
+                self._require_administrator(administrator)
                 self._last_renewal = (
                     renewal_token,
                     administrator,

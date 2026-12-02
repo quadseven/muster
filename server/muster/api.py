@@ -441,20 +441,13 @@ def app_from_env() -> FastAPI:
         )
     multi_replica = multi_replica_from_env()
     flow_seal = administrator.flow_seal_from_env()
-    records = kith_store.records_from_env()
-    if multi_replica:
-        if flow_seal is None:
-            raise RuntimeError(
-                "MUSTER_MULTI_REPLICA is enabled, but MUSTER_OIDC_FLOW_KEY is "
-                "not set. Multi-replica mode requires a shared Fernet key so a "
-                "sign-in started on one replica can finish on another."
-            )
-        if records.describe() == "memory":
-            raise RuntimeError(
-                "MUSTER_MULTI_REPLICA is enabled, but MUSTER_DATABASE_URL is "
-                "not set. Multi-replica mode requires a shared database store "
-                "for refresh-token coordination and enrollment ceremonies."
-            )
+    if multi_replica and flow_seal is None:
+        raise RuntimeError(
+            "MUSTER_MULTI_REPLICA is enabled, but MUSTER_OIDC_FLOW_KEY is "
+            "not set. Multi-replica mode requires a shared Fernet key so a "
+            "sign-in started on one replica can finish on another."
+        )
+    records = kith_store.records_from_env(require_shared=multi_replica)
     import datetime as dt
 
     key_path = os.environ.get("MUSTER_CA_KEY")
