@@ -69,6 +69,27 @@ def sanitize_diagnostic(line: str) -> str:
     return safe[:DIAGNOSTIC_LINE_CHARS]
 
 
+_CALLBACK_QUERY_RE = re.compile(r'(/auth/callback)\?[^"\s]+')
+
+
+class _OAuthCallbackQueryFilter(logging.Filter):
+    """Redact the query string from /auth/callback access-log records.
+
+    Uvicorn writes the full request URL (including query string) to its access
+    log. The OAuth callback carries the authorization code and state as query
+    parameters, which are short-lived secrets that should not be retained in
+    logs. This filter strips the query string from callback records while
+    preserving the method, path, and status.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        if "/auth/callback" in msg and "?" in msg:
+            record.msg = _CALLBACK_QUERY_RE.sub(r"\1", msg)
+            record.args = ()
+        return True
+
+
 def configure_logging(stream=None) -> None:
     """One JSON object per line on stdout, which is what the agent collects.
 
@@ -94,6 +115,9 @@ def configure_logging(stream=None) -> None:
         # Do not ALSO emit through the root logger's handler, or every line is
         # duplicated: once as JSON here and once as plain text there.
         logger.propagate = False
+
+    # Redact OAuth callback query values (code, state) from access logs.
+    logging.getLogger("uvicorn.access").addFilter(_OAuthCallbackQueryFilter())
 
 
 class _JsonFormatter(logging.Formatter):

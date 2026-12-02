@@ -296,6 +296,34 @@ def test_uvicorn_logs_are_not_duplicated():
     assert stream.getvalue().count('"message":"started"') == 1
 
 
+def test_uvicorn_access_redacts_oauth_callback_query():
+    """The /auth/callback query string (code, state) must not reach access logs."""
+    stream = io.StringIO()
+    telemetry.configure_logging(stream)
+    import logging
+    logging.getLogger("uvicorn.access").info(
+        '%s - "%s %s?code=abc&state=def" %d', "10.0.0.1", "GET", "/auth/callback", 200
+    )
+
+    payload = json.loads(stream.getvalue())
+    assert payload["message"] == '10.0.0.1 - "GET /auth/callback" 200'
+    assert "code=abc" not in payload["message"]
+    assert "state=def" not in payload["message"]
+
+
+def test_uvicorn_access_keeps_other_query_strings():
+    """Only /auth/callback is redacted; other paths keep their query strings."""
+    stream = io.StringIO()
+    telemetry.configure_logging(stream)
+    import logging
+    logging.getLogger("uvicorn.access").info(
+        '%s - "%s %s?foo=bar" %d', "10.0.0.1", "GET", "/readyz", 200
+    )
+
+    payload = json.loads(stream.getvalue())
+    assert payload["message"] == '10.0.0.1 - "GET /readyz?foo=bar" 200'
+
+
 def test_diagnostic_sanitizer_removes_secret_values_in_one_place():
     unsafe = (
         'configuration: {"password": "NEVER_EMIT_SENTINEL"}',
