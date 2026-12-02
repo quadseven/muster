@@ -133,7 +133,8 @@ creating it plus a restart is the whole cutover.
     MUSTER_OIDC_TOKEN_URL         where the code is exchanged
     MUSTER_OIDC_CLIENT_ID         the client created above
     MUSTER_OIDC_CLIENT_SECRET     optional
-    MUSTER_OIDC_FLOW_KEY          optional, shared flow-cookie seal for replicas
+    MUSTER_OIDC_FLOW_KEY          optional (required when MUSTER_MULTI_REPLICA=true)
+    MUSTER_MULTI_REPLICA          optional, true enforces shared flow key and database at startup
     MUSTER_OIDC_END_SESSION_URL   optional, and worth setting - see below
     MUSTER_ADMIN_SUBJECTS         comma separated `sub` claims
 
@@ -186,8 +187,13 @@ To let a callback land on any replica, generate a Fernet key with
 on every replica of this deployment through its secret manager. A malformed key
 stops startup. With the setting empty, each process generates its own key and a
 restart drops sign-ins in flight. Rotating the shared key invalidates flows
-sealed with the previous key. Refresh-token coordination and rolling-restart
-verification are tracked in muster#250.
+sealed with the previous key. Set `MUSTER_MULTI_REPLICA=true` on multi-replica
+deployments so startup refuses to proceed if `MUSTER_OIDC_FLOW_KEY` or
+`MUSTER_DATABASE_URL` is missing. When a shared store is configured, concurrent
+refresh-token exchanges across replicas coordinate through the `admin_renewal`
+table using a SHA-256 hash of the refresh token and a Fernet-sealed result
+(`muster#250`), so two replicas refreshing the same session do not spend a
+rotating refresh token twice.
 
 That cookie is `SameSite=Lax` rather than `Strict` deliberately: the callback is
 a top-level GET navigation *from* the provider, which is cross-site, and Strict

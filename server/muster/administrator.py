@@ -45,11 +45,14 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from enum import Enum
+from typing import Protocol
 
 import httpx
 import jwt
 from cryptography.fernet import Fernet, InvalidToken
 from jwt.algorithms import RSAAlgorithm
+
+from muster import telemetry
 
 # Everything a session needs and nothing more. `openid` is what makes this an
 # OIDC request at all (without it the provider hands back a bare OAuth token
@@ -89,6 +92,35 @@ HTTP_TIMEOUT_S = 10.0
 # so it is seconds rather than minutes: any longer and a refresh token that has
 # been spent keeps buying a session for no reason.
 RENEWAL_MEMORY_S = 30.0
+
+# How long one replica may hold the shared refresh-exchange lease before another
+# replica assumes it died and takes over. Covers one provider HTTP timeout plus
+# small margin.
+RENEWAL_LEASE_S = HTTP_TIMEOUT_S + 5.0
+
+# How often a waiting replica checks whether the lease holder finished.
+RENEWAL_POLL_INTERVAL_S = 0.05
+RENEWAL_COMPLETE_ATTEMPTS = 3
+RENEWAL_COMPLETE_RETRY_INTERVAL_S = 0.05
+
+
+class RenewalStore(Protocol):
+    """Shared coordination for administrator refresh-token exchange (muster#250)."""
+
+    def claim_renewal(
+        self,
+        token_hash: str,
+        owner: str,
+        now: float,
+        lease_s: float,
+        memory_s: float,
+    ) -> tuple[str, str | None]: ...
+
+    def complete_renewal(
+        self, token_hash: str, owner: str, sealed_result: str, now: float
+    ) -> None: ...
+
+    def release_renewal(self, token_hash: str, owner: str) -> None: ...
 
 
 class Outcome(str, Enum):
@@ -315,6 +347,7 @@ class SignIn:
         transport: httpx.AsyncBaseTransport | None = None,
         *,
         flow_seal: Fernet | None = None,
+        renewal_store: RenewalStore | None = None,
     ) -> None:
         self.provider = provider
         self.administrators = administrators
@@ -330,6 +363,7 @@ class SignIn:
         self._flow_seal = (
             flow_seal if flow_seal is not None else Fernet(Fernet.generate_key())
         )
+        self._renewal_store = renewal_store
         self._keys: dict[str, dict] = {}
         # NEGATIVE INFINITY, NOT ZERO. "Never fetched" has to read as older than
         # the interval whatever the clock counts from. Zero works against a wall
@@ -448,7 +482,9 @@ class SignIn:
         all carry the same expired session and the same refresh token. The lock
         makes the first one do the exchange; the memory is what the others get,
         because re-presenting a refresh token a provider has already rotated is
-        a replay, and it is answered as one.
+        a replay, and it is answered as one. When a shared `renewal_store` is
+        wired, that lock and short-lived sealed memory are shared across
+        replicas (muster#250).
         """
         async with self._renewal_lock:
             remembered = self._last_renewal
@@ -459,28 +495,167 @@ class SignIn:
             ):
                 return remembered[1], remembered[2]
 
-            payload = {
-                "grant_type": "refresh_token",
-                "refresh_token": renewal_token,
-                "client_id": self.provider.client_id,
+            if self._renewal_store is None:
+                administrator, renewed = await self._exchange_renewal(renewal_token)
+                self._last_renewal = (
+                    renewal_token,
+                    administrator,
+                    renewed,
+                    self.clock(),
+                )
+                return administrator, renewed
+
+            return await self._renew_shared(renewal_token)
+
+    async def _exchange_renewal(
+        self, renewal_token: str
+    ) -> tuple[Administrator, Tokens]:
+        payload = {
+            "grant_type": "refresh_token",
+            "refresh_token": renewal_token,
+            "client_id": self.provider.client_id,
+        }
+        granted = await self._post_to_token_endpoint(payload)
+        # A provider that does not rotate refresh tokens returns none here,
+        # and the caller must keep the one it already has rather than
+        # clearing it.
+        administrator, tokens = await self._session_from(
+            granted, expect_nonce=None
+        )
+        return administrator, Tokens(
+            session=tokens.session, renewal=tokens.renewal or renewal_token
+        )
+
+    def _seal_renewal(
+        self, administrator: Administrator, tokens: Tokens, now: float
+    ) -> str:
+        payload = json.dumps(
+            {
+                "subject": administrator.subject,
+                "email": administrator.email,
+                "session": tokens.session,
+                "renewal": tokens.renewal,
             }
-            granted = await self._post_to_token_endpoint(payload)
-            # A provider that does not rotate refresh tokens returns none here,
-            # and the caller must keep the one it already has rather than
-            # clearing it.
-            administrator, tokens = await self._session_from(
-                granted, expect_nonce=None
+        ).encode()
+        return self._flow_seal.encrypt_at_time(payload, int(now)).decode()
+
+    def _open_renewal(self, sealed: str) -> tuple[Administrator, Tokens]:
+        try:
+            opened = json.loads(
+                self._flow_seal.decrypt_at_time(
+                    sealed.encode(), int(RENEWAL_MEMORY_S), int(self.clock())
+                )
             )
-            renewed = Tokens(
-                session=tokens.session, renewal=tokens.renewal or renewal_token
+            return (
+                Administrator(
+                    subject=str(opened["subject"]),
+                    email=str(opened.get("email") or ""),
+                ),
+                Tokens(
+                    session=str(opened["session"]),
+                    renewal=opened.get("renewal") or None,
+                ),
             )
-            self._last_renewal = (
-                renewal_token,
-                administrator,
-                renewed,
-                self.clock(),
-            )
-            return administrator, renewed
+        except (InvalidToken, ValueError, KeyError, TypeError) as exc:
+            raise Refused(
+                Outcome.PROVIDER_UNREACHABLE,
+                "the shared renewal result could not be opened",
+            ) from exc
+
+    async def _renew_shared(
+        self, renewal_token: str
+    ) -> tuple[Administrator, Tokens]:
+        assert self._renewal_store is not None
+        store = self._renewal_store
+        token_hash = hashlib.sha256(renewal_token.encode()).hexdigest()
+        owner = secrets.token_urlsafe(16)
+        deadline = time.monotonic() + RENEWAL_LEASE_S
+
+        while True:
+            try:
+                status, sealed = await asyncio.to_thread(
+                    store.claim_renewal,
+                    token_hash,
+                    owner,
+                    self.clock(),
+                    RENEWAL_LEASE_S,
+                    RENEWAL_MEMORY_S,
+                )
+            except Exception as exc:  # noqa: BLE001 - any store outage is retryable
+                raise Refused(
+                    Outcome.PROVIDER_UNREACHABLE,
+                    f"the shared renewal store is unreachable: {exc}",
+                ) from exc
+
+            if status == "cached" and sealed:
+                administrator, renewed = self._open_renewal(sealed)
+                self._last_renewal = (
+                    renewal_token,
+                    administrator,
+                    renewed,
+                    self.clock(),
+                )
+                return administrator, renewed
+
+            if status == "claimed":
+                try:
+                    administrator, renewed = await self._exchange_renewal(
+                        renewal_token
+                    )
+                except BaseException:
+                    try:
+                        await asyncio.to_thread(
+                            store.release_renewal, token_hash, owner
+                        )
+                    except Exception as release_exc:  # noqa: BLE001 - keep original failure
+                        telemetry.log.debug(
+                            "releasing renewal lease failed: %s", release_exc
+                        )
+                    raise
+                completed_at = self.clock()
+                sealed_result = self._seal_renewal(
+                    administrator, renewed, completed_at
+                )
+                for attempt in range(RENEWAL_COMPLETE_ATTEMPTS):
+                    try:
+                        await asyncio.to_thread(
+                            store.complete_renewal,
+                            token_hash,
+                            owner,
+                            sealed_result,
+                            completed_at,
+                        )
+                    except Exception as complete_exc:  # noqa: BLE001 - renewal already succeeded
+                        if attempt + 1 == RENEWAL_COMPLETE_ATTEMPTS:
+                            telemetry.log.error(
+                                "recording shared renewal result failed after %s attempts (%s)",
+                                RENEWAL_COMPLETE_ATTEMPTS,
+                                type(complete_exc).__name__,
+                            )
+                            raise Refused(
+                                Outcome.PROVIDER_UNREACHABLE,
+                                "the shared renewal result could not be recorded",
+                            ) from None
+                        else:
+                            await asyncio.sleep(
+                                RENEWAL_COMPLETE_RETRY_INTERVAL_S * (attempt + 1)
+                            )
+                    else:
+                        break
+                self._last_renewal = (
+                    renewal_token,
+                    administrator,
+                    renewed,
+                    completed_at,
+                )
+                return administrator, renewed
+
+            if time.monotonic() >= deadline:
+                raise Refused(
+                    Outcome.PROVIDER_UNREACHABLE,
+                    "timed out waiting for another replica to finish session renewal",
+                )
+            await asyncio.sleep(RENEWAL_POLL_INTERVAL_S)
 
     async def _post_to_token_endpoint(self, payload: dict) -> dict:
         auth = None

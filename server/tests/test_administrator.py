@@ -725,6 +725,243 @@ def test_a_provider_that_does_not_rotate_keeps_the_token_we_have(provider):
     assert tokens.renewal == "the-one-we-already-had"
 
 
+def test_concurrent_refresh_across_two_replicas_exchanges_once_and_keeps_family(
+    provider,
+):
+    """muster#250: two replicas receiving concurrent requests with the same
+    expired session and rotating refresh token must coordinate through the
+    shared store so only one calls the provider, and both return the same
+    renewed session without triggering token-family reuse revocation.
+    """
+    from cryptography.fernet import Fernet
+
+    from muster.kith import MemoryRecords
+
+    family_revoked = False
+    active_refresh = "refresh-v1"
+    used_refreshes: set[str] = set()
+    first_in_flight = asyncio.Event()
+    release_provider = asyncio.Event()
+    refresh_calls = 0
+
+    async def rotating_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active_refresh, family_revoked, refresh_calls
+        url = str(request.url)
+        if url.startswith(JWKS_URL):
+            provider.jwks_fetches += 1
+            return httpx.Response(200, json=provider.jwks())
+        if url.startswith(TOKEN_URL):
+            form = dict(urllib.parse.parse_qsl(request.content.decode()))
+            presented = form.get("refresh_token", "")
+            refresh_calls += 1
+            if refresh_calls == 1:
+                first_in_flight.set()
+                await release_provider.wait()
+            if family_revoked or presented in used_refreshes or presented != active_refresh:
+                family_revoked = True
+                return httpx.Response(400, json={"error": "invalid_grant"})
+            used_refreshes.add(presented)
+            active_refresh = f"refresh-v{refresh_calls + 1}"
+            return httpx.Response(
+                200,
+                json={
+                    "id_token": provider.id_token(),
+                    "refresh_token": active_refresh,
+                    "token_type": "Bearer",
+                },
+            )
+        raise AssertionError(f"unexpected URL {url}")
+
+    transport = httpx.MockTransport(rotating_handler)
+    shared_seal = Fernet(Fernet.generate_key())
+    shared_store = MemoryRecords()
+    clock = Clock()
+    replica_a = provider.sign_in(
+        transport=transport,
+        clock=clock,
+        flow_seal=shared_seal,
+        renewal_store=shared_store,
+    )
+    replica_b = provider.sign_in(
+        transport=transport,
+        clock=clock,
+        flow_seal=shared_seal,
+        renewal_store=shared_store,
+    )
+
+    async def race():
+        task_a = asyncio.create_task(replica_a.renew("refresh-v1"))
+        await first_in_flight.wait()
+        task_b = asyncio.create_task(replica_b.renew("refresh-v1"))
+        await asyncio.sleep(0.05)
+        release_provider.set()
+        return await asyncio.gather(task_a, task_b)
+
+    (admin_a, tokens_a), (admin_b, tokens_b) = run(race())
+
+    assert not family_revoked
+    assert refresh_calls == 1
+    assert admin_a.subject == ADMIN_SUBJECT
+    assert admin_b == admin_a
+    assert tokens_a == tokens_b
+    assert tokens_a.renewal == "refresh-v2"
+
+
+def test_sequential_refresh_across_replicas_reuses_sealed_result_until_ttl(provider):
+    """A second replica arriving within RENEWAL_MEMORY_S with the old refresh
+    token gets the cached answer without hitting the provider; after the TTL
+    expires, a new exchange is performed. Stored bytes stay encrypted."""
+    from cryptography.fernet import Fernet
+
+    from muster.kith import MemoryRecords
+
+    shared_seal = Fernet(Fernet.generate_key())
+    shared_store = MemoryRecords()
+    clock = Clock()
+    replica_a = provider.sign_in(
+        clock=clock, flow_seal=shared_seal, renewal_store=shared_store
+    )
+    replica_b = provider.sign_in(
+        clock=clock, flow_seal=shared_seal, renewal_store=shared_store
+    )
+
+    provider.refresh_token = "rotated-refresh-secret"
+    admin_a, tokens_a = run(replica_a.renew("original-refresh-secret"))
+
+    # Neither the original refresh token nor the returned tokens appear in
+    # plaintext anywhere in the shared store.
+    dumped = repr(shared_store._renewals)
+    assert "original-refresh-secret" not in dumped
+    assert "rotated-refresh-secret" not in dumped
+    assert tokens_a.session not in dumped
+
+    clock.advance(administrator.RENEWAL_MEMORY_S / 2)
+    admin_b, tokens_b = run(replica_b.renew("original-refresh-secret"))
+    assert len(provider.token_requests) == 1
+    assert admin_b == admin_a
+    assert tokens_b == tokens_a
+
+    clock.advance(administrator.RENEWAL_MEMORY_S + 1)
+    run(replica_b.renew("original-refresh-secret"))
+    assert len(provider.token_requests) == 2
+
+
+def test_transient_renewal_completion_failure_retries_before_returning(provider):
+    """A transient shared-store failure after token rotation must not lose the
+    cached result another replica needs to avoid spending the old token again."""
+    from cryptography.fernet import Fernet
+
+    from muster.kith import MemoryRecords
+
+    class FlakyStore(MemoryRecords):
+        completion_attempts = 0
+
+        def complete_renewal(self, *args, **kwargs):
+            self.completion_attempts += 1
+            if self.completion_attempts < 3:
+                raise RuntimeError("temporary database outage")
+            return super().complete_renewal(*args, **kwargs)
+
+    shared_seal = Fernet(Fernet.generate_key())
+    shared_store = FlakyStore()
+    clock = Clock()
+    replica_a = provider.sign_in(
+        clock=clock, flow_seal=shared_seal, renewal_store=shared_store
+    )
+    replica_b = provider.sign_in(
+        clock=clock, flow_seal=shared_seal, renewal_store=shared_store
+    )
+
+    admin_a, tokens_a = run(replica_a.renew("refresh-v1"))
+    admin_b, tokens_b = run(replica_b.renew("refresh-v1"))
+
+    assert shared_store.completion_attempts == 3
+    assert len(provider.token_requests) == 1
+    assert admin_b == admin_a
+    assert tokens_b == tokens_a
+
+
+def test_exhausted_renewal_completion_retries_refuse_and_log_error(provider, caplog):
+    """If the shared result cannot be recorded, do not report renewal success."""
+    from cryptography.fernet import Fernet
+
+    from muster.kith import MemoryRecords
+
+    class BrokenCompletionStore(MemoryRecords):
+        completion_attempts = 0
+
+        def complete_renewal(self, *args, **kwargs):
+            self.completion_attempts += 1
+            raise RuntimeError("temporary database outage")
+
+    shared_store = BrokenCompletionStore()
+    sign_in = provider.sign_in(
+        flow_seal=Fernet(Fernet.generate_key()), renewal_store=shared_store
+    )
+
+    with pytest.raises(Refused) as refused:
+        run(sign_in.renew("refresh-v1"))
+
+    assert refused.value.outcome is Outcome.PROVIDER_UNREACHABLE
+    assert shared_store.completion_attempts == 3
+    assert len(provider.token_requests) == 1
+    assert any(
+        record.levelname == "ERROR"
+        and "recording shared renewal result failed after 3 attempts" in record.message
+        for record in caplog.records
+    )
+
+
+def test_failed_refresh_releases_shared_lease_for_next_replica(provider):
+    """If the winning replica's provider call fails, its lease is released
+    immediately so a second replica can retry without waiting for lease expiry."""
+    from cryptography.fernet import Fernet
+
+    from muster.kith import MemoryRecords
+
+    shared_seal = Fernet(Fernet.generate_key())
+    shared_store = MemoryRecords()
+    clock = Clock()
+    replica_a = provider.sign_in(
+        clock=clock, flow_seal=shared_seal, renewal_store=shared_store
+    )
+    replica_b = provider.sign_in(
+        clock=clock, flow_seal=shared_seal, renewal_store=shared_store
+    )
+
+    provider.token_status = 503
+    with pytest.raises(Refused) as failed:
+        run(replica_a.renew("refresh-v1"))
+    assert failed.value.outcome is Outcome.PROVIDER_REFUSED
+
+    provider.token_status = 200
+    admin, tokens = run(replica_b.renew("refresh-v1"))
+    assert admin.subject == ADMIN_SUBJECT
+    assert tokens.session
+
+
+def test_unreachable_renewal_store_refuses_with_retryable_outcome(provider):
+    """An unreachable shared store must refuse with PROVIDER_UNREACHABLE so the
+    middleware keeps the browser's cookies rather than signing the operator out
+    or racing uncoordinated refresh exchanges."""
+
+    class BrokenStore:
+        def claim_renewal(self, *args, **kwargs):
+            raise RuntimeError("database down")
+
+        def complete_renewal(self, *args, **kwargs):
+            raise RuntimeError("database down")
+
+        def release_renewal(self, *args, **kwargs):
+            raise RuntimeError("database down")
+
+    sign_in = provider.sign_in(renewal_store=BrokenStore())
+    with pytest.raises(Refused) as refused:
+        run(sign_in.renew("refresh-v1"))
+    assert refused.value.outcome is Outcome.PROVIDER_UNREACHABLE
+    assert provider.token_requests == []
+
+
 # ---- configuration --------------------------------------------------------
 
 

@@ -34,7 +34,6 @@ from muster.api import State, create_app
 from muster.device_channel import _take_diagnostic_slot
 from muster.ca import Authority
 from muster.enroll import (
-    DEFAULT_CODE_TTL_S,
     DEFAULT_SCANNED_CODE_TTL_S,
     MAX_ATTEMPTS,
     Enrollment,
@@ -3141,6 +3140,222 @@ def test_administrator_sign_in_refuses_a_bad_flow_key_at_startup(
 
     captured = capfd.readouterr()
     assert all(bad_key not in output for output in (str(caught.value), *captured))
+
+
+@pytest.mark.parametrize(
+    ("missing", "expected_match"),
+    [
+        ("flow-key", "MUSTER_OIDC_FLOW_KEY"),
+        ("database", "MUSTER_DATABASE_URL"),
+        ("bad-flag", "MUSTER_MULTI_REPLICA"),
+    ],
+)
+def test_multi_replica_mode_refuses_missing_or_invalid_shared_config_at_startup(
+    monkeypatch, tmp_path, missing, expected_match
+):
+    """muster#250: multi-replica mode must fail clearly at startup when shared
+    flow sealing or the shared store is missing, or when the flag is invalid."""
+    from muster.api import app_from_env
+
+    _ca_on_disk(tmp_path, monkeypatch)
+    _configure_sign_in(monkeypatch)
+    monkeypatch.setenv("MUSTER_ADMIN_SUBJECTS", "s-0001-administrator")
+    monkeypatch.setenv("MUSTER_MULTI_REPLICA", "true")
+    monkeypatch.setenv("MUSTER_OIDC_FLOW_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv(
+        "MUSTER_DATABASE_URL",
+        "postgresql://user:pass@db.example.invalid:5432/muster",
+    )
+
+    if missing == "flow-key":
+        monkeypatch.delenv("MUSTER_OIDC_FLOW_KEY", raising=False)
+    elif missing == "database":
+        monkeypatch.delenv("MUSTER_DATABASE_URL", raising=False)
+    elif missing == "bad-flag":
+        monkeypatch.setenv("MUSTER_MULTI_REPLICA", "sometimes")
+
+    with pytest.raises(RuntimeError, match=expected_match):
+        app_from_env()
+
+
+def test_multi_replica_mode_starts_when_shared_configuration_is_present(
+    monkeypatch, tmp_path
+):
+    from muster.api import app_from_env
+
+    _ca_on_disk(tmp_path, monkeypatch)
+    _configure_sign_in(monkeypatch)
+    monkeypatch.setenv("MUSTER_ADMIN_SUBJECTS", "s-0001-administrator")
+    monkeypatch.setenv("MUSTER_MULTI_REPLICA", "true")
+    monkeypatch.setenv("MUSTER_OIDC_FLOW_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv(
+        "MUSTER_DATABASE_URL",
+        "postgresql://user:pass@db.example.invalid:5432/muster",
+    )
+
+    app = app_from_env()
+    ready = TestClient(app).get("/readyz")
+    assert ready.status_code == 200
+    assert ready.json()["status"] == "ok"
+
+
+def _rotating_refresh_transport(provider):
+    """Simulate rotation and revoke the token family on reuse."""
+    import httpx as httpx_lib
+
+    family_revoked = False
+    active_refresh = "refresh-v1"
+    used_refreshes: set[str] = set()
+    refresh_calls = 0
+
+    def rotating_handler(request: httpx_lib.Request) -> httpx_lib.Response:
+        nonlocal active_refresh, family_revoked, refresh_calls
+        url = str(request.url)
+        if url.startswith(provider.config.jwks_url):
+            provider.jwks_fetches += 1
+            return httpx_lib.Response(200, json=provider.jwks())
+        if url.startswith(provider.config.token_url):
+            form = dict(urllib.parse.parse_qsl(request.content.decode()))
+            provider.token_requests.append({"form": form})
+            if form.get("grant_type") == "authorization_code":
+                return httpx_lib.Response(
+                    200,
+                    json={
+                        "id_token": provider.id_token(nonce=provider.last_nonce),
+                        "refresh_token": active_refresh,
+                        "token_type": "Bearer",
+                    },
+                )
+            presented = form.get("refresh_token", "")
+            refresh_calls += 1
+            if (
+                family_revoked
+                or presented in used_refreshes
+                or presented != active_refresh
+            ):
+                family_revoked = True
+                return httpx_lib.Response(400, json={"error": "invalid_grant"})
+            used_refreshes.add(presented)
+            active_refresh = f"refresh-v{refresh_calls + 1}"
+            return httpx_lib.Response(
+                200,
+                json={
+                    "id_token": provider.id_token(),
+                    "refresh_token": active_refresh,
+                    "token_type": "Bearer",
+                },
+            )
+        raise AssertionError(f"unexpected URL {url}")
+
+    def assert_single_refresh():
+        assert not family_revoked
+        assert refresh_calls == 1
+
+    return httpx_lib.MockTransport(rotating_handler), assert_single_refresh
+
+
+def _present_device_for_restart(client):
+    code = client.post("/v1/enroll/codes", json={})
+    assert code.status_code == 201
+    csr_pem, device_key = _csr_pem(common_name="Pixel 6a")
+    presented = client.post(
+        "/v1/enroll/requests",
+        json={
+            "code": code.json()["code"],
+            "csr_pem": csr_pem,
+            "device_name": "Pixel 6a",
+        },
+    )
+    assert presented.status_code == 202
+    return device_key, presented.json()
+
+
+def test_rolling_restart_with_two_replicas_preserves_sign_in_refresh_and_check_ins(
+    monkeypatch, tmp_path, provider
+):
+    """muster#250: a rolling restart across two replicas sharing the flow key
+    and database store preserves administrator sign-in, rotating refresh-token
+    renewal across replicas, and enrolled device check-ins."""
+    from muster import administrator
+    from muster.api import app_from_env
+
+    _ca_on_disk(tmp_path, monkeypatch)
+    _configure_sign_in(monkeypatch)
+    monkeypatch.setenv("MUSTER_ADMIN_SUBJECTS", provider.subject)
+    monkeypatch.setenv("MUSTER_OIDC_FLOW_KEY", Fernet.generate_key().decode())
+    monkeypatch.delenv("MUSTER_MULTI_REPLICA", raising=False)
+
+    shared_records = kith_store.MemoryRecords()
+    monkeypatch.setattr(kith_store, "records_from_env", lambda: shared_records)
+
+    transport, assert_single_refresh = _rotating_refresh_transport(provider)
+    clock = [dt.datetime.now(dt.timezone.utc).timestamp()]
+    real_sign_in = administrator.SignIn
+
+    def use_test_provider(**settings):
+        return real_sign_in(
+            **settings, transport=transport, clock=lambda: clock[0]
+        )
+
+    monkeypatch.setattr(administrator, "SignIn", use_test_provider)
+
+    # Start replicas 1 and 2.
+    replica_1 = TestClient(app_from_env(), base_url="https://enroll.muster.example")
+    replica_2 = TestClient(app_from_env(), base_url="https://enroll.muster.example")
+
+    # 1. Admin starts sign-in on replica 1; replica 1 shuts down (rolling restart);
+    #    callback completes on replica 2.
+    started = replica_1.get("/auth/signin", follow_redirects=False)
+    assert started.status_code == 303
+    code, state_param = provider.redeem(started.headers["location"])
+    replica_2.cookies.update(replica_1.cookies)
+    replica_1.close()
+
+    landed = replica_2.get(
+        "/auth/callback",
+        params={"code": code, "state": state_param},
+        follow_redirects=False,
+    )
+    assert landed.status_code == 303, landed.text
+    assert replica_2.get("/v1/session").json()["signed_in"] is True
+
+    # 2. Enroll a device via replica 2, then bring up replacement replica 3.
+    device_key, presented = _present_device_for_restart(replica_2)
+    request_id = presented["request_id"]
+
+    # Replacement replica 3 comes up during rolling restart; vouches and device collects.
+    replica_3 = TestClient(app_from_env(), base_url="https://enroll.muster.example")
+    replica_3.cookies.update(replica_2.cookies)
+    vouched = replica_3.post(
+        f"/v1/enroll/requests/{request_id}/vouch",
+        json={"fingerprint": presented["fingerprint"]},
+    )
+    assert vouched.status_code == 200
+    cert_pem = _collect_pem(replica_2, presented).encode()
+
+    # Enrolled device check-ins succeed on both replica 2 and replica 3.
+    assert _prove(replica_2, device_key, cert_pem).status_code == 200
+    assert _prove(replica_3, device_key, cert_pem).status_code == 200
+
+    # 3. Session expires: browser sends requests with the expired session and
+    #    same rotating refresh token to replica 2 and replica 3. Both succeed
+    #    with a single provider refresh call and no family revocation.
+    expired_token = provider.id_token(expires_in=-120)
+    for client in (replica_2, replica_3):
+        client.cookies.set("muster_session", expired_token)
+        client.cookies.set("muster_renewal", "refresh-v1")
+
+    res_2 = replica_2.get("/v1/session")
+    res_3 = replica_3.get("/v1/session")
+    assert res_2.status_code == 200 and res_2.json()["signed_in"] is True
+    assert res_3.status_code == 200 and res_3.json()["signed_in"] is True
+    assert_single_refresh()
+
+    # Replica 2 now shuts down; replica 3 continues serving admin + device check-ins.
+    replica_2.close()
+    assert replica_3.get("/v1/session").json()["signed_in"] is True
+    assert _prove(replica_3, device_key, cert_pem).status_code == 200
+    replica_3.close()
 
 
 @pytest.mark.parametrize(

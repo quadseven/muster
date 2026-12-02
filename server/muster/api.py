@@ -399,6 +399,23 @@ def create_app(state: State) -> FastAPI:
     return app
 
 
+def multi_replica_from_env(env: dict | None = None) -> bool:
+    """Whether this deployment runs more than one replica (muster#250).
+
+    When true, startup refuses to continue without both a shared flow-cookie
+    key (`MUSTER_OIDC_FLOW_KEY`) and a shared store (`MUSTER_DATABASE_URL`).
+    """
+    source = os.environ if env is None else env
+    raw = source.get("MUSTER_MULTI_REPLICA", "").strip().lower()
+    if raw in ("", "false", "0", "no"):
+        return False
+    if raw in ("true", "1", "yes"):
+        return True
+    raise RuntimeError(
+        f"MUSTER_MULTI_REPLICA must be true or false, got {raw!r}."
+    )
+
+
 def app_from_env() -> FastAPI:
     """Wire from the environment, refusing to start if there is no way in."""
     provider = administrator.Provider.from_env()
@@ -422,6 +439,22 @@ def app_from_env() -> FastAPI:
             "provider an administrator of muster. Set it to the subject claims "
             "allowed to vouch for devices."
         )
+    multi_replica = multi_replica_from_env()
+    flow_seal = administrator.flow_seal_from_env()
+    records = kith_store.records_from_env()
+    if multi_replica:
+        if flow_seal is None:
+            raise RuntimeError(
+                "MUSTER_MULTI_REPLICA is enabled, but MUSTER_OIDC_FLOW_KEY is "
+                "not set. Multi-replica mode requires a shared Fernet key so a "
+                "sign-in started on one replica can finish on another."
+            )
+        if records.describe() == "memory":
+            raise RuntimeError(
+                "MUSTER_MULTI_REPLICA is enabled, but MUSTER_DATABASE_URL is "
+                "not set. Multi-replica mode requires a shared database store "
+                "for refresh-token coordination and enrollment ceremonies."
+            )
     import datetime as dt
 
     key_path = os.environ.get("MUSTER_CA_KEY")
@@ -485,6 +518,8 @@ def app_from_env() -> FastAPI:
         crl_url=crl_url,
         ocsp_url=ocsp_url,
         administrators=len(subjects),
+        multi_replica=multi_replica,
+        flow_key_shared=flow_seal is not None,
     )
 
     authority = Authority.load(
@@ -501,7 +536,8 @@ def app_from_env() -> FastAPI:
         provider=provider,
         administrators=subjects,
         redirect_uri=base_url.rstrip("/") + "/auth/callback",
-        flow_seal=administrator.flow_seal_from_env(),
+        flow_seal=flow_seal,
+        renewal_store=records,
     )
 
     # The kith is wired from the environment too, and it does NOT refuse to
@@ -510,10 +546,9 @@ def app_from_env() -> FastAPI:
     # the thing that decides whether devices can renew, which is the one
     # property this design exists to avoid.
     #
-    # The enrollment ceremony shares the same store (muster#243): one records
-    # object, handed to both the kith and the pairing-code state machine, so
-    # a code minted by one replica is claimable on another.
-    records = kith_store.records_from_env()
+    # The enrollment ceremony and administrator refresh coordination share the
+    # same store (muster#243, muster#250): one records object, handed to the
+    # kith, the pairing-code state machine, and sign-in renewal.
     kith = kith_store.Kith(
         records,
         clock=lambda: dt.datetime.now(dt.timezone.utc),
