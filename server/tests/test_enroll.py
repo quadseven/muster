@@ -952,3 +952,13 @@ def test_a_control_or_surrogate_in_a_device_name_is_refused(bad, why):
 )
 def test_ordinary_names_in_any_script_are_still_accepted(good):
     assert clean_device_name(good) == good.strip()
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["a | b", "<b>Pixel</b>", "Pixel; DROP", "50% off & more", "back\\slash", "Zoë", "tab-free  two spaces"],
+)
+def test_a_name_with_no_edge_whitespace_comes_back_exactly(name):
+    # The check refuses; it never rewrites. Punctuation and markup-looking text
+    # are a device's own words and are returned unchanged (muster#275 review).
+    assert clean_device_name(name) == name
