@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import io
+import json
 import os
 import urllib.parse
 from email.utils import format_datetime
@@ -2644,6 +2645,36 @@ def test_a_name_a_certificate_or_a_database_cannot_hold_is_refused_at_the_door()
         response = client.post(
             "/v1/enroll/requests",
             json={"code": code, "csr_pem": csr, "device_name": bad},
+        )
+        assert response.status_code == 400, f"{why} was accepted: {response.text}"
+
+    assert records.roll() == [], "a refused name still reached the kith"
+
+
+def test_a_lone_surrogate_or_c1_control_in_a_name_is_refused_at_the_door():
+    """muster#275: a lone surrogate cannot be a Common Name or a Postgres text
+    value, and a C1 control prints one string as another. Both are refused with
+    400 and nothing is stored. The body is raw JSON, the way a device sends it:
+    the escape \\ud800 parses to a one-character string that UTF-8 cannot hold."""
+    state, records = _kith_state()
+    client = TestClient(create_app(state))
+
+    for bad, why in [
+        ("Pixel\\ud8006a", "a lone surrogate"),
+        ("Pixel\\u00856a", "U+0085 NEXT LINE"),
+        ("Pixel\\u009b31m", "U+009B, the 8-bit CSI"),
+    ]:
+        code = client.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
+        csr, _key = _csr_pem()
+        body = '{"code": %s, "csr_pem": %s, "device_name": "%s"}' % (
+            json.dumps(code),
+            json.dumps(csr),
+            bad,
+        )
+        response = client.post(
+            "/v1/enroll/requests",
+            content=body.encode("ascii"),
+            headers={"content-type": "application/json"},
         )
         assert response.status_code == 400, f"{why} was accepted: {response.text}"
 

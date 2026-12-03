@@ -29,6 +29,7 @@ from muster.enroll import (
     Outcome,
     Refused,
     Shape,
+    clean_device_name,
     fingerprint,
 )
 
@@ -923,3 +924,31 @@ def test_an_unreachable_store_refuses_rather_than_minting_locally():
     down = Enrollment(clock=Clock(), store=Down())
     with pytest.raises(CeremonyUnreachable):
         down.mint()
+
+
+# muster#275: the door check refuses every control character (Cc: C0, DEL and
+# C1) and every surrogate code point (Cs), not only C0 and DEL.
+@pytest.mark.parametrize(
+    "bad, why",
+    [
+        ("Pixel\ud8006a", "a lone surrogate, which UTF-8 cannot encode"),
+        ("Pixel\udfff", "a lone low surrogate"),
+        ("Pixel\x856a", "U+0085 NEXT LINE, a C1 control"),
+        ("Pixel\x9b31m", "U+009B, the 8-bit control sequence introducer"),
+        ("Pixel\x80", "U+0080, the first C1 control"),
+        ("Pixel\x9f", "U+009F, the last C1 control"),
+        ("Pixel\x7f", "DEL"),
+        ("Pixel\x1b", "ESC, a C0 control"),
+    ],
+)
+def test_a_control_or_surrogate_in_a_device_name_is_refused(bad, why):
+    with pytest.raises(ValueError):
+        clean_device_name(bad)
+
+
+@pytest.mark.parametrize(
+    "good",
+    ["Pixel 6a", "Zo\u00eb's phone", "\u6211\u7684\u624b\u673a", "Telefon \u0161\u010d", "Kid's tablet \U0001F680", "\u00a0Pixel"],
+)
+def test_ordinary_names_in_any_script_are_still_accepted(good):
+    assert clean_device_name(good) == good.strip()
