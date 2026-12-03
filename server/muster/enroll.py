@@ -78,6 +78,7 @@ import math
 import re
 import secrets
 import threading
+import unicodedata
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Protocol
@@ -309,8 +310,19 @@ def clean_device_name(name: str) -> str:
             f"a device name may be at most {MAX_DEVICE_NAME} characters, "
             f"which is the limit a certificate's Common Name has"
         )
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in cleaned):
-        raise ValueError("a device name may not contain control characters")
+    # Cc is every control character: C0, DEL and C1 (U+0080 to U+009F, where
+    # U+0085 is a line break and U+009B opens an escape sequence). Cs is a
+    # lone surrogate, which a JSON escape can carry but UTF-8 cannot encode, so
+    # it could be neither a Common Name nor a Postgres text value (muster#275).
+    for c in cleaned:
+        kind = unicodedata.category(c)
+        if kind == "Cc":
+            raise ValueError("a device name may not contain control characters")
+        if kind == "Cs":
+            raise ValueError(
+                "a device name may not contain a lone surrogate, "
+                "which is not a character"
+            )
     return cleaned
 
 
