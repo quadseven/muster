@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import socket
 
 import pytest
@@ -286,6 +287,31 @@ def test_uvicorn_logs_are_json_too(monkeypatch):
     payload = json.loads(stream.getvalue())
     assert payload["message"] == '10.0.0.1 - "GET /readyz" 200'
     assert payload["level"] == "INFO"
+
+
+@pytest.mark.parametrize(
+    ("target", "status", "logged_target"),
+    [
+        ("/auth/callback?code=example-code&state=example-state", 303, "/auth/callback"),
+        ("/auth/callback/?code=example-code&state=example-state", 307, "/auth/callback/"),
+        ("/auth/callback", 400, "/auth/callback"),
+        ("/auth/callback-help?topic=signin", 404, "/auth/callback-help?topic=signin"),
+    ],
+)
+def test_oauth_callback_access_log_omits_query(target, status, logged_target):
+    stream = io.StringIO()
+    telemetry.configure_logging(stream)
+
+    logging.getLogger("uvicorn.access").info(
+        '%s - "%s %s HTTP/%s" %d', "192.0.2.1:12345", "GET", target, "1.1", status
+    )
+
+    written = stream.getvalue()
+    assert "example-code" not in written
+    assert "example-state" not in written
+    assert json.loads(written)["message"] == (
+        f'192.0.2.1:12345 - "GET {logged_target} HTTP/1.1" {status}'
+    )
 
 
 def test_uvicorn_logs_are_not_duplicated():
