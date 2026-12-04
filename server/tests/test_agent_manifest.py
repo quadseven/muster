@@ -255,3 +255,19 @@ def test_the_call_screening_service_is_declared_and_guarded():
     block = service.group(0)
     assert 'android:permission="android.permission.BIND_SCREENING_SERVICE"' in block
     assert '<action android:name="android.telecom.CallScreeningService" />' in block
+
+
+def test_ci_reads_every_declared_permission_back_from_the_apk():
+    """A permission dropped by a manifest merge builds green, so the workflow
+    reads each one out of the packaged APK. A list shorter than the manifest
+    leaves the missing ones unguarded.
+    """
+    declared = set(
+        re.findall(r'<uses-permission\s+android:name="([^"]+)"', MANIFEST.read_text())
+    )
+    workflow = (
+        MANIFEST.parents[5] / ".github/workflows/check.agent-android.yml"
+    ).read_text()
+    step = workflow.split("- name: Prove the permissions the agent needs are declared", 1)[1]
+    wanted = step.split("for want in", 1)[1].split(" do", 1)[0]
+    assert set(re.findall(r"android\.permission\.[A-Z_]+", wanted)) == declared
