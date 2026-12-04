@@ -487,7 +487,9 @@ jobs:
             android.permission.INTERNET \
             android.permission.RECEIVE_BOOT_COMPLETED \
             android.permission.SET_WALLPAPER \
-            android.permission.ACCESS_NETWORK_STATE
+            android.permission.ACCESS_NETWORK_STATE \
+            android.permission.ACCESS_WIFI_STATE \
+            android.permission.CHANGE_WIFI_STATE
           do
             echo "$DUMP" | grep -q "$want" \
               || { echo "::error::$want is not in the shipped manifest"; exit 1; }
