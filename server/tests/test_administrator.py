@@ -846,6 +846,28 @@ def test_sequential_refresh_across_replicas_reuses_sealed_result_until_ttl(provi
     assert len(provider.token_requests) == 2
 
 
+def test_shared_renewal_respects_receiving_replica_allowlist(provider):
+    from cryptography.fernet import Fernet
+
+    from muster.kith import MemoryRecords
+
+    shared_seal = Fernet(Fernet.generate_key())
+    shared_store = MemoryRecords()
+    replica_a = provider.sign_in(flow_seal=shared_seal, renewal_store=shared_store)
+    replica_b = provider.sign_in(
+        flow_seal=shared_seal,
+        renewal_store=shared_store,
+        administrators=frozenset({STRANGER_SUBJECT}),
+    )
+
+    run(replica_a.renew("refresh-v1"))
+    with pytest.raises(Refused) as refused:
+        run(replica_b.renew("refresh-v1"))
+
+    assert refused.value.outcome is Outcome.NOT_AN_ADMINISTRATOR
+    assert len(provider.token_requests) == 1
+
+
 def test_transient_renewal_completion_failure_retries_before_returning(provider):
     """A transient shared-store failure after token rotation must not lose the
     cached result another replica needs to avoid spending the old token again."""

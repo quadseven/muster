@@ -3178,11 +3178,12 @@ def test_administrator_sign_in_refuses_a_bad_flow_key_at_startup(
     [
         ("flow-key", "MUSTER_OIDC_FLOW_KEY"),
         ("database", "MUSTER_DATABASE_URL"),
+        ("bad-database", "MUSTER_DATABASE_URL"),
         ("bad-flag", "MUSTER_MULTI_REPLICA"),
     ],
 )
 def test_multi_replica_mode_refuses_missing_or_invalid_shared_config_at_startup(
-    monkeypatch, tmp_path, missing, expected_match
+    monkeypatch, tmp_path, capfd, missing, expected_match
 ):
     """muster#250: multi-replica mode must fail clearly at startup when shared
     flow sealing or the shared store is missing, or when the flag is invalid."""
@@ -3202,11 +3203,18 @@ def test_multi_replica_mode_refuses_missing_or_invalid_shared_config_at_startup(
         monkeypatch.delenv("MUSTER_OIDC_FLOW_KEY", raising=False)
     elif missing == "database":
         monkeypatch.delenv("MUSTER_DATABASE_URL", raising=False)
+    elif missing == "bad-database":
+        monkeypatch.setenv("MUSTER_DATABASE_URL", "malformed-test-dsn")
     elif missing == "bad-flag":
         monkeypatch.setenv("MUSTER_MULTI_REPLICA", "sometimes")
 
-    with pytest.raises(RuntimeError, match=expected_match):
+    with pytest.raises(RuntimeError, match=expected_match) as caught:
         app_from_env()
+
+    assert all(
+        "malformed-test-dsn" not in output
+        for output in (str(caught.value), *capfd.readouterr())
+    )
 
 
 def test_multi_replica_mode_starts_when_shared_configuration_is_present(
@@ -3317,7 +3325,7 @@ def test_rolling_restart_with_two_replicas_preserves_sign_in_refresh_and_check_i
     monkeypatch.delenv("MUSTER_MULTI_REPLICA", raising=False)
 
     shared_records = kith_store.MemoryRecords()
-    monkeypatch.setattr(kith_store, "records_from_env", lambda: shared_records)
+    monkeypatch.setattr(kith_store, "records_from_env", lambda **_: shared_records)
 
     transport, assert_single_refresh = _rotating_refresh_transport(provider)
     clock = [dt.datetime.now(dt.timezone.utc).timestamp()]

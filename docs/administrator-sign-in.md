@@ -189,7 +189,8 @@ stops startup. With the setting empty, each process generates its own key and a
 restart drops sign-ins in flight. Rotating the shared key invalidates flows
 sealed with the previous key. Set `MUSTER_MULTI_REPLICA=true` on multi-replica
 deployments so startup refuses to proceed if `MUSTER_OIDC_FLOW_KEY` or
-`MUSTER_DATABASE_URL` is missing. When a shared store is configured, concurrent
+`MUSTER_DATABASE_URL` is missing or malformed. The database connection string
+is parsed locally at startup. When a shared store is configured, concurrent
 refresh-token exchanges across replicas coordinate through the `admin_renewal`
 table using a SHA-256 hash of the refresh token and a Fernet-sealed result
 (`muster#250`), so two replicas refreshing the same session do not spend a

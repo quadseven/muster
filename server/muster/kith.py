@@ -2447,13 +2447,32 @@ class Kith:
                 self._drain()
 
 
-def records_from_env() -> Records:
+def records_from_env(*, require_shared: bool = False) -> Records:
     """The store, wired from the environment. Kept apart from `from_env` so a
     caller can hand the SAME store to everything that shares it - the kith
     and the enrollment ceremony (muster#243) - rather than opening two
     connections to one database and calling them shared.
     """
     dsn = os.environ.get("MUSTER_DATABASE_URL", "").strip()
+    if require_shared:
+        if not dsn:
+            raise RuntimeError(
+                "MUSTER_MULTI_REPLICA is enabled, but MUSTER_DATABASE_URL is "
+                "not set. Multi-replica mode requires a shared database store "
+                "for refresh-token coordination and enrollment ceremonies."
+            )
+        from psycopg import ProgrammingError
+        from psycopg.conninfo import conninfo_to_dict
+
+        # Parse locally so a database outage still permits startup.
+        try:
+            conninfo_to_dict(dsn)
+        except ProgrammingError:
+            raise RuntimeError(
+                "MUSTER_MULTI_REPLICA requires MUSTER_DATABASE_URL to be a "
+                "valid PostgreSQL connection string."
+            ) from None
+
     records: Records = PostgresRecords(dsn) if dsn else MemoryRecords()
     if not dsn:
         telemetry.event(
