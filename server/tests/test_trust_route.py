@@ -43,6 +43,7 @@ UNTRUSTED_APPS = [
     "datadog[bot]",
     "github-actions[bot]",
 ]
+FREE = "agent-free-models[bot]"
 MAC_MINI = ["self-hosted", "macOS", "ARM64", "mac-mini"]
 HOSTED = "ubuntu-24.04"
 
@@ -72,9 +73,11 @@ def _trusted(
     triggering: str = "",
     head: str = REPO,
     association: str = "CONTRIBUTOR",
+    ref: str = "refs/heads/main",
 ) -> bool:
     github = NS(
         event_name=event,
+        ref=ref,
         repository=REPO,
         repository_owner=OWNER,
         actor=actor or author,
@@ -87,7 +90,11 @@ def _trusted(
             )
         ),
     )
-    scope = {"github": github, "contains": lambda items, item: item in items, "fromJSON": json.loads}
+    scope = {
+        "github": github,
+        "contains": lambda items, item: item in items,
+        "fromJSON": json.loads,
+    }
     # eval on purpose, with no builtins: the input is this repository's own
     # workflow line, and the point is to evaluate the real expression.
     return eval(_expression(), {"__builtins__": {}}, scope) is True  # noqa: S307
@@ -99,7 +106,9 @@ def test_fleet_app_is_trusted_on_its_own_pr(app: str) -> None:
     assert _trusted(app, triggering=OWNER)
 
 
-@pytest.mark.parametrize("app", UNTRUSTED_APPS + ["someone-else", "agent-anthropic-claude-code-x[bot]"])
+@pytest.mark.parametrize(
+    "app", UNTRUSTED_APPS + ["someone-else", "agent-anthropic-claude-code-x[bot]"]
+)
 def test_other_authors_are_untrusted_even_on_a_branch_of_this_repo(app: str) -> None:
     assert not _trusted(app)
     assert not _trusted(app, triggering=OWNER)
@@ -112,29 +121,96 @@ def test_app_pr_is_untrusted_from_a_fork_or_an_outside_actor() -> None:
     assert not _trusted(app, triggering="someone-else")
 
 
-def test_collaborators_and_loom_lanes_are_trusted_only_on_a_branch_of_this_repo() -> None:
+def test_collaborators_and_loom_lanes_are_trusted_only_on_a_branch_of_this_repo() -> (
+    None
+):
     for association in ("OWNER", "MEMBER", "COLLABORATOR"):
         assert _trusted("a-collaborator", association=association)
-        assert not _trusted("a-collaborator", association=association, head="a-collaborator/muster")
+        assert not _trusted(
+            "a-collaborator", association=association, head="a-collaborator/muster"
+        )
     assert _trusted("loom-lanes[bot]")
+    # The actor allowlist covers these branches too: the collaborator's own
+    # push, the owner or a listed App may push or re-run; nobody else.
+    for association in ("OWNER", "MEMBER", "COLLABORATOR"):
+        assert _trusted("a-collaborator", association=association, actor=OWNER)
+        assert _trusted(
+            "a-collaborator", association=association, actor="loom-lanes[bot]"
+        )
+        assert _trusted("a-collaborator", association=association, triggering=APPS[0])
+        assert not _trusted("a-collaborator", association=association, actor=FREE)
+        assert not _trusted(
+            "a-collaborator",
+            association=association,
+            actor=FREE,
+            triggering="a-collaborator",
+        )
+        assert not _trusted(
+            "a-collaborator",
+            association=association,
+            actor="a-collaborator",
+            triggering=FREE,
+        )
+        assert not _trusted(
+            "a-collaborator", association=association, actor="someone-else"
+        )
+        assert not _trusted("a-collaborator", association=association, triggering=FREE)
+        assert not _trusted(
+            "a-collaborator", association=association, actor="other-collaborator"
+        )
+    assert not _trusted("a-contributor", association="CONTRIBUTOR")
+    assert not _trusted("loom-lanes[bot]", actor=FREE)
+    assert not _trusted("loom-lanes[bot]", triggering="someone-else")
+    assert _trusted("loom-lanes[bot]", triggering=OWNER)
     assert not _trusted("loom-lanes[bot]", head="someone-else/muster")
 
 
 def test_only_writer_started_events_are_trusted_outside_a_pull_request() -> None:
-    for event in ("push", "schedule", "workflow_dispatch"):
+    for event in ("push", "schedule"):
         assert _trusted("someone-else", event=event)
-    for event in ("pull_request_target", "issue_comment", "workflow_run", "merge_group"):
+    # A manual dispatch counts only on main, and only from the owner or a listed App.
+    for actor in (OWNER, APPS[0], "loom-lanes[bot]"):
+        assert _trusted("unused", event="workflow_dispatch", actor=actor)
+        assert not _trusted(
+            "unused", event="workflow_dispatch", actor=actor, ref="refs/heads/topic"
+        )
+        assert not _trusted(
+            "unused", event="workflow_dispatch", actor=actor, ref="refs/tags/main"
+        )
+    for actor in (FREE, "someone-else", "a-collaborator"):
+        assert not _trusted("unused", event="workflow_dispatch", actor=actor)
+    for event in (
+        "pull_request_target",
+        "issue_comment",
+        "workflow_run",
+        "merge_group",
+    ):
         assert not _trusted(APPS[0], event=event)
 
 
 @pytest.mark.parametrize(
     "value, trusted",
-    [("true", True), ("false", False), ("", False), ("True", False), ("true ", False), ("1", False)],
+    [
+        ("true", True),
+        ("false", False),
+        ("", False),
+        ("True", False),
+        ("true ", False),
+        ("1", False),
+    ],
 )
-def test_route_script_picks_the_mac_mini_only_for_exactly_true(tmp_path: Path, value: str, trusted: bool) -> None:
+def test_route_script_picks_the_mac_mini_only_for_exactly_true(
+    tmp_path: Path, value: str, trusted: bool
+) -> None:
     out = tmp_path / "out"
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TRUSTED": value, "GITHUB_OUTPUT": str(out)}
-    subprocess.run(["bash", "-c", _route_step()["run"]], env=env, check=True, capture_output=True)  # noqa: S603, S607
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "TRUSTED": value,
+        "GITHUB_OUTPUT": str(out),
+    }
+    subprocess.run(
+        ["bash", "-c", _route_step()["run"]], env=env, check=True, capture_output=True
+    )  # noqa: S603, S607
     outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
     assert outputs["trusted"] == str(trusted).lower()
     assert json.loads(outputs["runner"]) == (MAC_MINI if trusted else HOSTED)
@@ -165,8 +241,12 @@ def test_every_self_hosted_pull_request_workflow_is_routed() -> None:
         if "pull_request" not in on and "pull_request_target" not in on:
             continue
         runners = [str(job.get("runs-on", "")) for job in workflow["jobs"].values()]
-        if any("self-hosted" in r or "mac-mini" in r or "fromJSON" in r for r in runners):
-            assert path.name in {**ROUTED, **TRUSTED_ONLY}, f"{path.name}: self-hosted on pull_request, not routed"
+        if any(
+            "self-hosted" in r or "mac-mini" in r or "fromJSON" in r for r in runners
+        ):
+            assert path.name in {**ROUTED, **TRUSTED_ONLY}, (
+                f"{path.name}: self-hosted on pull_request, not routed"
+            )
 
 
 @pytest.mark.parametrize("workflow", sorted({**ROUTED, **TRUSTED_ONLY}))
@@ -177,7 +257,9 @@ def test_each_workflow_calls_the_route(workflow: str) -> None:
 
 
 @pytest.mark.parametrize("workflow, name", sorted(ROUTED.items()))
-def test_routed_job_runs_on_the_routed_runner_with_no_secret_and_read_only(workflow: str, name: str) -> None:
+def test_routed_job_runs_on_the_routed_runner_with_no_secret_and_read_only(
+    workflow: str, name: str
+) -> None:
     jobs = _jobs(workflow)
     job = jobs[name]
     assert "route" in _needs(job)
@@ -196,12 +278,17 @@ def test_routed_job_runs_on_the_routed_runner_with_no_secret_and_read_only(workf
         ("", mac, HOSTED),
         ("True", mac, HOSTED),
     ):
-        scope = {"needs": NS(route=NS(outputs=NS(trusted=trusted, runner=runner))), "fromJSON": json.loads}
+        scope = {
+            "needs": NS(route=NS(outputs=NS(trusted=trusted, runner=runner))),
+            "fromJSON": json.loads,
+        }
         assert eval(expr, {"__builtins__": {}}, scope) == expected, (trusted, runner)  # noqa: S307
     text = yaml.safe_dump(job)
     assert not re.search(r"\$\{\{[^}]*\bsecrets\b", text)
     assert "id-token" not in text
-    workflow_perms = yaml.safe_load((WORKFLOWS / workflow).read_text()).get("permissions", {})
+    workflow_perms = yaml.safe_load((WORKFLOWS / workflow).read_text()).get(
+        "permissions", {}
+    )
     assert "write" not in str(workflow_perms)
 
 
@@ -216,4 +303,6 @@ def test_mac_mini_job_runs_only_when_trusted(workflow: str, name: str) -> None:
 def test_no_other_job_can_reach_the_mac_mini(workflow: str) -> None:
     for name, job in _jobs(workflow).items():
         if "mac-mini" in str(job.get("runs-on", "")):
-            assert workflow in TRUSTED_ONLY and name == TRUSTED_ONLY[workflow], f"{workflow}: {name}"
+            assert workflow in TRUSTED_ONLY and name == TRUSTED_ONLY[workflow], (
+                f"{workflow}: {name}"
+            )
