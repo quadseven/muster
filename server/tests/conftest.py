@@ -48,7 +48,7 @@ class FakeProvider:
     key: rsa.RSAPrivateKey = field(
         default_factory=lambda: rsa.generate_private_key(
             # 3072, not 2048: RSA below 3072 bits is weak by the post-quantum
-            # bar (infra#9097 / infra#9513), throwaway fixtures included.
+            # bar, throwaway fixtures included.
             public_exponent=65537, key_size=3072
         )
     )
