@@ -429,7 +429,7 @@ def test_a_wedged_store_does_not_hang_readyz(tmp_path, monkeypatch):
 # operator's ops repository.
 #
 # WHAT THIS IS A COPY OF, AND FROM WHERE. The real value lives in
-# production/oke/manifests/muster/deployment.yaml (readinessProbe.timeoutSeconds),
+# path/to/muster/deployment.yaml (readinessProbe.timeoutSeconds),
 # which this repo cannot see. It is written down here to hold muster's internal
 # storage bound - `assets.STORAGE_TIMEOUT_S` - inside it, and the date is the
 # day it was read off the live pod.
@@ -459,7 +459,7 @@ def test_storage_timeout_keeps_room_under_the_readiness_probe():
     pod at the same instant. So this asserts the room between them, as a ratio,
     and survives EITHER number moving as long as the room stays. The probe
     timeout's real value lives in the ops repo's
-    production/oke/manifests/muster/deployment.yaml (readinessProbe.timeoutSeconds),
+    path/to/muster/deployment.yaml (readinessProbe.timeoutSeconds),
     so when the two drift, that manifest is the source that wins and this copy
     in the constant above is what has gone stale.
     """
@@ -497,7 +497,7 @@ def test_readyz_answers_while_the_asset_store_hangs(tmp_path, monkeypatch):
         f"from the Service for a wallpaper share being slow, which is the "
         f"outcome readyz's own docstring says it exists to prevent. That probe "
         f"timeout's REAL value lives in the operator's ops repo, in "
-        f"production/oke/manifests/muster/deployment.yaml "
+        f"path/to/muster/deployment.yaml "
         f"(readinessProbe.timeoutSeconds) - which this repo cannot see - and "
         f"{READINESS_PROBE_TIMEOUT_S}s here is only a recorded copy of it. "
         f"Lower assets.STORAGE_TIMEOUT_S."
