@@ -102,7 +102,9 @@ def test_garbage_is_refused_rather_than_crashing(ca):
 def test_a_non_ec_key_is_refused(ca):
     """Our agent generates P-256. Anything else did not come from it, and a CA
     that signs whatever turns up cannot say what its devices hold."""
-    rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    # 3072: RSA below 3072 bits is weak by the post-quantum bar
+    # (infra#9097 / infra#9513), even as a refusal vector.
+    rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     csr = (
         x509.CertificateSigningRequestBuilder()
         .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "x")]))

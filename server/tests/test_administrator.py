@@ -339,7 +339,9 @@ def test_a_tampered_token_is_refused(provider, sign_in):
 def test_a_token_signed_by_a_key_the_provider_never_published_is_refused(
     provider, sign_in
 ):
-    somebody_else = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    # 3072: RSA below 3072 bits is weak by the post-quantum bar
+    # (infra#9097 / infra#9513), even as a refusal vector.
+    somebody_else = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     token = provider.id_token(key=somebody_else)
 
     with pytest.raises(Refused) as refused:

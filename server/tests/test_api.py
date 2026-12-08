@@ -2199,7 +2199,9 @@ def test_an_unsignable_csr_on_the_qr_path_fails_the_presentation(state, tmp_path
     # our agent.
     from cryptography.hazmat.primitives.asymmetric import rsa
 
-    rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    # 3072: RSA below 3072 bits is weak by the post-quantum bar
+    # (infra#9097 / infra#9513), even as a refusal vector.
+    rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     rsa_csr = (
         x509.CertificateSigningRequestBuilder()
         .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "wrong-key")]))

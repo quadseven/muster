@@ -47,7 +47,9 @@ class FakeProvider:
     kid: str = "key-1"
     key: rsa.RSAPrivateKey = field(
         default_factory=lambda: rsa.generate_private_key(
-            public_exponent=65537, key_size=2048
+            # 3072, not 2048: RSA below 3072 bits is weak by the post-quantum
+            # bar (infra#9097 / infra#9513), throwaway fixtures included.
+            public_exponent=65537, key_size=3072
         )
     )
     token_requests: list[dict] = field(default_factory=list)
