@@ -1,0 +1,67 @@
+name: _route - trusted runner or hosted runner
+
+# THE ONE PLACE THAT DECIDES WHO REACHES THE MAC MINI. Both self-hosted
+# workflows call this first and read two outputs:
+#
+#   trusted - 'true' only for a run this repo trusts (below), else 'false'.
+#   runner  - a JSON runs-on value: the mac mini labels when trusted, else
+#             "ubuntu-24.04". Read it with fromJSON().
+#
+# The server tests run on `runner`, so an untrusted pull request still gets
+# real CI, on a GitHub-hosted runner with no secrets, no OIDC token and a
+# read-only GITHUB_TOKEN. The agent build holds the signing key on a
+# persistent machine, so it runs only when `trusted` is 'true' and skips
+# otherwise. server/tests/test_trust_route.py pins the list and the routing.
+#
+# Trusted means one of:
+#   - a push, schedule or manual dispatch (only writers can start those);
+#   - a pull request whose head is a branch of this repo (never a fork) and
+#     whose author is OWNER, MEMBER or COLLABORATOR, or loom-lanes[bot], or a
+#     fleet agent App, when the account that pushed (github.actor) and the one
+#     that started this run (github.triggering_actor, so a re-run counts) are
+#     each one of those Apps or the repo owner.
+# Any other event, author or head is untrusted. Write access alone is not
+# trust: an App that can push a branch here but is not on the list runs hosted.
+#
+# This job itself runs on a hosted runner and never checks out the pull
+# request, so deciding costs an untrusted run nothing on the mac mini.
+
+on:
+  workflow_call:
+    outputs:
+      trusted:
+        description: "'true' for a trusted run, else 'false'."
+        value: ${{ jobs.route.outputs.trusted }}
+      runner:
+        description: "JSON runs-on value: the mac mini when trusted, else ubuntu-24.04."
+        value: ${{ jobs.route.outputs.runner }}
+
+permissions: {}
+
+jobs:
+  route:
+    name: decide
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    outputs:
+      trusted: ${{ steps.decide.outputs.trusted }}
+      runner: ${{ steps.decide.outputs.runner }}
+    steps:
+      - name: Route trusted runs to the mac mini, every other run to a hosted runner
+        id: decide
+        env:
+          TRUSTED: ${{ contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) || github.event.pull_request.user.login == 'loom-lanes[bot]' || (contains(fromJSON('["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]"]'), github.event.pull_request.user.login) && (contains(fromJSON('["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]"]'), github.actor) || github.actor == github.repository_owner) && (contains(fromJSON('["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]"]'), github.triggering_actor) || github.triggering_actor == github.repository_owner)))) }}
+        # Fails closed: anything but the exact string 'true' routes hosted.
+        run: |
+          set -euo pipefail
+          if [ "${TRUSTED:-}" = "true" ]; then
+            trusted=true
+            runner='["self-hosted","macOS","ARM64","mac-mini"]'
+          else
+            trusted=false
+            runner='"ubuntu-24.04"'
+          fi
+          echo "trusted=$trusted runner=$runner"
+          echo "trusted=$trusted" >> "$GITHUB_OUTPUT"
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
