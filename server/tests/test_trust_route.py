@@ -121,48 +121,54 @@ def test_app_pr_is_untrusted_from_a_fork_or_an_outside_actor() -> None:
     assert not _trusted(app, triggering="someone-else")
 
 
-def test_collaborators_and_loom_lanes_are_trusted_only_on_a_branch_of_this_repo() -> (
-    None
-):
-    for association in ("OWNER", "MEMBER", "COLLABORATOR"):
-        assert _trusted("a-collaborator", association=association)
-        assert not _trusted(
-            "a-collaborator", association=association, head="a-collaborator/muster"
-        )
-    assert _trusted("loom-lanes[bot]")
-    # The actor allowlist covers these branches too: the collaborator's own
-    # push, the owner or a listed App may push or re-run; nobody else.
-    for association in ("OWNER", "MEMBER", "COLLABORATOR"):
-        assert _trusted("a-collaborator", association=association, actor=OWNER)
-        assert _trusted(
-            "a-collaborator", association=association, actor="loom-lanes[bot]"
-        )
-        assert _trusted("a-collaborator", association=association, triggering=APPS[0])
-        assert not _trusted("a-collaborator", association=association, actor=FREE)
-        assert not _trusted(
-            "a-collaborator",
-            association=association,
-            actor=FREE,
-            triggering="a-collaborator",
-        )
-        assert not _trusted(
-            "a-collaborator",
-            association=association,
-            actor="a-collaborator",
-            triggering=FREE,
-        )
-        assert not _trusted(
-            "a-collaborator", association=association, actor="someone-else"
-        )
-        assert not _trusted("a-collaborator", association=association, triggering=FREE)
-        assert not _trusted(
-            "a-collaborator", association=association, actor="other-collaborator"
-        )
-    assert not _trusted("a-contributor", association="CONTRIBUTOR")
-    assert not _trusted("loom-lanes[bot]", actor=FREE)
-    assert not _trusted("loom-lanes[bot]", triggering="someone-else")
-    assert _trusted("loom-lanes[bot]", triggering=OWNER)
-    assert not _trusted("loom-lanes[bot]", head="someone-else/muster")
+# Written by hand from the rule in _route.yml's header, not derived from the
+# expression: (author, association, pusher, run starter, head, trusted?).
+# An empty pusher means the author; an empty starter means the pusher.
+C = "a-collaborator"
+FORK = "a-collaborator/muster"
+PR_TABLE = [
+    # A collaborator's own push, on a branch of this repo.
+    (C, "OWNER", "", "", REPO, True),
+    (C, "MEMBER", "", "", REPO, True),
+    (C, "COLLABORATOR", "", "", REPO, True),
+    # The same from a fork: never trusted.
+    (C, "COLLABORATOR", "", "", FORK, False),
+    # The owner, loom-lanes or a fleet App may push or re-run a collaborator PR.
+    (C, "COLLABORATOR", OWNER, "", REPO, True),
+    (C, "COLLABORATOR", "loom-lanes[bot]", "", REPO, True),
+    (C, "COLLABORATOR", "", APPS[0], REPO, True),
+    # Anyone else pushing or re-running makes it untrusted, each on its own.
+    (C, "COLLABORATOR", FREE, "", REPO, False),
+    (C, "COLLABORATOR", FREE, C, REPO, False),
+    (C, "COLLABORATOR", C, FREE, REPO, False),
+    (C, "COLLABORATOR", "someone-else", "", REPO, False),
+    (C, "COLLABORATOR", "other-collaborator", "", REPO, False),
+    # A contributor author is never trusted.
+    ("a-contributor", "CONTRIBUTOR", "", "", REPO, False),
+    # loom-lanes on its own PR, with the same pusher and starter rule.
+    ("loom-lanes[bot]", "NONE", "", "", REPO, True),
+    ("loom-lanes[bot]", "NONE", "", OWNER, REPO, True),
+    ("loom-lanes[bot]", "NONE", FREE, "", REPO, False),
+    ("loom-lanes[bot]", "NONE", "", "someone-else", REPO, False),
+    ("loom-lanes[bot]", "NONE", "", "", "someone-else/muster", False),
+]
+
+
+@pytest.mark.parametrize(
+    "author, association, actor, triggering, head, expected", PR_TABLE
+)
+def test_collaborators_and_loom_lanes_are_trusted_only_on_a_branch_of_this_repo(
+    author: str,
+    association: str,
+    actor: str,
+    triggering: str,
+    head: str,
+    expected: bool,
+) -> None:
+    got = _trusted(
+        author, association=association, actor=actor, triggering=triggering, head=head
+    )
+    assert got is expected
 
 
 def test_only_writer_started_events_are_trusted_outside_a_pull_request() -> None:
