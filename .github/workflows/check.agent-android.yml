@@ -41,6 +41,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  route:
+    # Trusted runs get the mac mini, every other run a hosted runner with no
+    # secrets. _route.yml holds the only copy of the trusted list.
+    name: trust route
+    uses: ./.github/workflows/_route.yml
+    permissions: {}
+
   assemble:
     name: assemble the DPC
     # A FORK PULL REQUEST NEVER REACHES THIS RUNNER, AND THAT IS THE WHOLE
@@ -61,19 +68,18 @@ jobs:
     # build. The certificate pin cannot see that, because a build signed with
     # the genuinely stolen key matches the pin by definition.
     #
-    # SAME-REPOSITORY BRANCHES ONLY, which is exactly the writer set. Only
-    # someone with write access can push a branch here, so this keeps the
-    # runner's trust boundary identical to the one it had while the repository
-    # was private. That is the precondition docs/signing-ceremony.md accepted
-    # its residual risk on ("Residual risk, accepted 2026-08-23"), and it is why
-    # going public no longer widens it - the acceptance now rests on a condition
-    # the workflow ENFORCES rather than on the repository being private.
+    # TRUSTED RUNS ONLY, decided by the `route` job: a push, or a PR from a
+    # branch of this repo by a trusted author. That is a subset of the writer
+    # set, so the runner's trust boundary is no wider than the one it had while
+    # the repository was private - the precondition docs/signing-ceremony.md
+    # accepted its residual risk on ("Residual risk, accepted 2026-08-23").
+    # Write access alone is not enough: an App that can push here but is not on
+    # the trusted list skips this job too.
     #
-    # SKIPPED, NOT FAILED, for a fork: an outside contributor sees a skipped
-    # check rather than a red one they have no way to fix.
-    if: >-
-      github.event_name != 'pull_request'
-      || github.event.pull_request.head.repo.full_name == github.repository
+    # SKIPPED, NOT FAILED, for an untrusted PR: the author sees a skipped check
+    # rather than a red one they have no way to fix.
+    needs: route
+    if: ${{ needs.route.outputs.trusted == 'true' }}
     runs-on: [self-hosted, macOS, ARM64, mac-mini]
     timeout-minutes: 30
     defaults:

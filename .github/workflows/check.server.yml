@@ -19,7 +19,7 @@ on:
 # each added a host the guard rejects, merged green, and the failure only
 # surfaced on the next server PR. A list of "paths that matter" goes stale the
 # moment someone adds another repo-wide guard; running on every change cannot.
-# The suite takes under a minute on the self-hosted runner.
+# The suite takes under a minute on either runner.
 
 permissions:
   contents: read
@@ -29,32 +29,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  route:
+    # Trusted runs get the mac mini, every other run a hosted runner with no
+    # secrets. _route.yml holds the only copy of the trusted list.
+    name: trust route
+    uses: ./.github/workflows/_route.yml
+    permissions: {}
+
   pytest:
     name: server tests
-    # A FORK PULL REQUEST NEVER REACHES THIS RUNNER.
+    # AN UNTRUSTED PULL REQUEST NEVER REACHES THE MAC MINI, AND STILL GETS TESTED.
     #
-    # This job runs on hardware inside a home network, and `pull_request` fires
-    # for forks. Without this guard, going public would mean any stranger's
-    # first PR executes their `pytest` invocation - and anything their own
-    # conftest imports at collection time - on that machine, before a human has
-    # read a line of it. No secret is needed for that to be bad: code execution
-    # on the runner is the loss, not what the runner happens to hold.
-    #
-    # SAME-REPOSITORY BRANCHES ONLY, which is exactly the writer set. A branch
-    # in this repository can only be pushed by someone with write access, so
-    # this condition keeps the runner's trust boundary identical to the one it
-    # had while the repository was private - the precondition
-    # docs/signing-ceremony.md accepted its residual risk on. Going public no
-    # longer widens it.
-    #
-    # SKIPPED, NOT FAILED, for a fork: the check reports as skipped rather than
-    # red, so an outside contributor is not shown a failure they cannot fix.
-    # `build.server-image.yml` is their signal - it runs on a GitHub-hosted
-    # runner, builds this server, and asserts against the built image.
-    if: >-
-      github.event_name != 'pull_request'
-      || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, macOS, ARM64, mac-mini]
+    # This job runs pytest, and anything a conftest imports at collection time,
+    # so on the mac mini it is code execution next to the signing key. The
+    # `route` job decides: a trusted run (a push, or a PR from a branch of this
+    # repo by a trusted author) lands on the mac mini; every other run, forks
+    # and untrusted Apps included, lands on a GitHub-hosted runner with a
+    # read-only token and no secret. The suite passes on Linux, so the check
+    # reports the truth either way.
+    needs: route
+    # Belt and braces: the mac mini labels only when the route also says
+    # trusted; any other combination is the hosted runner.
+    runs-on: ${{ needs.route.outputs.trusted == 'true' && fromJSON(needs.route.outputs.runner) || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
     timeout-minutes: 10
     defaults:
       run:
@@ -63,6 +61,11 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+
+      # The mac mini has uv installed; the hosted runner does not.
+      - name: Set up uv on the hosted runner
+        if: ${{ needs.route.outputs.trusted != 'true' }}
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.0.0
 
       - name: pytest
         # --python 3.12 pinned rather than whatever the runner happens to have:

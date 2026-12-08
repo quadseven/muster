@@ -40,17 +40,16 @@ pull request here.
 
 **What changed on 2026-08-28.** Rather than let that precondition expire on the
 day the repository goes public, both self-hosted workflows now enforce it
-directly. `check.agent-android.yml` and `check.server.yml` carry a job-level
-condition admitting `pull_request` events only when the head repository IS this
-repository:
+directly. Both call `.github/workflows/_route.yml`, which marks a run trusted
+only for a push, schedule or dispatch, or a pull request whose head is a branch
+of this repository opened by a trusted author (OWNER, MEMBER, COLLABORATOR,
+loom-lanes[bot] or a listed fleet agent App). `check.agent-android.yml` runs only
+on a trusted run; `check.server.yml` sends every other run to a GitHub-hosted
+runner with no secret.
 
-    if: >-
-      github.event_name != 'pull_request'
-      || github.event.pull_request.head.repo.full_name == github.repository
-
-A fork pull request therefore schedules nothing on the runner - its checks
-report as skipped. Only a branch in this repository reaches the machine, and
-only someone with write access can push one. So the set of code that executes
+A fork pull request, or one from an App not on the list, therefore schedules
+nothing on the runner. Only a branch in this repository by a trusted author
+reaches the machine, and only someone with write access can push one. So the set of code that executes
 next to the signing key is unchanged by the repository becoming public, and the
 acceptance above now rests on a condition the workflows enforce rather than on
 the repository's visibility.

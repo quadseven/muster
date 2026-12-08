@@ -1,0 +1,69 @@
+name: _route - trusted runner or hosted runner
+
+# THE ONE PLACE THAT DECIDES WHO REACHES THE MAC MINI. Both self-hosted
+# workflows call this first and read two outputs:
+#
+#   trusted - 'true' only for a run this repo trusts (below), else 'false'.
+#   runner  - a JSON runs-on value: the mac mini labels when trusted, else
+#             "ubuntu-24.04". Read it with fromJSON().
+#
+# The server tests run on `runner`, so an untrusted pull request still gets
+# real CI, on a GitHub-hosted runner with no secrets, no OIDC token and a
+# read-only GITHUB_TOKEN. The agent build holds the signing key on a
+# persistent machine, so it runs only when `trusted` is 'true' and skips
+# otherwise. server/tests/test_trust_route.py pins the list and the routing.
+#
+# Trusted means one of:
+#   - a push or schedule (only writers can start those);
+#   - a manual dispatch on main by the owner or a listed App;
+#   - a pull request whose head is a branch of this repo (never a fork), whose
+#     author is OWNER, MEMBER, COLLABORATOR or a listed App, and where the
+#     account that pushed (github.actor) and the one that started this run
+#     (github.triggering_actor, so a re-run counts) are each the owner, a
+#     listed App, or the collaborator author pushing their own PR.
+# The listed Apps are the fleet agent Apps and loom-lanes[bot]. Any other
+# event, author, pusher or head is untrusted: an App off the list that pushes
+# to a collaborator's PR makes that run untrusted too.
+#
+# This job itself runs on a hosted runner and never checks out the pull
+# request, so deciding costs an untrusted run nothing on the mac mini.
+
+on:
+  workflow_call:
+    outputs:
+      trusted:
+        description: "'true' for a trusted run, else 'false'."
+        value: ${{ jobs.route.outputs.trusted }}
+      runner:
+        description: "JSON runs-on value: the mac mini when trusted, else ubuntu-24.04."
+        value: ${{ jobs.route.outputs.runner }}
+
+permissions: {}
+
+jobs:
+  route:
+    name: decide
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    outputs:
+      trusted: ${{ steps.decide.outputs.trusted }}
+      runner: ${{ steps.decide.outputs.runner }}
+    steps:
+      - name: Route trusted runs to the mac mini, every other run to a hosted runner
+        id: decide
+        env:
+          TRUSTED: ${{ contains(fromJSON('["push","schedule"]'), github.event_name) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (contains(fromJSON('["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]","loom-lanes[bot]"]'), github.actor) || github.actor == github.repository_owner)) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) || contains(fromJSON('["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]","loom-lanes[bot]"]'), github.event.pull_request.user.login)) && (contains(fromJSON('["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]","loom-lanes[bot]"]'), github.actor) || github.actor == github.repository_owner || (github.actor == github.event.pull_request.user.login && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && (contains(fromJSON('["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]","loom-lanes[bot]"]'), github.triggering_actor) || github.triggering_actor == github.repository_owner || (github.triggering_actor == github.event.pull_request.user.login && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)))) }}
+        # Fails closed: anything but the exact string 'true' routes hosted.
+        run: |
+          set -euo pipefail
+          if [ "${TRUSTED:-}" = "true" ]; then
+            trusted=true
+            runner='["self-hosted","macOS","ARM64","mac-mini"]'
+          else
+            trusted=false
+            runner='"ubuntu-24.04"'
+          fi
+          echo "trusted=$trusted runner=$runner"
+          echo "trusted=$trusted" >> "$GITHUB_OUTPUT"
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
