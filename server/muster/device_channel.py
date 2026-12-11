@@ -1042,14 +1042,16 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         # without an identity.
         if not csr_pem:
             raise HTTPException(status_code=400, detail="no CSR in this request")
+        # The key is read inside the try: the parse is lazy, and a key type the
+        # library does not know only raises when it is read (muster#294).
         try:
             csr = x509.load_pem_x509_csr(csr_pem.encode())
+            offered = key_id(_spki_der(csr.public_key()))
         except Exception as exc:  # noqa: BLE001 - every parse failure is one answer
             raise HTTPException(
                 status_code=400, detail=f"unreadable CSR: {exc}"
             ) from exc
 
-        offered = key_id(_spki_der(csr.public_key()))
         if offered != proven:
             # 403 AND NOT 400. The request is well formed; the device is asking
             # for something it is not allowed to have. Naming both key ids would
