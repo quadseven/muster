@@ -3125,6 +3125,63 @@ def test_a_device_route_refuses_a_well_formed_request_with_no_proof(client, meth
     assert response.status_code in (400, 503), response.text
 
 
+@pytest.mark.parametrize(
+    "method,path", sorted(DEVICE_PROVEN | {("POST", "/v1/auth/verify")})
+)
+def test_a_certificate_that_is_not_text_is_refused_rather_than_a_500(state, method, path):
+    """muster#296. Python's JSON parser turns a `\\ud800` escape into a lone
+    surrogate, and `_proven_device` encoded the certificate with no guard, so
+    every proven route answered it with a 500 before the proof was judged."""
+    client = _proof_client(state)
+    nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
+    body = (
+        '{"nonce": %s, "signature_b64": "AAAA", "certificate_pem": "\\ud800",'
+        ' "diagnostics": [], "steps": [], "packages": []}' % json.dumps(nonce)
+    )
+
+    response = client.request(
+        method, _walkable(path), content=body.encode(),
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    "value", ["NaN", "Infinity", "-Infinity", "1e999", '["\\ud800"]']
+)
+def test_a_value_the_422_cannot_echo_back_is_still_a_422(state, value):
+    """muster#296. FastAPI's 422 puts the offending input in its body, and the
+    response is rendered as strict JSON in UTF-8: a non-finite number or a lone
+    surrogate there raised while the refusal was being written, and the request
+    that should have been told what was wrong got a 500 instead."""
+    client = TestClient(create_app(state), raise_server_exceptions=False)
+    json_body = {"Content-Type": "application/json"}
+
+    enrolling = client.post(
+        "/v1/enroll/requests",
+        content=('{"code": %s, "csr_pem": "x", "device_name": "p"}' % value).encode(),
+        headers=json_body,
+    )
+    assert enrolling.status_code == 422, enrolling.text
+    assert enrolling.json()["detail"][0]["loc"] == ["body", "code"]
+
+    # The device channel answers its 422s through its own route class, which
+    # keeps them uncached.
+    reporting = client.post(
+        "/v1/device/report",
+        content=(
+            '{"nonce": %s, "signature_b64": "", "certificate_pem": "",'
+            ' "steps": [], "packages": []}' % value
+        ).encode(),
+        headers=json_body,
+    )
+    assert reporting.status_code == 422, reporting.text
+    assert reporting.json()["detail"][0]["loc"] == ["body", "nonce"]
+    assert reporting.headers["Cache-Control"] == "no-store"
+
+
 def test_a_device_enrolls_end_to_end_while_sign_in_is_configured():
     """The same guard again, with a provider actually wired up.
 

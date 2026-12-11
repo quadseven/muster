@@ -33,7 +33,6 @@ from typing import TYPE_CHECKING, Annotated, Callable
 
 from cryptography.hazmat.primitives import serialization
 from fastapi import Body, FastAPI, HTTPException, Request, Response
-from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
@@ -44,6 +43,7 @@ from muster import policy, short_renewal, standing, telemetry
 from muster.ca import BACKDATE, Identity, Untrusted
 from muster.enroll import fingerprint, key_id
 from muster.proof import ChallengesUnreachable, Verdict
+from muster.validation import validation_refusal
 
 if TYPE_CHECKING:
     from muster.api import State
@@ -86,9 +86,7 @@ class UncachedRoute(APIRoute):
                 refused.headers = {**(refused.headers or {}), **NO_STORE}
                 raise
             except RequestValidationError as invalid:
-                response = await request_validation_exception_handler(
-                    request, invalid
-                )
+                response = await validation_refusal(request, invalid)
             response.headers.update(NO_STORE)
             return response
 
@@ -390,6 +388,17 @@ def _proven_device(
             status_code=400, detail=f"signature is not base64: {exc}", headers=uncached
         ) from exc
 
+    # A LONE SURROGATE IS NOT TEXT (muster#296). The JSON parser accepts a
+    # `\ud800` escape and hands it over as a str that cannot be encoded, so the
+    # certificate is encoded once, here, and refused like an unreadable
+    # signature rather than raising out of every proven route.
+    try:
+        certificate = certificate_pem.encode()
+    except UnicodeEncodeError as exc:
+        raise HTTPException(
+            status_code=400, detail="certificate is not UTF-8 text", headers=uncached
+        ) from exc
+
     # 503 WHEN THE CHALLENGE STORE CANNOT ANSWER (muster#274), not a verdict.
     # The nonce may be perfectly good and waiting in a store this replica
     # cannot reach; a 400 would blame the device for the server's outage.
@@ -400,7 +409,7 @@ def _proven_device(
                "checked. Retry with a new challenge.",
         counter="proof.store.unreachable",
     ):
-        verdict = state.proofs.verify(nonce, signature, certificate_pem.encode())
+        verdict = state.proofs.verify(nonce, signature, certificate)
     if verdict is not Verdict.OK:
         # Every failing verdict is its own operational story: a replayed nonce
         # is an attack, an expired certificate is a device that stopped
@@ -415,8 +424,8 @@ def _proven_device(
 
     state.telemetry.count("proof.verified", tags=["verdict:ok"])
     state.telemetry.check_in()
-    proven = _key_id_of(certificate_pem.encode())
-    presented = _serial_of(certificate_pem.encode())
+    proven = _key_id_of(certificate)
+    presented = _serial_of(certificate)
     # WHICH CERTIFICATE, NOT ONLY WHICH DEVICE (muster#66). After a renewal
     # the previous certificate stays valid for months, so "this key proved" is
     # the same line whether the device moved to its new certificate or never
@@ -469,7 +478,7 @@ def _proven_device(
     # BEFORE the revocation check, so a revoked device's unrecorded certificate
     # reaches the CRL, which is built from these rows.
     if not recorded:
-        _record_presented(state, proven, certificate_pem.encode())
+        _record_presented(state, proven, certificate)
     if member is not None and standing.served(standing.Standing.of(member.device)).refused:
         # COUNTED AND NAMED. A revoked device that keeps calling is either a
         # machine nobody switched off or a machine somebody took, and the two
