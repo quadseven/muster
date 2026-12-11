@@ -573,6 +573,40 @@ def test_an_unreadable_csr_is_400(client):
     assert response.status_code == 400
 
 
+def _with_an_unknown_key_type(csr_pem: str) -> str:
+    """The same CSR with its key's algorithm moved to an unassigned OID.
+
+    The PEM still loads, because the library reads the key lazily, so this is
+    the input that gets past `load_pem_x509_csr` and only fails when something
+    asks for the public key.
+    """
+    der = x509.load_pem_x509_csr(csr_pem.encode()).public_bytes(serialization.Encoding.DER)
+    ec_public_key = bytes.fromhex("06072a8648ce3d0201")  # 1.2.840.10045.2.1
+    assert der.count(ec_public_key) == 1
+    unknown = der.replace(ec_public_key, bytes.fromhex("06072a8648ce3d027f"))
+    body = base64.encodebytes(unknown).decode()
+    return f"-----BEGIN CERTIFICATE REQUEST-----\n{body}-----END CERTIFICATE REQUEST-----\n"
+
+
+def test_a_csr_with_a_key_type_the_library_cannot_read_is_400_not_500(state):
+    """muster#294. The key is read on `csr.public_key()`, after the parse, and a
+    key type the library does not know raises `UnsupportedAlgorithm` there. That
+    is not a ValueError, so it escaped as a 500 with a traceback in the CA
+    process's log, on an open route and before any pairing code was checked."""
+    client = TestClient(create_app(state), raise_server_exceptions=False)
+    csr_pem, _ = _csr_pem()
+    response = client.post(
+        "/v1/enroll/requests",
+        json={
+            "code": "000000",
+            "csr_pem": _with_an_unknown_key_type(csr_pem),
+            "device_name": "pixel",
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"].startswith("unreadable CSR")
+
+
 # ---- startup -------------------------------------------------------------
 
 
@@ -5476,6 +5510,38 @@ def test_ocsp_answers_malformed_for_a_request_about_two_certificates():
     assert response.headers["Cache-Control"] == "no-store"
 
 
+def _hashed_with_sha3_256(request_der: bytes) -> bytes:
+    """The same request with its CertID hash named SHA3-256, a real algorithm the
+    library has no OCSP mapping for. The hashes themselves are left as they were:
+    the parser refuses on the name before it compares anything."""
+    sha256 = bytes.fromhex("0609608648016503040201")  # 2.16.840.1.101.3.4.2.1
+    assert request_der.count(sha256) == 1
+    return request_der.replace(sha256, bytes.fromhex("0609608648016503040208"))
+
+
+def test_ocsp_answers_malformed_for_a_certid_hash_it_does_not_support():
+    """muster#294. `request.hash_algorithm` raises `UnsupportedAlgorithm` for a
+    hash the library does not map, and the responder caught only ValueError and
+    NotImplementedError: a 500 for anyone on the internet, on both forms."""
+    state = _revocation_state()
+    client = TestClient(create_app(state), raise_server_exceptions=False)
+    _, identity, _ = _enrolled(state)
+    request_der = _hashed_with_sha3_256(
+        _ocsp_request_der(state, identity.certificate_pem.decode())
+    )
+    host = urllib.parse.urlsplit(state.authority.ocsp_url).hostname
+    encoded = urllib.parse.quote(base64.b64encode(request_der).decode(), safe="")
+
+    for response in (
+        _ask_ocsp(client, state, request_der),
+        client.get(f"/{encoded}", headers={"Host": host}),
+    ):
+        assert response.status_code == 200, response.text
+        parsed = ocsp.load_der_ocsp_response(response.content)
+        assert parsed.response_status == ocsp.OCSPResponseStatus.MALFORMED_REQUEST
+        assert response.headers["Cache-Control"] == "no-store"
+
+
 def test_ocsp_refuses_to_answer_for_another_ca():
     """The request names a different issuer. Answering it at all - even
     'unknown' - would be speaking for certificates this CA never signed."""
@@ -5759,6 +5825,29 @@ def test_renewal_will_not_swap_the_key(state, monkeypatch):
 
     assert response.status_code == 403, response.text
     assert "different public key" in response.json()["detail"]
+
+
+def test_renewal_answers_a_csr_whose_key_type_cannot_be_read_with_400(state, monkeypatch):
+    """muster#294, on the renewal route: the same `csr.public_key()` sat outside
+    the parse's `try`, so a proven device sending this CSR got a 500."""
+    client = _proof_client(state)
+    key, identity, _key_id = _enrolled(state, record=True)
+    _past_renew_after(state, monkeypatch, identity)
+    csr = (
+        x509.CertificateSigningRequestBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "whatever")]))
+        .sign(key, hashes.SHA256())
+    )
+
+    response = _renew(
+        client, key, identity,
+        csr_pem=_with_an_unknown_key_type(
+            csr.public_bytes(serialization.Encoding.PEM).decode()
+        ),
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"].startswith("unreadable CSR")
 
 
 def test_a_device_cannot_renew_before_muster_said_it_may(state, monkeypatch):

@@ -16,6 +16,7 @@ from __future__ import annotations
 import datetime as dt
 from dataclasses import dataclass
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.x509 import ocsp
 
@@ -90,9 +91,11 @@ class Responder:
     def ocsp(self, request_der: bytes) -> Artifact:
         try:
             request = self._authority.ocsp_request(request_der)
-        except (ValueError, NotImplementedError):
+        except (ValueError, NotImplementedError, UnsupportedAlgorithm):
             # NotImplementedError is a request that is legal DER and asks about
             # more than one certificate, which the parser declines to read.
+            # UnsupportedAlgorithm is a CertID hashed with an algorithm the
+            # library has no OCSP mapping for, SHA3-256 for one (muster#294).
             # This route is open to the internet, and a 500 here was a
             # traceback in the CA process's log for anyone who cared to send
             # one; RFC 6960 has a signed-protocol answer for it instead.

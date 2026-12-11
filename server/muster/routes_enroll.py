@@ -320,12 +320,17 @@ def register(app: FastAPI, state: State, admin) -> None:
         except ValueError as unusable:
             raise HTTPException(status_code=400, detail=str(unusable)) from unusable
 
+        # THE KEY INSIDE THE TRY, NOT AFTER IT (muster#294). The parse is lazy:
+        # a key type the library does not know loads cleanly and only raises
+        # `UnsupportedAlgorithm`, which is not a ValueError, when the key is
+        # read. Outside this try that was a 500 on an open route, before any
+        # pairing code was checked.
         try:
             csr = x509.load_pem_x509_csr(csr_pem.encode())
+            public_der = _spki_der(csr.public_key())
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=f"unreadable CSR: {exc}") from exc
 
-        public_der = _spki_der(csr.public_key())
         try:
             pending = state.enrollment.present(
                 code,
