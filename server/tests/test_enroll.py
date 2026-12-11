@@ -511,6 +511,24 @@ def test_a_non_ascii_code_is_a_wrong_guess_and_not_a_crash(enroll):
     assert caught.value.outcome is Outcome.NO_SUCH_CODE
 
 
+def test_a_non_ascii_fingerprint_is_a_mismatch_and_not_a_crash(enroll):
+    """The administrator's half of the same trap (muster#302). The fingerprint
+    is typed or read off a handset, so one look-alike letter or typographic
+    dash is an ordinary mistake. `hmac.compare_digest` raised TypeError on it,
+    which answered 500 and was never counted as the mismatch it is. The request
+    stays pending, so the right fingerprint still vouches."""
+    pending = _present(enroll, enroll.mint())
+    for typed in (
+        pending.fingerprint[:-1] + "\u00c9",
+        pending.fingerprint.replace(" ", "\u2013"),
+        pending.fingerprint[:-1] + "\ud800",
+    ):
+        with pytest.raises(Refused) as caught:
+            enroll.vouch(pending.request_id, typed)
+        assert caught.value.outcome is Outcome.FINGERPRINT_MISMATCH
+    assert enroll.vouch(pending.request_id, pending.fingerprint).csr_der == CSR
+
+
 def test_an_absurdly_long_code_is_refused_before_anything_is_compared(
     enroll, monkeypatch
 ):

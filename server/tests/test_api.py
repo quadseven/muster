@@ -2477,6 +2477,37 @@ def test_a_fingerprint_mismatch_is_counted_as_itself(client, state):
     ), state.telemetry.sent
 
 
+def test_a_non_ascii_fingerprint_is_refused_and_counted_as_a_mismatch(client, state):
+    """muster#302: one non-ASCII character in the typed fingerprint was an
+    unhandled TypeError, so a 500 and no mismatch count, on the route whose
+    refusal count is the signal that somebody is racing the operator."""
+    code = client.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
+    csr, _key = _csr_pem()
+    presented = client.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": csr, "device_name": "pixel-6a"},
+    ).json()
+
+    refused = client.post(
+        f"/v1/enroll/requests/{presented['request_id']}/vouch",
+        json={"fingerprint": presented["fingerprint"][:-1] + "\u00c9"},
+        cookies=ADMIN,
+    )
+    assert refused.status_code == 409, refused.text
+    assert "does not match" in refused.json()["detail"]
+    assert (
+        "custom.muster.enroll.vouch.refused:1|c|#reason:fingerprint-mismatch"
+        in state.telemetry.sent
+    ), state.telemetry.sent
+
+    vouched = client.post(
+        f"/v1/enroll/requests/{presented['request_id']}/vouch",
+        json={"fingerprint": presented["fingerprint"]},
+        cookies=ADMIN,
+    )
+    assert vouched.status_code == 200, vouched.text
+
+
 def test_issuing_a_certificate_is_counted_and_timed(client, state):
     code = client.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
     csr, _key = _csr_pem()
