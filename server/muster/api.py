@@ -165,6 +165,14 @@ class State:
     # only spares the store read - which is what serves the poll during a
     # store outage, when that read would 503.
     issued: dict = field(default_factory=dict)
+    # Vouches on THIS replica that have taken their request out of the queue
+    # and not yet cached its certificate, counted BY REQUEST ID (muster#300).
+    # In that window the request is in neither place collection looks, and a
+    # poll answered 404 there is a device that stops polling for good. A count
+    # rather than a set, so a second vouch of the same id that fails fast
+    # cannot clear the mark the first one is still relying on.
+    issuing: dict[str, int] = field(default_factory=dict)
+    issuing_lock: threading.Lock = field(default_factory=threading.Lock)
     # The record of the kith. Defaults to an in-memory one for the same reason
     # telemetry defaults to a disabled emitter: every call site can then write
     # to it unconditionally, and there is no `if state.kith:` to forget on the

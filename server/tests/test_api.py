@@ -154,6 +154,58 @@ def test_an_identity_is_handed_over_only_once(client):
     )
 
 
+def test_a_poll_that_lands_while_a_vouch_is_signing_says_wait_rather_than_no(
+    client, state, monkeypatch
+):
+    """muster#300. A vouch takes the request out of the queue before it signs,
+    and the certificate reaches this replica's cache and the kith only after
+    the signature. A device poll that lands in between found nothing in any of
+    the three places and was answered 404, which the agent reads as gone for
+    good: it stops polling for a certificate muster is in the act of signing.
+    The device polls every three seconds, so this is the ordinary path, not
+    a contrived one."""
+    code = client.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
+    csr_pem, _ = _csr_pem()
+    presented = client.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": csr_pem, "device_name": "pixel"},
+    ).json()
+    identity_path = f"/v1/enroll/requests/{presented['request_id']}/identity"
+
+    # A second client on the same app is the device, polling from its own
+    # connection while the administrator's vouch is still inside the signer.
+    device = TestClient(client.app)
+    during = []
+    real_issue = state.authority.issue
+
+    def issue_while_the_device_polls(*args, **kwargs):
+        during.append(device.get(identity_path))
+        return real_issue(*args, **kwargs)
+
+    monkeypatch.setattr(state.authority, "issue", issue_while_the_device_polls)
+
+    vouched = client.post(
+        f"/v1/enroll/requests/{presented['request_id']}/vouch",
+        json={"fingerprint": presented["fingerprint"]},
+        cookies=ADMIN,
+    )
+    assert vouched.status_code == 200, vouched.text
+
+    assert [r.status_code for r in during] == [202], [r.text for r in during]
+    assert device.get(identity_path).status_code == 200
+    # The mark is gone with the vouch, so a request that is collected, or a
+    # vouch that is refused, is answered exactly as before.
+    assert state.issuing == {}
+    assert device.get(identity_path).status_code == 404
+    refused = client.post(
+        "/v1/enroll/requests/not-a-request/vouch",
+        json={"fingerprint": presented["fingerprint"]},
+        cookies=ADMIN,
+    )
+    assert refused.status_code == 404
+    assert state.issuing == {}
+
+
 def test_collecting_before_a_vouch_says_wait_rather_than_no(client):
     code = client.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
     csr_pem, _ = _csr_pem()
