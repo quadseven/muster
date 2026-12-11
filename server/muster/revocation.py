@@ -103,6 +103,15 @@ class Responder:
         except Untrusted:
             return _unsuccessful(ocsp.OCSPResponseStatus.UNAUTHORIZED)
 
+        # A NEGATIVE SERIAL NAMES NO CERTIFICATE (muster#298). RFC 5280 makes a
+        # serial a positive integer, but a CertID holding a negative one is
+        # legal DER and parses. Asked about it, the kith has no record, and the
+        # response builder then refuses to sign a negative serial with a
+        # ValueError outside the handler above: a 500 on an open route. Refused
+        # here, before the store is asked a question with no possible answer.
+        if request.serial_number < 0:
+            return _unsuccessful(ocsp.OCSPResponseStatus.MALFORMED_REQUEST)
+
         status = self._kith.certificate_status(f"{request.serial_number:X}")
         if status is None:
             verdict = ocsp.OCSPCertStatus.UNKNOWN

@@ -5599,6 +5599,59 @@ def test_ocsp_answers_malformed_for_a_certid_hash_it_does_not_support():
         assert response.headers["Cache-Control"] == "no-store"
 
 
+def _asking_about_a_negative_serial(state) -> bytes:
+    """A request for this CA's issuer whose serial INTEGER is negative. The
+    builder refuses to write one, so a positive serial is written and its one
+    content byte flipped past the sign bit: legal DER that parses as -5."""
+    ca_cert = x509.load_pem_x509_certificate(state.authority.certificate_pem)
+    issuer = (
+        ocsp.OCSPRequestBuilder()
+        .add_certificate(ca_cert, ca_cert, hashes.SHA256())
+        .build()
+    )
+    request_der = (
+        ocsp.OCSPRequestBuilder()
+        .add_certificate_by_hash(
+            issuer.issuer_name_hash, issuer.issuer_key_hash, 0x7A, hashes.SHA256()
+        )
+        .build()
+        .public_bytes(serialization.Encoding.DER)
+    )
+    assert request_der.count(b"\x02\x01\x7a") == 1
+    negative = request_der.replace(b"\x02\x01\x7a", b"\x02\x01\xfb")
+    assert ocsp.load_der_ocsp_request(negative).serial_number == -5
+    return negative
+
+
+def test_ocsp_answers_malformed_for_a_negative_serial(monkeypatch):
+    """muster#298. A negative serial parses, the kith has no record of it, and
+    the response builder then refused to sign it with a ValueError nothing
+    caught: a 500 for anyone on the internet, on both forms. No certificate
+    can carry one, so the store is not asked either."""
+    state = _revocation_state()
+    client = TestClient(create_app(state), raise_server_exceptions=False)
+    asked = []
+    real_status = state.kith.certificate_status
+    monkeypatch.setattr(
+        state.kith,
+        "certificate_status",
+        lambda serial: asked.append(serial) or real_status(serial),
+    )
+    request_der = _asking_about_a_negative_serial(state)
+    host = urllib.parse.urlsplit(state.authority.ocsp_url).hostname
+    encoded = urllib.parse.quote(base64.b64encode(request_der).decode(), safe="")
+
+    for response in (
+        _ask_ocsp(client, state, request_der),
+        client.get(f"/{encoded}", headers={"Host": host}),
+    ):
+        assert response.status_code == 200, response.text
+        parsed = ocsp.load_der_ocsp_response(response.content)
+        assert parsed.response_status == ocsp.OCSPResponseStatus.MALFORMED_REQUEST
+        assert response.headers["Cache-Control"] == "no-store"
+    assert asked == []
+
+
 def test_ocsp_refuses_to_answer_for_another_ca():
     """The request names a different issuer. Answering it at all - even
     'unknown' - would be speaking for certificates this CA never signed."""
