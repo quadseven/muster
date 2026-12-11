@@ -6323,8 +6323,42 @@ def test_a_short_renewal_that_cannot_be_marked_spent_still_returns_the_certifica
 
     assert renewed.status_code == 201, renewed.text
     assert _as_identity(renewed.json()).not_after == _CA_NOW + dt.timedelta(hours=36)
-    assert state.short_renewals.peek(key_id_) is None
+    # The row itself, not the store's own answer about it: still there, still
+    # taken, so a fresh take finds nothing and the next renewal is refused.
+    held, taken = records._short_renewals[key_id_]
+    assert taken is True
+    assert held.lifetime == dt.timedelta(hours=36)
+    assert records.take_short_renewal(key_id_) is None
     assert _renew(client, key, identity).status_code == 409
+
+
+def test_a_short_renewal_that_cannot_be_put_back_is_counted_as_lost(
+    clock, monkeypatch
+):
+    """Issuance failed and the store cannot take the request back, so the arm
+    is gone. That must show on a series, not only in a log line, or an operator
+    waits for a short certificate that will never come."""
+    from muster.ca import Untrusted
+
+    class PutBackFails(kith_store.MemoryRecords):
+        def put_back_short_renewal(self, key_id, token):
+            raise OSError("server closed the connection unexpectedly")
+
+    records = PutBackFails()
+    authority = Authority.create("muster test CA", clock=lambda: _CA_NOW)
+    state, client = _proving_replica(clock, records, authority)
+    _at(state, monkeypatch, _CA_NOW + dt.timedelta(minutes=5))
+    key, identity, key_id_ = _enrolled(state, record=True)
+    assert _arm(client, key_id_).status_code == 200
+
+    def refuse(*_args, **_kwargs):
+        raise Untrusted("refused for this test")
+
+    monkeypatch.setattr(state.authority, "issue", refuse)
+    refused = _renew(client, key, identity)
+
+    assert refused.status_code == 422, refused.text
+    assert any("kith.short_renewal.lost" in line for line in state.telemetry.sent)
 
 
 def test_the_short_renewal_is_used_once(state, monkeypatch, tmp_path):

@@ -1313,10 +1313,14 @@ def _issue_renewal(
             try:
                 restored = state.short_renewals.put_back(proven, armed)
             except short_renewal.ShortRenewalsUnreachable as unreachable:
-                # Left taken, which nothing reads again: the request is lost
-                # toward the standard lifetime, never toward a surprise.
+                # Left taken, which nothing reads again: the request is LOST,
+                # toward the standard lifetime and never toward a surprise. An
+                # operator watching for the short certificate needs to know to
+                # arm again, so it is counted as well as logged.
+                state.telemetry.count("kith.short_renewal.lost")
                 telemetry.event(
-                    "short renewal not restored: the store is unreachable",
+                    "short renewal lost: not restored after a failed issuance "
+                    "because the store is unreachable; arm it again",
                     key_id=proven, error=str(unreachable),
                 )
                 return
