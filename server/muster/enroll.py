@@ -773,8 +773,14 @@ class Enrollment:
         if entry is None:
             raise Refused(Outcome.NOT_PENDING)
 
-        def canon(s: str) -> str:
-            return "".join(s.split()).upper()
+        # COMPARED AS BYTES (muster#302). `hmac.compare_digest` raises TypeError
+        # on a str holding any non-ASCII character, so a fingerprint typed with
+        # one look-alike letter or typographic dash answered 500 and skipped the
+        # mismatch count below. As bytes it is simply not equal: a fingerprint
+        # is ASCII, so nothing that matched before stops matching.
+        # `surrogatepass` keeps a lone surrogate from the JSON parser encodable.
+        def canon(s: str) -> bytes:
+            return "".join(s.split()).upper().encode("utf-8", "surrogatepass")
 
         if not hmac.compare_digest(canon(entry.fingerprint), canon(seen_fingerprint)):
             raise Refused(
