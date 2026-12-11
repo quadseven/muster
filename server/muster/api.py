@@ -192,9 +192,14 @@ class State:
     # at the end of the same check-in, so one shared slot would refuse the
     # second every time.
     report_last_sent: dict[str, float] = field(default_factory=dict)
-    # Which device gets its NEXT renewal short-lived (muster#22). In memory on
-    # purpose: see short_renewal.py for why a restart forgetting it is safe.
-    short_renewals: ShortRenewals = field(default_factory=ShortRenewals)
+    # Which device gets its NEXT renewal short-lived (muster#22). In the store
+    # the kith uses (muster#292), so the arm, the check-in and the renewal can
+    # each land on any replica. None here means "the kith's store", set below.
+    short_renewals: ShortRenewals | None = None
+
+    def __post_init__(self) -> None:
+        if self.short_renewals is None:
+            self.short_renewals = ShortRenewals(store=self.kith.records)
 
 
 def _require_admin(state: State):

@@ -473,18 +473,15 @@ Metrics worth a monitor: `custom.muster.kith.store.unreachable`,
 
 ## Why replicas: 1, and what it would take to change
 
-**Still the enrollment queue, no longer the kith.** The kith is now written down
-and shared, so a device that has been issued to survives a restart and would be
-visible to any pod. What is still in memory is the short-lived half of the
-ceremony: the pairing codes, the pending requests, and the certificate held
-between a vouch and the device collecting it. A device that presents to pod A is
-still invisible to a console talking to pod B, and the vouch still returns 404.
-
-Making the queue shared is the remaining piece, and it is a genuinely different
-decision from this one: pending state is minutes-lived and costs one pairing code
-to recreate, so the availability argument that shaped the kith store does not
-transfer to it unchanged. Shared state first, then the number - two decisions, in
-that order.
+**Shared state is in place; the number is still one.** The kith, the enrollment
+ceremony (muster#243), proof challenges (muster#274), administrator session
+renewal (muster#250) and armed short renewals (muster#292) all live in the shared
+store, so any replica can serve any step. D36 in `DECISIONS.md` has the detail
+and names what stays per process: the `state.issued` collection cache, which is
+a cache in front of the store, and the per-device diagnostic and report rate
+limits. Raising the replica count and changing the rollout strategy remain the
+deployment manifest's decision, and `MUSTER_MULTI_REPLICA` is the switch that
+makes the process refuse to start without the shared configuration it needs.
 
 ## What is NOT done yet
 

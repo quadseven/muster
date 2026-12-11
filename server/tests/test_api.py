@@ -6206,6 +6206,127 @@ def test_an_armed_renewal_is_short_lived_with_the_floor_waived(state, monkeypatc
     assert short.not_after - short.renew_after() < MIN_RENEWAL_RUNWAY
 
 
+def test_a_short_renewal_armed_on_one_replica_is_used_on_another(
+    clock, monkeypatch, tmp_path
+):
+    """The arm and the renewal are separate requests, and with two replicas
+    behind one Service they land independently. While the armed request lived
+    in one process's memory, a check-in on the other replica was told the
+    natural date, its renewal was refused as too early, and the operator's
+    request sat unused on a replica the device might not reach for days."""
+    records = kith_store.MemoryRecords()
+    authority = Authority.create("muster test CA", clock=lambda: _CA_NOW)
+    state_a, client_a = _proving_replica(clock, records, authority)
+    state_b, client_b = _proving_replica(clock, records, authority)
+    now = _CA_NOW + dt.timedelta(minutes=5)
+    for replica in (state_a, state_b):
+        _at(replica, monkeypatch, now)
+        replica.policies = _policy_root(tmp_path)
+    (tmp_path / "kith.restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+    key, identity, key_id_ = _enrolled(state_a, record=True)
+
+    assert _arm(client_a, key_id_, lifetime_hours=36).status_code == 200
+
+    told = _fetch_config(client_b, key, identity)
+    assert told.status_code == 200, told.text
+    assert told.json()["renew_after"] == now.isoformat()
+    renewed = _renew(client_b, key, identity)
+    assert renewed.status_code == 201, renewed.text
+    assert _as_identity(renewed.json()).not_after == _CA_NOW + dt.timedelta(hours=36)
+
+    # Still one shot across replicas: the replica that armed it has nothing left.
+    assert state_a.short_renewals.peek(key_id_) is None
+    assert _renew(client_a, key, identity).status_code == 409
+
+
+def test_a_short_renewal_cancelled_on_one_replica_is_cancelled_on_another(
+    clock, monkeypatch
+):
+    """The other direction: an operator who cancels on whichever replica served
+    the console has cancelled it everywhere."""
+    records = kith_store.MemoryRecords()
+    authority = Authority.create("muster test CA", clock=lambda: _CA_NOW)
+    state_a, client_a = _proving_replica(clock, records, authority)
+    state_b, client_b = _proving_replica(clock, records, authority)
+    for replica in (state_a, state_b):
+        _at(replica, monkeypatch, _CA_NOW + dt.timedelta(minutes=5))
+    key, identity, key_id_ = _enrolled(state_a, record=True)
+
+    assert _arm(client_a, key_id_).status_code == 200
+    assert _arm(client_b, key_id_, armed=False).status_code == 200
+
+    assert _renew(client_a, key, identity).status_code == 409
+
+
+class _UnreachableShortRenewals(kith_store.MemoryRecords):
+    """A store whose short renewal table does not answer."""
+
+    def _gone(self, *_args):
+        raise OSError("server closed the connection unexpectedly")
+
+    arm_short_renewal = disarm_short_renewal = peek_short_renewal = _gone
+    take_short_renewal = spend_short_renewal = put_back_short_renewal = _gone
+
+
+def test_an_unreachable_short_renewal_store_is_a_503_not_a_local_answer(
+    clock, monkeypatch, tmp_path
+):
+    """Arming into one replica's memory because the store did not answer is the
+    defect the shared store replaced, so the arm, the cancel and the renewal
+    say 503. The check-in keeps its configuration: renew_after is advisory, and
+    an absent value is one the agent already keeps its own date for."""
+    records = _UnreachableShortRenewals()
+    authority = Authority.create("muster test CA", clock=lambda: _CA_NOW)
+    state, client = _proving_replica(clock, records, authority)
+    _at(state, monkeypatch, _CA_NOW + dt.timedelta(minutes=5))
+    state.policies = _policy_root(tmp_path)
+    (tmp_path / "kith.restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+    key, identity, key_id_ = _enrolled(state, record=True)
+
+    armed = _arm(client, key_id_)
+    assert armed.status_code == 503, armed.text
+    assert "Nothing was armed" in armed.json()["detail"]
+    assert "server closed" not in armed.text, "a driver error reached the response"
+    cancelled = _arm(client, key_id_, armed=False)
+    assert cancelled.status_code == 503, cancelled.text
+    assert "Nothing was cancelled" in cancelled.json()["detail"]
+
+    renewed = _renew(client, key, identity)
+    assert renewed.status_code == 503, renewed.text
+    assert renewed.headers["cache-control"] == "no-store"
+
+    told = _fetch_config(client, key, identity)
+    assert told.status_code == 200, told.text
+    assert told.json()["renew_after"] is None
+    assert told.json()["files"], "the configuration was lost over an advisory field"
+
+
+def test_a_short_renewal_that_cannot_be_marked_spent_still_returns_the_certificate(
+    clock, monkeypatch
+):
+    """The certificate is signed by then, so a store that fails the spend must
+    not turn a successful renewal into an error. The request stays taken, which
+    no check-in or renewal reads again."""
+
+    class SpendFails(kith_store.MemoryRecords):
+        def spend_short_renewal(self, key_id, token):
+            raise OSError("server closed the connection unexpectedly")
+
+    records = SpendFails()
+    authority = Authority.create("muster test CA", clock=lambda: _CA_NOW)
+    state, client = _proving_replica(clock, records, authority)
+    _at(state, monkeypatch, _CA_NOW + dt.timedelta(minutes=5))
+    key, identity, key_id_ = _enrolled(state, record=True)
+    assert _arm(client, key_id_, lifetime_hours=36).status_code == 200
+
+    renewed = _renew(client, key, identity)
+
+    assert renewed.status_code == 201, renewed.text
+    assert _as_identity(renewed.json()).not_after == _CA_NOW + dt.timedelta(hours=36)
+    assert state.short_renewals.peek(key_id_) is None
+    assert _renew(client, key, identity).status_code == 409
+
+
 def test_the_short_renewal_is_used_once(state, monkeypatch, tmp_path):
     """One-shot: the flag clears on use, so the same early request is refused
     again and the next check-in reports the short certificate's own date."""
