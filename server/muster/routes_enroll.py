@@ -12,6 +12,7 @@ calls `_proven_device`.
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 from dataclasses import dataclass
@@ -127,6 +128,59 @@ def _store_down(state: "State") -> HTTPException:
 # Asking the store anyway is what let a NUL byte in this open route's path
 # become a refused statement, which the breaker then counted as an outage.
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
+
+
+@contextlib.contextmanager
+def _issuing(state: "State", request_id: str):
+    """Mark a vouch on this replica as in flight for its whole length (muster#300).
+
+    HELD FROM BEFORE THE REQUEST IS TAKEN UNTIL AFTER ITS CERTIFICATE IS
+    CACHED. A vouch takes the request out of the queue and only then signs, so
+    for the length of the signature the request is neither pending nor issued
+    as far as collection can see. Collection asks this mark in that gap and
+    answers "still waiting" instead of the 404 that ends an enrollment.
+    """
+    with state.issuing_lock:
+        state.issuing[request_id] = state.issuing.get(request_id, 0) + 1
+    try:
+        yield
+    finally:
+        with state.issuing_lock:
+            left = state.issuing[request_id] - 1
+            if left:
+                state.issuing[request_id] = left
+            else:
+                del state.issuing[request_id]
+
+
+def _being_issued(state: "State", request_id: str) -> bool:
+    with state.issuing_lock:
+        return request_id in state.issuing
+
+
+def _hand_over(state: "State", request_id: str) -> dict | None:
+    """The cached certificate for this request, handed over once, or None.
+
+    POPPED, NOT READ AND THEN DELETED. Two polls for the same id on two worker
+    threads could both read the entry, and the second `del` was a KeyError.
+    """
+    issued = state.issued.pop(request_id, None)
+    if issued is None:
+        return None
+    # The store is marked collected on the same deferred path as every other
+    # write, so a store outage plus a restart can leave a certificate
+    # collectable a second time. That is deliberately accepted rather than made
+    # transactional: a certificate is public and its private key never left the
+    # device, so a second collection hands over bytes and no capability. Making
+    # it exact would mean blocking the handover on a database write, which is
+    # the one thing this whole module refuses to do.
+    state.kith.collected(request_id)
+    return {
+        "certificate_pem": issued.certificate_pem.decode(),
+        "ca_pem": issued.ca_pem.decode(),
+        "not_after": issued.not_after,
+        "renew_after": issued.renew_after,
+    }
 
 
 def _issue(state: "State", request_id: str, pending) -> dict:
@@ -281,25 +335,28 @@ def register(app: FastAPI, state: State, admin) -> None:
         vouch on the id alone confirms only "an enrollment is pending", which is
         exactly what a racer who guessed the pairing code has arranged.
         """
-        try:
-            pending = state.enrollment.vouch(request_id, fingerprint)
-        except CeremonyUnreachable as unreachable:
-            raise _store_down(state) from unreachable
-        except Refused as refused:
-            # THE tag that matters. A fingerprint mismatch here is somebody
-            # enrolling against the operator's code while they watch, and it
-            # must never be averaged into a total with "the code expired".
-            telemetry.event(
-                "vouch refused", reason=refused.outcome.value, request_id=request_id
-            )
-            state.telemetry.count(
-                "enroll.vouch.refused", tags=[f"reason:{refused.outcome.value}"]
-            )
-            raise HTTPException(
-                status_code=_STATUS[refused.outcome], detail=str(refused)
-            ) from refused
+        # MARKED BEFORE THE REQUEST IS TAKEN AND CLEARED AFTER ITS CERTIFICATE
+        # IS CACHED (muster#300), so a poll in between hears "wait", not 404.
+        with _issuing(state, request_id):
+            try:
+                pending = state.enrollment.vouch(request_id, fingerprint)
+            except CeremonyUnreachable as unreachable:
+                raise _store_down(state) from unreachable
+            except Refused as refused:
+                # THE tag that matters. A fingerprint mismatch here is somebody
+                # enrolling against the operator's code while they watch, and it
+                # must never be averaged into a total with "the code expired".
+                telemetry.event(
+                    "vouch refused", reason=refused.outcome.value, request_id=request_id
+                )
+                state.telemetry.count(
+                    "enroll.vouch.refused", tags=[f"reason:{refused.outcome.value}"]
+                )
+                raise HTTPException(
+                    status_code=_STATUS[refused.outcome], detail=str(refused)
+                ) from refused
 
-        return _issue(state, request_id, pending)
+            return _issue(state, request_id, pending)
 
     # ---- device ----------------------------------------------------------
 
@@ -418,30 +475,14 @@ def register(app: FastAPI, state: State, admin) -> None:
 
     @app.get("/v1/enroll/requests/{request_id}/identity")
     def collect(request_id: str, response: Response):
-        issued = state.issued.get(request_id)
-        if issued is not None:
-            # CACHE HIT, handed over once. The certificate was written to the
-            # shared store at issuance (muster#243), so this copy being gone
-            # would cost a store read, not the certificate. It survives to
-            # serve the same-pod poll during a store outage, when that read
-            # would 503.
-            #
-            # The store is marked collected on the same deferred path as every
-            # other write, so a store outage plus a restart can leave a
-            # certificate collectable a second time. That is deliberately
-            # accepted rather than made transactional: a certificate is public
-            # and its private key never left the device, so a second collection
-            # hands over bytes and no capability. Making it exact would mean
-            # blocking the handover on a database write, which is the one thing
-            # this whole module refuses to do.
-            del state.issued[request_id]
-            state.kith.collected(request_id)
-            return {
-                "certificate_pem": issued.certificate_pem.decode(),
-                "ca_pem": issued.ca_pem.decode(),
-                "not_after": issued.not_after,
-                "renew_after": issued.renew_after,
-            }
+        # CACHE HIT: the certificate was signed on this replica. It was written
+        # to the shared store at issuance too (muster#243), so this copy being
+        # gone would cost a store read, not the certificate. It survives to
+        # serve the same-pod poll during a store outage, when that read would
+        # 503.
+        handed = _hand_over(state, request_id)
+        if handed is not None:
+            return handed
 
         # THE ID IS CHECKED BEFORE THE STORE IS ASKED (muster#230). One minted
         # by the server contains only this alphabet; anything else names no
@@ -457,6 +498,19 @@ def register(app: FastAPI, state: State, admin) -> None:
         if waiting:
             response.status_code = 202
             return {"status": "waiting for an administrator to vouch"}
+
+        # A VOUCH IN FLIGHT ON THIS REPLICA (muster#300). It has taken the
+        # request out of the queue and is still signing, so neither the queue
+        # nor the cache nor the kith holds it yet. 202, because the next poll
+        # collects it; a 404 here ends an enrollment muster is completing.
+        if _being_issued(state, request_id):
+            response.status_code = 202
+            return {"status": "vouched; the certificate is being issued"}
+        # And the vouch may have finished while the queue was being asked, in
+        # which case its certificate is in the cache now.
+        handed = _hand_over(state, request_id)
+        if handed is not None:
+            return handed
 
         # CACHE MISS: the held certificate is read from the kith store, where
         # issuance wrote it. It may have been signed by another replica - this
