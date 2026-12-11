@@ -237,7 +237,13 @@ def _register_short_renewal_route(app: FastAPI, state: State, admin) -> None:
         be an instruction that sits unused while reading as if it would act.
         """
         if not armed:
-            dropped = state.short_renewals.disarm(key_id)
+            try:
+                dropped = state.short_renewals.disarm(key_id)
+            except short_renewal.ShortRenewalsUnreachable as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"{exc}. Nothing was cancelled; retry.",
+                ) from exc
             telemetry.event(
                 "short renewal cancelled", key_id=key_id, was_armed=dropped is not None
             )
@@ -261,7 +267,13 @@ def _register_short_renewal_route(app: FastAPI, state: State, admin) -> None:
             lifetime=dt.timedelta(hours=lifetime_hours),
             armed_at=state.kith.now(),
         )
-        state.short_renewals.arm(key_id, request)
+        try:
+            state.short_renewals.arm(key_id, request)
+        except short_renewal.ShortRenewalsUnreachable as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"{exc}. Nothing was armed; retry.",
+            ) from exc
         telemetry.event(
             "short renewal armed",
             key_id=key_id,

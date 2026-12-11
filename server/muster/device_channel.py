@@ -795,9 +795,9 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
             # renewal, so nothing muster decided later could reach it before
             # that date. An agent that reads this overwrites its stored value;
             # one that does not ignores an unknown key, as it always has.
-            "renew_after": _advertised_renew_after(
-                state, proven, certificate_pem
-            ).isoformat(),
+            "renew_after": _isoformat_or_none(
+                _advertised_renew_after(state, proven, certificate_pem)
+            ),
         }
 
     @_post(app, "/v1/device/diagnostics", status_code=202)
@@ -1099,7 +1099,15 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         # be issued a standard certificate before renew_after.
         said = _renewal_trigger(trigger)
         earliest = _natural_renew_after(current)
-        armed = state.short_renewals.take(proven)
+        with refusing(
+            state,
+            short_renewal.ShortRenewalsUnreachable,
+            detail="the short renewal store is unreachable, so muster cannot "
+                   "tell whether this renewal was armed. Retry.",
+            counter="device.renew.refused",
+            tags=["reason:unreachable"],
+        ):
+            armed = state.short_renewals.take(proven)
         if armed is None and state.kith.now() < earliest:
             state.telemetry.count("device.renew.refused", tags=["reason:too-early"])
             telemetry.event(
@@ -1247,9 +1255,13 @@ def _natural_renew_after(certificate) -> dt.datetime:
     ).renew_after()
 
 
+def _isoformat_or_none(when: dt.datetime | None) -> str | None:
+    return when.isoformat() if when is not None else None
+
+
 def _advertised_renew_after(
     state: State, proven: str, certificate_pem: str
-) -> dt.datetime:
+) -> dt.datetime | None:
     """What a check-in tells a device about renewing (muster#22).
 
     The presented certificate's own renew_after, unless an administrator armed a
@@ -1259,7 +1271,20 @@ def _advertised_renew_after(
     """
     from cryptography import x509
 
-    if state.short_renewals.peek(proven) is not None:
+    # NONE WHEN THE STORE CANNOT SAY (muster#292), and not the natural date.
+    # The field is advisory, so it must not cost the device its configuration;
+    # an absent value is one the agent already treats as "keep what you have",
+    # and the renewal route itself refuses with a 503 on the same outage.
+    try:
+        armed = state.short_renewals.peek(proven)
+    except short_renewal.ShortRenewalsUnreachable as unreachable:
+        state.telemetry.count("device.config.renew_after.unknown")
+        telemetry.event(
+            "renew_after not advertised: the short renewal store is unreachable",
+            key_id=proven, error=str(unreachable),
+        )
+        return None
+    if armed is not None:
         return state.kith.now()
     return _natural_renew_after(
         x509.load_pem_x509_certificate(certificate_pem.encode())
@@ -1285,7 +1310,20 @@ def _issue_renewal(
 
     def restore() -> None:
         if armed is not None:
-            restored = state.short_renewals.put_back(proven, armed)
+            try:
+                restored = state.short_renewals.put_back(proven, armed)
+            except short_renewal.ShortRenewalsUnreachable as unreachable:
+                # Left taken, which nothing reads again: the request is LOST,
+                # toward the standard lifetime and never toward a surprise. An
+                # operator watching for the short certificate needs to know to
+                # arm again, so it is counted as well as logged.
+                state.telemetry.count("kith.short_renewal.lost")
+                telemetry.event(
+                    "short renewal lost: not restored after a failed issuance "
+                    "because the store is unreachable; arm it again",
+                    key_id=proven, error=str(unreachable),
+                )
+                return
             telemetry.event(
                 "short renewal restored after a failed issuance" if restored
                 else "short renewal not restored: cancelled or re-armed meanwhile",
@@ -1309,7 +1347,16 @@ def _issue_renewal(
         restore()
         raise
     if armed is not None:
-        state.short_renewals.spent(proven, armed)
+        try:
+            state.short_renewals.spent(proven, armed)
+        except short_renewal.ShortRenewalsUnreachable as unreachable:
+            # THE CERTIFICATE IS SIGNED, so this must not fail the response. A
+            # request left taken is never peeked or taken again, so it is spent
+            # in effect; a later arm replaces the row.
+            telemetry.event(
+                "short renewal not marked spent: the store is unreachable",
+                key_id=proven, error=str(unreachable),
+            )
     return identity
 
 

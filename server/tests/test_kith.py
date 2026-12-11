@@ -1119,6 +1119,71 @@ def test_taking_a_proof_challenge_is_one_delete_returning():
     assert (taken.nonce, taken.issued_at, taken.ttl_s) == ("n-123", 1000.0, 120.0)
 
 
+def _short_armed():
+    from muster.short_renewal import Armed
+
+    return Armed(lifetime=dt.timedelta(hours=36), armed_at=START)
+
+
+def test_taking_a_short_renewal_is_one_update_on_an_untaken_row():
+    """muster#292. Check and mark in one statement, so two replicas renewing one
+    device at once get the request on one of them: the other's UPDATE matches
+    no row because the first already set `taken`."""
+    connection = FakeConnection(rows=[(129600.0, START, "t-1")])
+    records = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: connection
+    )
+    taken = records.take_short_renewal("abc")
+
+    update = next(sql for sql, _ in connection.log if "short_renewal" in sql and "UPDATE" in sql)
+    assert update.startswith("UPDATE short_renewal SET taken = true")
+    assert "WHERE key_id = %s AND NOT taken" in update
+    assert "RETURNING" in update
+    assert not any(
+        sql.startswith("SELECT") and "short_renewal" in sql for sql, _ in connection.log
+    ), "a read before the update is two steps, and two replicas could both pass it"
+    assert (taken.lifetime, taken.armed_at, taken.token) == (
+        dt.timedelta(hours=36), START, "t-1"
+    )
+
+
+def test_a_short_renewal_goes_back_or_is_spent_only_under_its_own_token():
+    """A put-back after a cancel or a re-arm must not revive anything: the
+    cancel deleted the row and the re-arm replaced the token, so both
+    statements are conditioned on the token the renewal took."""
+    connection = FakeConnection()
+    records = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: connection
+    )
+    assert records.put_back_short_renewal("abc", "t-1") is False
+    records.spend_short_renewal("abc", "t-1")
+
+    for verb in ("UPDATE short_renewal SET taken = false", "DELETE FROM short_renewal"):
+        sql, params = next(
+            (sql, params) for sql, params in connection.log if sql.startswith(verb)
+        )
+        assert "key_id = %s AND token = %s AND taken" in sql, verb
+        assert params == ("abc", "t-1")
+
+
+def test_arming_a_short_renewal_replaces_any_request_and_clears_taken():
+    """A re-arm is the operator's later word, including over a request a
+    renewal holds right now, and its token is what makes the old put-back fail."""
+    connection = FakeConnection()
+    records = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: connection
+    )
+    armed = _short_armed()
+    records.arm_short_renewal("abc", armed)
+
+    insert = next(sql for sql, _ in connection.log if "INSERT INTO short_renewal" in sql)
+    assert "ON CONFLICT (key_id) DO UPDATE SET" in insert
+    assert "token = EXCLUDED.token" in insert
+    assert "taken = false" in insert
+    assert ("abc", 129600.0, START, armed.token) in [p for _, p in connection.log]
+    assert "CREATE TABLE IF NOT EXISTS short_renewal" in kith_store.SCHEMA.read_text()
+
+
 def test_the_challenge_sweep_is_one_delete_on_the_indexed_expiry():
     """One DELETE, so replicas sweeping together count each challenge once, on
     the same expression the schema indexes, so a sweep on an open route does
@@ -1436,6 +1501,13 @@ def test_every_statement_is_something_postgresql_can_actually_parse():
     records.record_wipe_acknowledged("abc", START)
     records.record_reboot_requested("abc", START)
     records.record_reboot_acknowledged("abc")
+    armed = _short_armed()
+    records.arm_short_renewal("abc", armed)
+    records.peek_short_renewal("abc")
+    records.take_short_renewal("abc")
+    records.put_back_short_renewal("abc", armed.token)
+    records.spend_short_renewal("abc", armed.token)
+    records.disarm_short_renewal("abc")
 
     statements = [sql for sql, _ in connection.log]
     assert len(statements) >= 20, statements

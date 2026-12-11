@@ -287,6 +287,20 @@ CREATE TABLE IF NOT EXISTS proof_challenge (
 CREATE INDEX IF NOT EXISTS proof_challenge_expiry
     ON proof_challenge ((issued_at + ttl_s));
 
+-- A one-shot short renewal an administrator armed for one device (muster#22),
+-- here rather than in process memory so the arm, the device's check-in and
+-- its renewal can each land on any replica (muster#292). One row per key_id: a
+-- renewal marks it taken before signing, then deletes it, or clears `taken`
+-- if signing failed. `token` names one request, so a put-back never revives
+-- a request that was cancelled or re-armed meanwhile.
+CREATE TABLE IF NOT EXISTS short_renewal (
+    key_id      text PRIMARY KEY,
+    lifetime_s  double precision NOT NULL,
+    armed_at    timestamptz NOT NULL,
+    token       text NOT NULL,
+    taken       boolean NOT NULL DEFAULT false
+);
+
 -- A device that presented a typed code and is waiting for a vouch. The CSR
 -- and its public key are held here - never the private key, which never
 -- left the device (CONTEXT.md). A scanned presentation is never stored:

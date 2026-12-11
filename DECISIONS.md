@@ -1898,6 +1898,16 @@ properties: an answer on any replica finds the nonce, taking it is one
 one DELETE on an indexed expiry. An unreachable store is a 503 on the
 challenge and on every proven route, never a local nonce.
 
+**Armed short renewals followed (muster#292).** They lived in process memory
+on the grounds that muster ran one replica, so with two the arm, the check-in
+and the renewal landed independently: a renewal on the other replica was
+refused as too early, and a cancel on one did not reach a request armed on the
+other. They now live in a `short_renewal` table beside the challenges, one row
+per key_id, armed or taken, with each transition one statement and a put-back
+or spend conditioned on the token the renewal took. An unreachable store is a
+503 on the arm, the cancel and the renewal; a check-in sends no `renew_after`
+rather than lose its configuration over an advisory date.
+
 **What that does not cover.** The `state.issued` cache keeps muster#34's outage behavior - a device
 whose certificate was signed on a pod can still collect it while the store is
 down, because the store copy may still be in the kith backlog. REPLICA COUNT

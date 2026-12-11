@@ -11,12 +11,18 @@ THE SHAPE, and each part is a safety property rather than a convenience:
 - ONE DEVICE. Armed per key_id, by an administrator, through the same sign-in
   as every other kith write. No device can arm itself and no setting reaches a
   second key.
-- ONE ISSUANCE. `take` removes the entry in the same step that reads it, under
-  a lock, so two renewals racing cannot both come back short. The renewal after
-  the short one finds nothing armed and issues the standard lifetime.
-- IN MEMORY, DELIBERATELY. muster runs one replica. A restart forgets an armed
-  entry, which fails toward the ordinary 90-day certificate; nothing durable can
-  be left behind to shorten a later renewal by surprise. The issuance itself IS
+- ONE ISSUANCE. `take` marks the entry taken in the same store step that reads
+  it, so two renewals racing, on one replica or two, cannot both come back
+  short. The renewal after the short one finds nothing armed and issues the
+  standard lifetime.
+- IN THE SHARED STORE (muster#292), beside the ceremony and the proof
+  challenges. It used to be a dict in process memory, on the grounds that muster
+  ran one replica; with two, the arm and the device's renewal land on different
+  replicas, so the renewal found nothing armed and a cancel on one replica did
+  not reach a request armed on the other. Every transition is one store step.
+  A renewal that takes the request and then dies holds it as taken, which
+  no check-in or renewal reads again: that fails toward the ordinary 90-day
+  certificate, as a restart forgetting it used to. The issuance itself is
   durable: the short certificate lands in `kith_certificate` like any other.
 
 THE ARITHMETIC THE OPERATOR NEEDS, because BACKDATE dominates at these sizes.
@@ -34,8 +40,9 @@ never shows the clock crossing the threshold.
 from __future__ import annotations
 
 import datetime as dt
-import threading
-from dataclasses import dataclass
+import secrets
+from dataclasses import dataclass, field
+from typing import Protocol
 
 # Bounds on the lifetime an administrator may ask for. The floor keeps a real
 # runway, because a lapsed owned handset needs a pairing code and a person: at
@@ -49,52 +56,113 @@ DEFAULT_HOURS = 36
 
 @dataclass(frozen=True)
 class Armed:
-    """What the administrator asked for, and when."""
+    """What the administrator asked for, and when.
+
+    `token` names this one request across replicas, so a put-back or a spend
+    acts on the request a renewal took and never on a newer one armed since.
+    Left out of equality: two requests for the same lifetime at the same moment
+    are still two requests.
+    """
 
     lifetime: dt.timedelta
     armed_at: dt.datetime
+    token: str = field(default_factory=lambda: secrets.token_urlsafe(12), compare=False)
+
+
+class ShortRenewalsUnreachable(Exception):
+    """The shared store could not be read or written. NOT "nothing is armed".
+
+    Answered with a 503 by the routes, the rule the kith, the ceremony and the
+    proof challenges follow: reads raise, never lie. Arming into one replica's
+    memory because the store did not answer is the defect this store replaced.
+    """
+
+
+class ShortRenewalStore(Protocol):
+    """Where armed short renewals live (muster#292). Implemented in muster/kith.py
+    by the memory store (tests, and running without a database) and by Postgres.
+
+    At most one request per key_id. Each one is ARMED or TAKEN: a renewal takes
+    it before signing and then spends it, or puts it back if signing failed.
+    """
+
+    def arm_short_renewal(self, key_id: str, armed: Armed) -> None:
+        """Arm, replacing any request for this key_id, armed or taken."""
+        ...
+
+    def disarm_short_renewal(self, key_id: str) -> Armed | None:
+        """Remove the request for this key_id, armed or taken; what it was."""
+        ...
+
+    def peek_short_renewal(self, key_id: str) -> Armed | None:
+        """The ARMED request for this key_id, or None. A taken one is not armed."""
+        ...
+
+    def take_short_renewal(self, key_id: str) -> Armed | None:
+        """Mark the armed request taken and return it, in one step."""
+        ...
+
+    def spend_short_renewal(self, key_id: str, token: str) -> None:
+        """Delete the taken request with this token, if it is still there."""
+        ...
+
+    def put_back_short_renewal(self, key_id: str, token: str) -> bool:
+        """Re-arm the taken request with this token. False when it was cancelled
+        or re-armed since, which removed or replaced it."""
+        ...
+
+
+def _default_store() -> ShortRenewalStore:
+    """One in-process store, for tests and for running without a database.
+
+    Imported here rather than at module scope, as `proof._default_store` is, so
+    muster/kith.py can import this module for `Armed`.
+    """
+    from muster.kith import MemoryRecords  # noqa: PLC0415
+
+    return MemoryRecords()
 
 
 class ShortRenewals:
-    """Which devices get their next renewal short. At most one each."""
+    """Which devices get their next renewal short. At most one each.
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._armed: dict[str, Armed] = {}
-        # Requests a renewal has taken and not yet spent or put back. Kept so a
-        # cancel or a re-arm that lands mid-issuance wins over the put-back: a
-        # failed issuance must never resurrect a request the operator dropped.
-        self._taken: dict[str, Armed] = {}
+    A thin layer over the store: the one-shot and cancel rules are the store's
+    transitions, so every replica sharing it applies the same ones. A store
+    failure is `ShortRenewalsUnreachable`, never an answer.
+    """
+
+    def __init__(self, store: ShortRenewalStore | None = None) -> None:
+        self.store = store if store is not None else _default_store()
+
+    def _call(self, fn, *args):
+        try:
+            return fn(*args)
+        except ShortRenewalsUnreachable:
+            raise
+        except Exception as exc:
+            # The driver's own error names hosts; it goes to the log through
+            # the cause, never into a response.
+            raise ShortRenewalsUnreachable(
+                "the short renewal store is unreachable; retry"
+            ) from exc
 
     def arm(self, key_id: str, armed: Armed) -> None:
-        with self._lock:
-            self._armed[key_id] = armed
-            self._taken.pop(key_id, None)
+        self._call(self.store.arm_short_renewal, key_id, armed)
 
     def disarm(self, key_id: str) -> Armed | None:
         """Cancel the request, including one a renewal holds right now."""
-        with self._lock:
-            waiting = self._armed.pop(key_id, None)
-            in_flight = self._taken.pop(key_id, None)
-            return waiting if waiting is not None else in_flight
+        return self._call(self.store.disarm_short_renewal, key_id)
 
     def peek(self, key_id: str) -> Armed | None:
-        with self._lock:
-            return self._armed.get(key_id)
+        return self._call(self.store.peek_short_renewal, key_id)
 
     def take(self, key_id: str) -> Armed | None:
-        """Read and clear in one step. The one-shot property lives here."""
-        with self._lock:
-            armed = self._armed.pop(key_id, None)
-            if armed is not None:
-                self._taken[key_id] = armed
-            return armed
+        """Read and mark taken in one step. The one-shot property lives here."""
+        return self._call(self.store.take_short_renewal, key_id)
 
     def spent(self, key_id: str, armed: Armed) -> None:
         """The taken request was issued: nothing is left to cancel or restore."""
-        with self._lock:
-            if self._taken.get(key_id) is armed:
-                del self._taken[key_id]
+        self._call(self.store.spend_short_renewal, key_id, armed.token)
 
     def put_back(self, key_id: str, armed: Armed) -> bool:
         """Undo a `take` whose issuance failed, unless it was cancelled or
@@ -102,12 +170,7 @@ class ShortRenewals:
 
         A failed issuance leaves the device on the certificate it already holds,
         so the request has not been used up and the next attempt may have it.
-        A cancel or a re-arm in the meantime removed `armed` from `_taken`, and
-        the operator's later word stands. True when the request went back.
+        A cancel or a re-arm in the meantime removed or replaced it, and the
+        operator's later word stands. True when the request went back.
         """
-        with self._lock:
-            if self._taken.get(key_id) is not armed:
-                return False
-            del self._taken[key_id]
-            self._armed.setdefault(key_id, armed)
-            return True
+        return self._call(self.store.put_back_short_renewal, key_id, armed.token)

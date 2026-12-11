@@ -80,6 +80,7 @@ from typing import Callable, Protocol
 from muster import standing, telemetry
 from muster.enroll import MAX_ATTEMPTS, PairingCode, Pending, Shape
 from muster.proof import Challenge
+from muster.short_renewal import Armed
 
 # How long to stop touching a store that just failed. Without this, every
 # request during an outage pays a full connect timeout - so "issuance does not
@@ -418,6 +419,9 @@ class MemoryRecords:
         # Under the ceremony lock: taking one is get-and-remove, and the
         # challenge route sweeps while other requests issue (muster#270).
         self._challenges: dict[str, Challenge] = {}
+        # Armed short renewals (muster#292), by key_id: the request and whether
+        # a renewal has taken it. Under the ceremony lock, so take is one step.
+        self._short_renewals: dict[str, tuple[Armed, bool]] = {}
 
     def describe(self) -> str:
         return "memory"
@@ -710,6 +714,47 @@ class MemoryRecords:
     def list_challenges(self) -> list[Challenge]:
         with self._ceremony_lock:
             return list(self._challenges.values())
+
+    # ---- armed short renewals, in the same store (muster#292) -------------
+    #
+    # The same transitions as the `short_renewal` table below: armed or taken,
+    # and a put-back or a spend acts only on the request its token names.
+
+    def arm_short_renewal(self, key_id: str, armed: Armed) -> None:
+        with self._ceremony_lock:
+            self._short_renewals[key_id] = (armed, False)
+
+    def disarm_short_renewal(self, key_id: str) -> Armed | None:
+        with self._ceremony_lock:
+            held = self._short_renewals.pop(key_id, None)
+            return held[0] if held is not None else None
+
+    def peek_short_renewal(self, key_id: str) -> Armed | None:
+        with self._ceremony_lock:
+            held = self._short_renewals.get(key_id)
+            return held[0] if held is not None and not held[1] else None
+
+    def take_short_renewal(self, key_id: str) -> Armed | None:
+        with self._ceremony_lock:
+            held = self._short_renewals.get(key_id)
+            if held is None or held[1]:
+                return None
+            self._short_renewals[key_id] = (held[0], True)
+            return held[0]
+
+    def spend_short_renewal(self, key_id: str, token: str) -> None:
+        with self._ceremony_lock:
+            held = self._short_renewals.get(key_id)
+            if held is not None and held[1] and held[0].token == token:
+                del self._short_renewals[key_id]
+
+    def put_back_short_renewal(self, key_id: str, token: str) -> bool:
+        with self._ceremony_lock:
+            held = self._short_renewals.get(key_id)
+            if held is None or not held[1] or held[0].token != token:
+                return False
+            self._short_renewals[key_id] = (held[0], False)
+            return True
 
     # ---- the ceremony, in the same store ---------------------------------
     #
@@ -1521,6 +1566,86 @@ class PostgresRecords:
 
         return [_challenge_from_row(row) for row in self._run(work)]
 
+    # ---- armed short renewals, in the same store (muster#292) -------------
+    #
+    # Each transition is ONE statement, so two replicas racing on one row are
+    # ordered by its row lock: one renewal takes it, the other finds it taken.
+
+    def arm_short_renewal(self, key_id: str, armed: Armed) -> None:
+        def work(cursor):
+            cursor.execute(
+                "INSERT INTO short_renewal"
+                " (key_id, lifetime_s, armed_at, token, taken)"
+                " VALUES (%s, %s, %s, %s, false)"
+                " ON CONFLICT (key_id) DO UPDATE SET"
+                "   lifetime_s = EXCLUDED.lifetime_s,"
+                "   armed_at = EXCLUDED.armed_at,"
+                "   token = EXCLUDED.token,"
+                "   taken = false",
+                (key_id, armed.lifetime.total_seconds(), armed.armed_at, armed.token),
+            )
+
+        self._run(work)
+
+    def disarm_short_renewal(self, key_id: str) -> Armed | None:
+        def work(cursor):
+            cursor.execute(
+                "DELETE FROM short_renewal WHERE key_id = %s"
+                " RETURNING lifetime_s, armed_at, token",
+                (key_id,),
+            )
+            return cursor.fetchone()
+
+        row = self._run(work)
+        return _armed_from_row(row) if row is not None else None
+
+    def peek_short_renewal(self, key_id: str) -> Armed | None:
+        def work(cursor):
+            cursor.execute(
+                "SELECT lifetime_s, armed_at, token FROM short_renewal"
+                " WHERE key_id = %s AND NOT taken",
+                (key_id,),
+            )
+            return cursor.fetchone()
+
+        row = self._run(work)
+        return _armed_from_row(row) if row is not None else None
+
+    def take_short_renewal(self, key_id: str) -> Armed | None:
+        def work(cursor):
+            cursor.execute(
+                "UPDATE short_renewal SET taken = true"
+                " WHERE key_id = %s AND NOT taken"
+                " RETURNING lifetime_s, armed_at, token",
+                (key_id,),
+            )
+            return cursor.fetchone()
+
+        row = self._run(work)
+        return _armed_from_row(row) if row is not None else None
+
+    def spend_short_renewal(self, key_id: str, token: str) -> None:
+        def work(cursor):
+            cursor.execute(
+                "DELETE FROM short_renewal"
+                " WHERE key_id = %s AND token = %s AND taken",
+                (key_id, token),
+            )
+
+        self._run(work)
+
+    def put_back_short_renewal(self, key_id: str, token: str) -> bool:
+        def work(cursor):
+            cursor.execute(
+                "UPDATE short_renewal SET taken = false"
+                " WHERE key_id = %s AND token = %s AND taken"
+                " RETURNING key_id",
+                (key_id, token),
+            )
+            return cursor.fetchone()
+
+        return self._run(work) is not None
+
     # ---- the ceremony, in the same store ---------------------------------
     #
     # Same contract as `MemoryRecords` above, so the two cannot disagree: the
@@ -1803,6 +1928,12 @@ def _challenge_from_row(row) -> Challenge:
     return Challenge(nonce=row[0], issued_at=row[1], ttl_s=row[2])
 
 
+def _armed_from_row(row) -> Armed:
+    return Armed(
+        lifetime=dt.timedelta(seconds=row[0]), armed_at=row[1], token=row[2]
+    )
+
+
 def _code_from_row(row) -> PairingCode:
     return PairingCode(
         code=row[0],
@@ -1933,6 +2064,12 @@ class Kith:
         clock is a call site the tests cannot move.
         """
         return self._clock()
+
+    @property
+    def records(self):
+        """The store under this kith, for state kept beside it that is not a
+        kith row (muster#292: armed short renewals). Read-only on purpose."""
+        return self._records
 
     def status(self) -> dict:
         """What to say on a health endpoint. No I/O, AND NO LOCK.
