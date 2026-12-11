@@ -101,6 +101,7 @@ import threading
 from dataclasses import dataclass, field
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES
 from starlette.concurrency import run_in_threadpool
@@ -111,7 +112,7 @@ from muster import administrator, console, policy
 from muster import assets as asset_store
 from muster import kith as kith_store
 from muster import device_channel, routes_agent, routes_enroll, routes_kith
-from muster import request_limits, routes_revocation, telemetry
+from muster import request_limits, routes_revocation, telemetry, validation
 from muster.enroll import Enrollment
 from muster.short_renewal import ShortRenewals
 
@@ -290,6 +291,8 @@ def create_app(state: State) -> FastAPI:
         title="muster", version="0.1.0", lifespan=lifespan,
         docs_url=None, redoc_url=None,
     )
+    # FastAPI's own 422 crashed on an input it could not echo back (muster#296).
+    app.add_exception_handler(RequestValidationError, validation.validation_refusal)
     routes_revocation.register(app, state)
     # Before any route is registered, and in an order this asserts: who is
     # acting has to be established before anything writes down what they did.
