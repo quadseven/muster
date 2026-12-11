@@ -355,6 +355,93 @@ def test_an_unreachable_challenge_store_is_503_not_a_verdict(clock):
     assert answered.headers["cache-control"] == "no-store"
 
 
+class _RefusesNul(kith_store.MemoryRecords):
+    """A store that refuses a NUL byte the way the Postgres driver does.
+
+    PostgreSQL `text` cannot hold one, and the driver refuses the statement
+    before it is sent. The store is healthy: only that one value is refused.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked: list[str] = []
+
+    def _refuse_nul(self, value: str) -> None:
+        self.asked.append(value)
+        if "\x00" in value:
+            raise ValueError("PostgreSQL text fields cannot contain NUL (0x00) bytes")
+
+    def take_challenge(self, nonce):
+        self._refuse_nul(nonce)
+        return super().take_challenge(nonce)
+
+    def claim_code(self, code, now):
+        self._refuse_nul(code)
+        return super().claim_code(code, now)
+
+
+def test_a_nonce_that_could_not_have_been_issued_is_not_an_outage(clock):
+    """The nonce arrives on an open route and went to the store as it came. A
+    NUL byte there is a statement the store refuses, which the challenge layer
+    reported as an outage: a 503 telling the device to retry, and a count on the
+    `proof.store.unreachable` series on a healthy database. A nonce is
+    `token_urlsafe`, so anything outside that alphabet was never issued."""
+    records = _RefusesNul()
+    authority = Authority.create(
+        "muster test CA",
+        clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
+    )
+    state, client = _proving_replica(clock, records, authority)
+    key, certificate_pem = _device_holding(authority)
+
+    for impossible in ("\x00", "a\x00b", "with space", "a/b", "x" * 300):
+        answered = client.post(
+            "/v1/auth/verify", json=_signed_answer(key, certificate_pem, impossible)
+        )
+        assert answered.status_code == 400, (impossible, answered.text)
+        assert answered.json()["detail"] == "no-such-nonce"
+        assert answered.headers["cache-control"] == "no-store"
+    assert records.asked == [], "the store was asked about a nonce nobody issued"
+    assert not any(
+        "proof.store.unreachable" in line for line in state.telemetry.sent
+    ), "a refused value was counted as a store outage"
+
+    # A nonce the server did issue still reaches the store and still proves.
+    nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
+    answered = client.post(
+        "/v1/auth/verify", json=_signed_answer(key, certificate_pem, nonce)
+    )
+    assert answered.status_code == 200, answered.text
+    assert records.asked == [nonce]
+
+
+def test_a_pairing_code_that_could_not_have_been_minted_is_not_an_outage(clock):
+    """The same hole on the enrollment route. A code with a NUL byte is ASCII, so
+    it passed the guard that turns a non-ASCII code into a wrong guess, reached
+    the store, and came back as a 503 saying the ceremony store is unreachable
+    and telling the device not to start a new enrollment. Every minted code is
+    six digits or `token_urlsafe`, so anything else is a wrong guess."""
+    records = _RefusesNul()
+    authority = Authority.create(
+        "muster test CA",
+        clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
+    )
+    state, client = _proving_replica(clock, records, authority)
+    live = state.enrollment.mint()
+    csr_pem, _key = _csr_pem()
+
+    for impossible in ("12345\x00", "123 456", "abc/def"):
+        presented = client.post(
+            "/v1/enroll/requests",
+            json={"code": impossible, "csr_pem": csr_pem, "device_name": "pixel"},
+        )
+        assert presented.status_code == 403, (impossible, presented.text)
+    assert records.asked == [], "the store was asked about a code nobody minted"
+    # Still a wrong guess, so still charged: a refusal that cost nothing would
+    # be a way to probe the window for free.
+    assert records.find_code(live).attempts == 3
+
+
 # ---- what a stranger cannot do -------------------------------------------
 
 

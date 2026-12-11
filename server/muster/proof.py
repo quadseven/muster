@@ -26,6 +26,7 @@ THE THREE THINGS THAT MAKE IT A PROOF RATHER THAN A RITUAL:
 from __future__ import annotations
 
 import datetime as dt
+import re
 import secrets
 from dataclasses import dataclass, field
 from enum import Enum
@@ -45,6 +46,14 @@ NONCE_TTL_S = 120.0
 # 256 bits. The nonce is not a secret - it goes out in the clear - but it must
 # be unguessable, or an attacker precomputes signatures for likely values.
 NONCE_BYTES = 32
+
+# Every nonce `challenge` issues is `secrets.token_urlsafe`, so this alphabet is
+# the whole of what one can contain (muster#290). Anything else was never issued
+# and is refused before the store is asked: the nonce arrives on an open route,
+# and a NUL byte handed to the store is a statement Postgres refuses, which
+# `_call` would report as the store being unreachable. The length bound is
+# generous over the 43 characters `NONCE_BYTES` gives.
+_ISSUABLE_NONCE = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 
 
 class Verdict(str, Enum):
@@ -198,6 +207,9 @@ class Proofs:
         `ChallengesUnreachable` when the store cannot answer: that is not a
         verdict on the device, and must not be reported as one.
         """
+        if not _ISSUABLE_NONCE.match(nonce):
+            # Never issued, so there is nothing to consume and nothing to ask.
+            return Verdict.NO_SUCH_NONCE
         entry = self._call(self.store.take_challenge, nonce)
         if entry is None:
             return Verdict.NO_SUCH_NONCE

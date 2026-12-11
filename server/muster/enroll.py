@@ -137,6 +137,14 @@ _ROLE = re.compile(r"^[a-z]([a-z0-9-]{0,29}[a-z0-9])?\Z")
 # nothing legitimate away.
 MAX_CODE_LENGTH = 256
 
+# EVERY CODE `_mint_code` MAKES IS IN THIS ALPHABET: six digits, or
+# `secrets.token_urlsafe`. A code outside it names nothing and is a wrong guess
+# before the store is asked (muster#290). `_claim` used to check only that a
+# code was ASCII, and a NUL byte is ASCII: it reached the store, Postgres
+# refused the statement, and the ceremony answered that its store was
+# unreachable while the database was healthy.
+_MINTABLE_CODE = re.compile(r"^[A-Za-z0-9_-]+\Z")
+
 # A TYPED pairing code is alive for minutes, not hours: six digits are guessable,
 # and this window is the only thing bounding how long a guessing run has a
 # target at all. It matches the real gesture too - an administrator generates
@@ -690,12 +698,17 @@ class Enrollment:
         code of either shape contains a non-ASCII character, so nothing
         legitimate is turned away.
 
+        SO IS ANY CHARACTER NO MINTED CODE CONTAINS (muster#290). A NUL byte
+        is ASCII and passed the ASCII check this replaced, and the store
+        refused it as a statement, which reads as an outage. The minted
+        alphabet is ASCII, so checking it covers the non-ASCII case too.
+
         SO IS ANYTHING ABSURDLY LONG, and for the neighbouring reason: an
         unauthenticated caller should not be able to buy store work by the
         megabyte. Both checks happen BEFORE the store is asked, so the
         expensive thing is what they guard.
         """
-        if code.isascii() and len(code) <= MAX_CODE_LENGTH:
+        if len(code) <= MAX_CODE_LENGTH and _MINTABLE_CODE.match(code):
             record, spent = self._call(self.store.claim_code, code, self._now())
             if record is not None:
                 if spent:
