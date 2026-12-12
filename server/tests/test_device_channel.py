@@ -23,7 +23,7 @@ from cryptography.x509.oid import NameOID
 from fastapi.testclient import TestClient
 
 from muster import kith as kith_store
-from muster import standing
+from muster import standing, telemetry
 from muster.api import State, create_app
 from muster.ca import Authority
 from muster.enroll import Enrollment
@@ -49,6 +49,7 @@ def state():
             clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
         ),
         sign_in=_ADMIN_PROVIDER.sign_in(),
+        telemetry=telemetry.Telemetry(record=True),
     )
 
 

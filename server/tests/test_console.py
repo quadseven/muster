@@ -18,7 +18,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from muster import console
+from muster import console, telemetry
 from muster.administrator import Provider
 from muster.api import State, create_app
 from muster.ca import Authority
@@ -46,6 +46,7 @@ def build_state(provider, **overrides) -> State:
         # and one test below asserts it is on by default.
         "cookie_secure": False,
         "base_url": "https://muster.example.test",
+        "telemetry": telemetry.Telemetry(record=True),
     }
     settings.update(overrides)
     return State(**settings)
