@@ -293,8 +293,10 @@ def _signing_runner(
         "needs": NS(route=NS(outputs=NS(trusted=trusted, runner=runner))),
         "fromJSON": json.loads,
     }
-    # eval on purpose, with no builtins, as in _trusted above.
-    return eval(expr, {"__builtins__": {}}, scope)  # noqa: S307
+    # eval on purpose, with no builtins, as in _trusted above: the input is
+    # this repository's own runs-on line, and ast.literal_eval cannot evaluate
+    # a boolean expression over names.
+    return eval(expr, {"__builtins__": {}}, scope)  # noqa: S307 - own workflow expression, no builtins
 
 
 @pytest.mark.parametrize("workflow, name", sorted(SIGNING.items()))
