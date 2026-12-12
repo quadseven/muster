@@ -333,7 +333,10 @@ class Authority:
         try:
             csr = x509.load_der_x509_csr(csr_der)
         except Exception as exc:  # noqa: BLE001 - any parse failure is the same answer
-            raise Untrusted(f"not a parseable CSR: {exc}") from exc
+            raise Untrusted(
+                "not a parseable CSR: submit a valid DER-encoded PKCS 10 "
+                "certificate signing request"
+            ) from exc
 
         # A CSR is self-signed by the key it carries. If that signature does not
         # verify, the sender does not hold the private key for the public key

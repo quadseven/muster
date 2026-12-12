@@ -398,7 +398,12 @@ def _proven_device(
         signature = base64.b64decode(signature_b64, validate=True)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
-            status_code=400, detail=f"signature is not base64: {exc}", headers=uncached
+            status_code=400,
+            detail=(
+                "signature is not valid base64: encode the raw signature "
+                "bytes with standard base64 and retry"
+            ),
+            headers=uncached,
         ) from exc
 
     # A LONE SURROGATE IS NOT TEXT (muster#296). The JSON parser accepts a
@@ -1059,7 +1064,11 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
             offered = key_id(_spki_der(csr.public_key()))
         except Exception as exc:  # noqa: BLE001 - every parse failure is one answer
             raise HTTPException(
-                status_code=400, detail=f"unreadable CSR: {exc}"
+                status_code=400,
+                detail=(
+                    "unreadable CSR: send a valid PEM-encoded PKCS 10 CSR "
+                    "with a P-256 EC public key"
+                ),
             ) from exc
 
         if offered != proven:

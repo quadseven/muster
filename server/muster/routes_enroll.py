@@ -386,7 +386,13 @@ def register(app: FastAPI, state: State, admin) -> None:
             csr = x509.load_pem_x509_csr(csr_pem.encode())
             public_der = _spki_der(csr.public_key())
         except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=400, detail=f"unreadable CSR: {exc}") from exc
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "unreadable CSR: send a valid PEM-encoded PKCS 10 CSR "
+                    "with a P-256 EC public key"
+                ),
+            ) from exc
 
         try:
             pending = state.enrollment.present(

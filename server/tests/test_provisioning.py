@@ -126,7 +126,10 @@ def test_an_apk_with_no_v1_signature_raises_rather_than_guessing(tmp_path):
     apk, _cert = _fake_apk(tmp_path / "agent.apk", with_signature_block=False)
     with pytest.raises(NotSigned) as caught:
         signature_checksum(apk)
-    assert "v2/v3" in str(caught.value)
+    message = str(caught.value)
+    assert "v2/v3" in message
+    assert str(tmp_path) not in message
+    assert "agent.apk" not in message
 
 
 # ---- the payload ---------------------------------------------------------

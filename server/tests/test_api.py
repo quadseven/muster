@@ -658,7 +658,49 @@ def test_a_csr_with_a_key_type_the_library_cannot_read_is_400_not_500(state):
         },
     )
     assert response.status_code == 400, response.text
-    assert response.json()["detail"].startswith("unreadable CSR")
+    detail = response.json()["detail"]
+    assert detail.startswith("unreadable CSR")
+    assert "PEM-encoded" in detail and "P-256" in detail
+    assert "https://" not in detail
+    assert "cryptography" not in detail.lower()
+    assert "MalformedFraming" not in detail
+
+
+def test_malformed_pem_csr_on_enrollment_returns_safe_400(state):
+    client = TestClient(create_app(state), raise_server_exceptions=False)
+    response = client.post(
+        "/v1/enroll/requests",
+        json={
+            "code": "000000",
+            "csr_pem": "not-a-pem-csr",
+            "device_name": "pixel",
+        },
+    )
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail.startswith("unreadable CSR")
+    assert "PEM-encoded" in detail and "P-256" in detail
+    assert "https://" not in detail
+    assert "cryptography" not in detail.lower()
+    assert "MalformedFraming" not in detail
+
+
+def test_invalid_base64_signature_on_verify_returns_safe_uncached_400(state):
+    client = _proof_client(state)
+    response = client.post(
+        "/v1/auth/verify",
+        json={
+            "nonce": "any-nonce",
+            "signature_b64": "not valid base64!!!",
+            "certificate_pem": "-----BEGIN CERTIFICATE-----\n",
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    detail = response.json()["detail"]
+    assert "base64" in detail
+    assert "retry" in detail
+    assert "Only base64 data is allowed" not in detail
 
 
 # ---- startup -------------------------------------------------------------
@@ -1778,7 +1820,62 @@ def test_a_configured_apk_that_is_missing_is_reported_as_missing(state, tmp_path
     client = TestClient(create_app(state))
     response = client.get("/agent.apk")
     assert response.status_code == 503
-    assert "not on disk" in response.json()["detail"]
+    detail = response.json()["detail"]
+    assert "not on disk" in detail
+    assert "verify" in detail
+    assert str(tmp_path) not in response.text
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_missing_apk_returns_safe_503_without_path_across_agent_and_qr_routes(
+    state, tmp_path
+):
+    state.agent_apk = str(tmp_path / "missing-agent.apk")
+    client = TestClient(create_app(state), raise_server_exceptions=False)
+
+    responses = [
+        client.get("/agent.apk"),
+        client.get("/agent.json"),
+        client.get("/v1/provision/qr.svg", cookies=ADMIN),
+        client.post("/v1/provision/qr", json={}, cookies=ADMIN),
+    ]
+    for response in responses:
+        assert response.status_code == 503, response.text
+        assert response.headers["Cache-Control"] == "no-store"
+        detail = response.json()["detail"]
+        assert "not on disk" in detail
+        assert str(tmp_path) not in response.text
+
+
+def test_unsigned_and_corrupt_apks_return_structured_503_on_metadata_and_qr_routes(
+    state, tmp_path
+):
+    import zipfile
+    from tests.test_provisioning import _fake_apk
+
+    unsigned_apk, _cert = _fake_apk(
+        tmp_path / "unsigned.apk", with_signature_block=False
+    )
+    corrupt_zip = tmp_path / "corrupt.apk"
+    corrupt_zip.write_bytes(b"definitely not a zip archive")
+    corrupt_pkcs7 = tmp_path / "corrupt-sig.apk"
+    with zipfile.ZipFile(corrupt_pkcs7, "w") as archive:
+        archive.writestr("AndroidManifest.xml", "manifest")
+        archive.writestr("META-INF/CERT.RSA", b"not-valid-pkcs7-der")
+
+    for apk_path in (unsigned_apk, corrupt_zip, corrupt_pkcs7):
+        state.agent_apk = str(apk_path)
+        client = TestClient(create_app(state), raise_server_exceptions=False)
+        for response in (
+            client.get("/agent.json"),
+            client.get("/v1/provision/qr.svg", cookies=ADMIN),
+            client.post("/v1/provision/qr", json={}, cookies=ADMIN),
+        ):
+            assert response.status_code == 503, response.text
+            assert response.headers["Cache-Control"] == "no-store"
+            detail = response.json()["detail"]
+            assert "v1-signed" in detail
+            assert str(tmp_path) not in response.text
 
 
 def test_metadata_lets_a_human_check_without_downloading_it(state, tmp_path):
@@ -3251,7 +3348,9 @@ def test_a_value_the_422_cannot_echo_back_is_still_a_422(state, value):
         headers=json_body,
     )
     assert enrolling.status_code == 422, enrolling.text
-    assert enrolling.json()["detail"][0]["loc"] == ["body", "code"]
+    enrolling_errors = enrolling.json()["detail"]
+    assert enrolling_errors[0]["loc"] == ["body", "code"]
+    assert all("input" not in err for err in enrolling_errors)
 
     # The device channel answers its 422s through its own route class, which
     # keeps them uncached.
@@ -3264,8 +3363,141 @@ def test_a_value_the_422_cannot_echo_back_is_still_a_422(state, value):
         headers=json_body,
     )
     assert reporting.status_code == 422, reporting.text
-    assert reporting.json()["detail"][0]["loc"] == ["body", "nonce"]
+    reporting_errors = reporting.json()["detail"]
+    assert reporting_errors[0]["loc"] == ["body", "nonce"]
+    assert all("input" not in err for err in reporting_errors)
     assert reporting.headers["Cache-Control"] == "no-store"
+
+
+def _strings_in(value):
+    """Every string in a parsed JSON body, keys included, at any depth."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _strings_in(key)
+            yield from _strings_in(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings_in(item)
+
+
+def _assert_422_without_secrets(response, secrets):
+    """A 422 whose parsed body keeps `loc`, `type` and `msg`, drops `input`, and
+    carries none of `secrets` in any string, in raw text, or in its repr."""
+    assert response.status_code == 422, response.text
+    body = response.json()
+    errors = body["detail"]
+    assert errors
+    for err in errors:
+        assert "loc" in err and "type" in err and "msg" in err
+        assert "input" not in err
+    strings = list(_strings_in(body))
+    for secret in secrets:
+        assert secret not in response.text
+        assert secret not in repr(body)
+        assert not any(secret in text for text in strings)
+
+
+def test_422_responses_strip_input_fields_and_never_echo_secrets(state, tmp_path):
+    """Malformed JSON fields carrying secrets must not reflect `input` back on
+    422 responses across enrollment, proof verification, and provisioning QR."""
+    client, _apk = _published(state, tmp_path)
+    code, csr = "pairing-value-9911", "csr-material-8822"
+    sig, cert = "signature-value-7733", "certificate-value-6644"
+    wifi = "wifi-value-5566"
+
+    enroll = client.post(
+        "/v1/enroll/requests",
+        json={"code": [code], "csr_pem": [csr], "device_name": "pixel"},
+    )
+    _assert_422_without_secrets(enroll, [code, csr])
+
+    verify = client.post(
+        "/v1/auth/verify",
+        json={"nonce": "nonce-1", "signature_b64": [sig], "certificate_pem": [cert]},
+    )
+    _assert_422_without_secrets(verify, [sig, cert])
+    assert verify.headers["Cache-Control"] == "no-store"
+
+    qr = client.post(
+        "/v1/provision/qr",
+        json={"wifi_ssid": "lab-wifi", "wifi_password": [wifi]},
+        cookies=ADMIN,
+    )
+    _assert_422_without_secrets(qr, [wifi])
+
+
+def test_validation_strip_inputs_leaves_ordinary_text_unchanged():
+    """Plain error text, a bare pipe and letter, and context values that do not
+    mirror the rejected input all come back exactly as they went in."""
+    from muster.validation import strip_inputs
+
+    raw = [
+        {
+            "type": "missing",
+            "loc": ("body", "device_name"),
+            "msg": "Field required | a b",
+            "ctx": {"hint": "use a | b", "limit": 3},
+        },
+        {
+            "type": "string_too_short",
+            "loc": ("body", "code"),
+            "msg": "String should have at least 3 characters",
+            "input": "ab",
+            "ctx": {"min_length": 3, "label": "code | pairing"},
+        },
+    ]
+
+    cleaned = strip_inputs(raw)
+    assert cleaned[0] == raw[0]
+    assert cleaned[1] == {
+        "type": "string_too_short",
+        "loc": ("body", "code"),
+        "msg": "String should have at least 3 characters",
+        "ctx": {"min_length": 3, "label": "code | pairing"},
+    }
+
+
+def test_validation_strip_inputs_drops_input_and_preserves_safe_metadata():
+    """Ordinary error metadata (`loc`, `type`, `msg`, non-input `ctx`) comes
+    back unchanged while `input` and input-mirroring `ctx` entries are removed."""
+    from muster.validation import strip_inputs
+
+    raw = [
+        {
+            "type": "string_too_short",
+            "loc": ("body", "device_name"),
+            "msg": "String should have at least 3 characters",
+            "input": "ab",
+            "ctx": {"min_length": 3},
+        },
+        {
+            "type": "value_error",
+            "loc": ("body", "wifi_password"),
+            "msg": "Value error",
+            "input": "super-secret-value",
+            "ctx": {
+                "error": ValueError("rejected super-secret-value"),
+                "input": "super-secret-value",
+                "expected": "non-empty string",
+            },
+        },
+    ]
+
+    cleaned = strip_inputs(raw)
+    assert cleaned[0] == {
+        "type": "string_too_short",
+        "loc": ("body", "device_name"),
+        "msg": "String should have at least 3 characters",
+        "ctx": {"min_length": 3},
+    }
+    assert cleaned[1] == {
+        "type": "value_error",
+        "loc": ("body", "wifi_password"),
+        "msg": "Value error",
+        "ctx": {"expected": "non-empty string"},
+    }
 
 
 def test_a_device_enrolls_end_to_end_while_sign_in_is_configured():
@@ -6047,7 +6279,29 @@ def test_renewal_answers_a_csr_whose_key_type_cannot_be_read_with_400(state, mon
     )
 
     assert response.status_code == 400, response.text
-    assert response.json()["detail"].startswith("unreadable CSR")
+    detail = response.json()["detail"]
+    assert detail.startswith("unreadable CSR")
+    assert "PEM-encoded" in detail and "P-256" in detail
+    assert "https://" not in detail
+    assert "cryptography" not in detail.lower()
+    assert "MalformedFraming" not in detail
+
+
+def test_renewal_malformed_pem_csr_returns_safe_uncached_400(state, monkeypatch):
+    client = _proof_client(state)
+    key, identity, _key_id = _enrolled(state, record=True)
+    _past_renew_after(state, monkeypatch, identity)
+
+    response = _renew(client, key, identity, csr_pem="not-a-valid-pem-csr")
+
+    assert response.status_code == 400, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    detail = response.json()["detail"]
+    assert detail.startswith("unreadable CSR")
+    assert "PEM-encoded" in detail and "P-256" in detail
+    assert "https://" not in detail
+    assert "cryptography" not in detail.lower()
+    assert "MalformedFraming" not in detail
 
 
 def test_a_device_cannot_renew_before_muster_said_it_may(state, monkeypatch):

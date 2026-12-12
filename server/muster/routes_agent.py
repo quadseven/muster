@@ -11,6 +11,7 @@ import hashlib
 import io
 import os
 import pathlib
+import zipfile
 from typing import TYPE_CHECKING
 
 from fastapi import Body, FastAPI, HTTPException, Request, Response
@@ -76,6 +77,47 @@ _QR_SCALE = 8
 # spelled out at the call site so it cannot drift from the body parameters the
 # POST takes.
 _WIFI_PARAMETERS = frozenset({"wifi_ssid", "wifi_password", "wifi_security"})
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _apk_signature_checksum(state: State, apk: pathlib.Path) -> str:
+    """Read the APK's v1 signing certificate checksum, or refuse with 503.
+
+    Shared by /agent.json and the provisioning QR routes so missing v1
+    signatures, corrupt ZIPs, corrupt PKCS 7 blocks, and read errors all return
+    a structured 503 with operator recovery steps instead of a bare 500 or a
+    leaked server path.
+    """
+    try:
+        return provisioning.signature_checksum(apk)
+    except provisioning.NotSigned as unsigned:
+        telemetry.event("agent APK unreadable", reason="not-signed")
+        state.telemetry.count("agent.apk.unreadable", tags=["reason:not-signed"])
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "the published agent APK is missing a v1 signature: publish a "
+                "valid v1-signed agent APK and retry"
+            ),
+            headers=_NO_STORE,
+        ) from unsigned
+    except (zipfile.BadZipFile, ValueError, OSError) as unreadable:
+        if isinstance(unreadable, zipfile.BadZipFile):
+            reason = "bad-zip"
+        elif isinstance(unreadable, ValueError):
+            reason = "corrupt-signature"
+        else:
+            reason = "read-error"
+        telemetry.event("agent APK unreadable", reason=reason)
+        state.telemetry.count("agent.apk.unreadable", tags=[f"reason:{reason}"])
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "the published agent APK is unreadable or corrupt: publish a "
+                "valid v1-signed agent APK and retry"
+            ),
+            headers=_NO_STORE,
+        ) from unreadable
 
 
 def _provision_qr(
@@ -115,6 +157,7 @@ def _provision_qr(
     THE WIFI PASSWORD IS NOT DESCRIBED BACK either, for the same reason, and
     `carries_password` is what says it is in there.
     """
+    checksum = _apk_signature_checksum(state, apk)
     code = ""
     if hands_free:
         # THE ROLE RIDES THE CODE (muster#70). Minting is the one moment an
@@ -141,7 +184,7 @@ def _provision_qr(
     data = provisioning.payload(
         component=provisioning.ADMIN_COMPONENT_DEFAULT,
         download_url=f"{state.base_url.rstrip('/')}/agent.apk",
-        checksum=provisioning.signature_checksum(apk),
+        checksum=checksum,
         server_url=state.base_url,
         pairing_code=code,
         wifi_ssid=wifi_ssid,
@@ -214,12 +257,17 @@ def register(app: FastAPI, state: State, admin) -> None:
             raise HTTPException(
                 status_code=503,
                 detail="no agent APK is published on this server",
+                headers=_NO_STORE,
             )
         path = pathlib.Path(state.agent_apk)
         if not path.is_file():
             raise HTTPException(
                 status_code=503,
-                detail=f"the configured agent APK is not on disk: {path}",
+                detail=(
+                    "the configured agent APK is not on disk: verify the "
+                    "server APK deployment and retry"
+                ),
+                headers=_NO_STORE,
             )
         return path
 
@@ -286,13 +334,7 @@ def register(app: FastAPI, state: State, admin) -> None:
         described = _APK_DESCRIPTIONS.get(signature)
         if described is not None:
             return described
-        try:
-            checksum = provisioning.signature_checksum(path)
-        except provisioning.NotSigned as unsigned:
-            # Loud rather than absent: an APK whose certificate cannot be read
-            # cannot be provisioned, and finding that out on a wiped phone is
-            # the expensive way.
-            raise HTTPException(status_code=500, detail=str(unsigned)) from unsigned
+        checksum = _apk_signature_checksum(state, path)
         described = {
             "bytes": stat.st_size,
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
