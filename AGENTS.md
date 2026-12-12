@@ -220,8 +220,6 @@ The bar holds at every stage. A spec for a deployed service states replicas, spr
 <!-- Everything above the next line is synced from quadseven/infra-public and replaced on every sync. Put this repo's own content below it. -->
 <!-- repo-specific below -->
 
-# AGENTS.md
-
 For anyone changing this code, human or model. muster enrolls one household's phones, routers, laptops and IoT devices, and gives each a short-lived client certificate as its identity. The server is Python and FastAPI; the device agent is Android first.
 
 This file is short on purpose: the reasoning lives elsewhere, and its job is to stop a change walking into what has already bitten someone.
@@ -246,7 +244,7 @@ Read in this order. `CONTEXT.md` first, always: five nouns mean exactly one thin
 
 ```bash
 # The one lane check in .loom/validation.conf, and the required `server tests` job.
-# 800+ tests, under a minute, no network.
+# 1500+ tests, about a minute, no network.
 cd server && uv run --group dev --python 3.12 python -m pytest -q
 
 # Serve locally. It refuses to start until the settings in the README are set.
@@ -258,21 +256,25 @@ cd agent/android && ./gradlew --no-daemon testDebugUnitTest
 # Agent tests with no SDK: sources with no `android.*` import, using the Gradle cache.
 # Needs a JDK for this CPU. `--selftest` proves the harness can fail.
 agent/tools/jvm-tests.sh
+
+# The same tests on a clean machine with no Gradle cache: fetches the jars pinned
+# in agent/tools/jvm-dependencies.lock, checks their SHA-256, then runs the harness.
+bash agent/tools/jvm-lane-check.sh
 ```
 
 CI has no lint, format or type gate. Lint is the author's job all the same, and the repo holds no ruff config. Write code so a rule does not fire rather than add a `# noqa`.
 
-## Checks and shipping
+## Checks
 
-Required on `main`: a PR, `server tests` and `Grug - Chief`. Other checks run without being required: the leak scan, `server image (build + publish)` on `server/**`, `agent - android` on `agent/android/**`, workflow hygiene on `.github/**`, `Grug - Elder` and CodeQL. This repo calls no size ratchet, CI config freshness or close completeness guard.
+Required on `main`: a PR, `server tests` and `Grug - Chief` (read them live with `gh api repos/quadseven/muster/rules/branches/main`). Other checks run without being required: the leak scan, `server image (build + publish)` on `server/**`, `agent - android` on `agent/android/**`, workflow hygiene on `.github/**`, `Grug - Elder` and CodeQL. This repo calls no size ratchet, CI config freshness or close completeness guard.
 
 `server/tests/test_readme_standard.py` pins the README's structure, and `server/tests/test_no_live_hostnames.py` fails on a real hostname.
 
-**A merge does not deploy.** `build - server image` publishes `ghcr.io/quadseven/muster-server:sha-<12>` from `main`, and a finished `agent - android` run on `main` rebuilds it, because the image carries the agent APK. The deployment manifest is pinned by digest and lives outside this repo. Take the digest from the run summary of `build - server image`, and repin before applying: `docs/what-is-deployed.md` has the order. `site/` is Cloudflare Pages with no workflow here. Change icons only through `site/icons/src/render.py`.
-
 Keep README.md to the sections its test pins, plus How it deploys, Layout and Docs, with a last-checked date; a change that makes it false fixes it in the same PR.
 
-## Six things that will bite
+## Traps
+
+Six things that will bite.
 
 **1. muster does not use mTLS. Do not "fix" that.**
 
@@ -310,6 +312,17 @@ Two properties to keep. It FAILS CLOSED: an unreadable kith is a 503, never an a
 
 The agent implementation is Android. The wire protocol is not: enrollment, proof and configuration are ordinary HTTPS with a signature, reachable by anything that can sign a nonce. `openssl` on an OpenWrt router is enough. A second channel for a non-Android device solves a problem that does not exist.
 
+## Deploy
+
+**A merge does not deploy.** `build - server image` publishes `ghcr.io/quadseven/muster-server:sha-<12>` from `main`, and a finished `agent - android` run on `main` rebuilds it, because the image carries the agent APK. The deployment manifest is pinned by digest and lives outside this repo. Take the digest from the run summary of `build - server image`, and repin before applying: `docs/what-is-deployed.md` has the order. `site/` is Cloudflare Pages. `deploy.site-pages.yml` runs on each push to `main` that touches `site/`, but it fails until the Pages deploy token is set as a repository secret (#210), so production still holds the last hand upload. Change icons only through `site/icons/src/render.py`.
+
+## Ownership
+
+- The operator owns the deployment, the CA key pair, the OIDC provider and every credential. Agents never create, rotate or enter one; a step that needs one is a `needs:human` ask on the ticket.
+- Open work sits under the goal #124. File new work there.
+- Agents claim a ticket and its PR with their own `claim:<name>` label and merge only through the gated merge path.
+- The deployment manifest lives outside this repo, so a merge here never changes what runs. Say so in a PR whose ticket needs a deploy.
+
 ## Working on it
 
 Tests are the contract, not decoration. A change that needs its tests rewritten has changed behavior: say so in the PR rather than adjust the assertion. A new guard must be proven to fail without the fix; a test that passes against the unfixed code is not evidence.
@@ -330,3 +343,11 @@ The section `How work moves here` above is synced. These lines are where this re
 
 - Leak scan: exceptions are in `allowed-repo-refs` in `check.leak-scan.yml`.
 - Trust gate: this repo calls none. Its self-hosted jobs skip pull requests from forks.
+
+## Pitfalls
+
+One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
+
+- `agent/tools/jvm-tests.sh` on a machine that never ran Gradle: it stops with `missing jar: org.jetbrains.kotlin:kotlin-compiler-embeddable`; run `bash agent/tools/jvm-lane-check.sh`, which fetches the pinned jars itself.
+- A merged `site/` change: `deploy.site-pages.yml` goes red on the missing deploy token and production keeps the old page; check the run, and leave the token to the operator (#210).
+- A merged `server/` change: the image publishes but nothing redeploys, because the manifest is pinned by digest elsewhere; a ticket box about live behavior stays open until the operator repins.
