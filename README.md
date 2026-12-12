@@ -33,6 +33,9 @@ cd muster/server
 uv run --group dev --python 3.12 python -m pytest -q
 ```
 
+To boot the control plane locally and enroll a first test device end to end,
+follow [docs/quickstart.md](docs/quickstart.md).
+
 ## How it works
 
 ```mermaid
@@ -49,6 +52,12 @@ Trust model and pairing shapes: [ARCHITECTURE.md](ARCHITECTURE.md). Reasons,
 each with the failure behind it: [DECISIONS.md](DECISIONS.md).
 
 ## Run and test locally
+
+For a complete local walkthrough (generating a local CA, configuring `.env`,
+signing in, and enrolling a device), see
+[docs/quickstart.md](docs/quickstart.md). When running on plain HTTP
+(`http://127.0.0.1:8000`) without TLS termination, set
+`MUSTER_COOKIE_SECURE=false` so browser sign-in cookies work.
 
 From `server/`, with the settings below set:
 
@@ -140,6 +149,8 @@ A merge deploys nothing today, to the server or to the site.
 ## Docs
 
 - [CONTEXT.md](CONTEXT.md): the five nouns. Read first.
+- [docs/quickstart.md](docs/quickstart.md): local CA setup, server boot, and
+  enrolling a first test device.
 - [docs/state-of-play.md](docs/state-of-play.md): dated live state.
 - [docs/what-is-deployed.md](docs/what-is-deployed.md): how to recreate the
   deployment. Parts are stale.
