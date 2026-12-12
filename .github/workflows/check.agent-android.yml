@@ -1,13 +1,16 @@
 name: agent - android
 
 # The DPC is the one component that cannot be built on a laptop here: there is
-# no Android SDK on the workstation, and there is one on the mac mini that
-# already builds quadseven/zippie's companion. So this workflow IS the build,
-# not a duplicate of a local one, and a red run means nobody has a working APK.
+# no Android SDK on the workstation. So this workflow IS the build, not a
+# duplicate of a local one, and a red run means nobody has a working APK.
 #
-# NO HOSTED RUNNERS. The SDK, the JDK and (later) the signing keystore live on
-# the mini; a hosted runner would need all three staged on every run, and the
-# keystore is not going to a machine this estate does not own.
+# THE RELEASE KEYSTORE NEVER GOES TO A HOSTED RUNNER (#304). It is not
+# going to a machine this estate does not own, so the one run that signs, a
+# trusted push to main, builds on the mac mini. Every other run builds DEBUG
+# with no secret, and the GitHub-hosted image already carries the Android SDK
+# and a JDK 17, so those runs go there: this repository is public, hosted
+# minutes cost nothing, and the mac mini is shared capacity that private
+# repositories depend on.
 
 on:
   push:
@@ -50,37 +53,29 @@ jobs:
 
   assemble:
     name: assemble the DPC
-    # A FORK PULL REQUEST NEVER REACHES THIS RUNNER, AND THAT IS THE WHOLE
-    # REASON THIS CONDITION EXISTS.
+    # ONLY THE SIGNING RUN REACHES THE MAC MINI (#304).
     #
-    # This job runs on hardware inside a home network and it executes the
-    # checked-out tree's own build logic - the Gradle wrapper JAR, the build
-    # scripts, every plugin they resolve. `pull_request` fires for forks, so
-    # without this guard a public repository means any stranger's first PR runs
-    # arbitrary code on that machine before a human has read a line of it.
+    # This job executes the checked-out tree's own build logic - the Gradle
+    # wrapper JAR, the build scripts, every plugin they resolve. On the mac
+    # mini that is code execution on hardware inside a home network, next to
+    # the release key, on a PERSISTENT runner: candidate code could leave a
+    # Gradle init script in ~/.gradle, or replace a tool on PATH, and collect
+    # the key on a later main build. The certificate pin cannot see that,
+    # because a build signed with the genuinely stolen key matches the pin by
+    # definition.
     #
-    # EVENT-GATING THE SECRETS WAS NEVER SUFFICIENT, and the distinction is the
-    # point. The `Materialize the release keystore` step below hands the signing
-    # key to a push-on-main build only, which stops a pull request reading the
-    # key DURING ITS OWN RUN - it does not isolate the machine. This is a
-    # PERSISTENT runner: candidate code can leave a Gradle init script in
-    # ~/.gradle, or replace a tool on PATH, and collect the key on a later main
-    # build. The certificate pin cannot see that, because a build signed with
-    # the genuinely stolen key matches the pin by definition.
-    #
-    # TRUSTED RUNS ONLY, decided by the `route` job: a push, or a PR from a
-    # branch of this repo by a trusted author. That is a subset of the writer
-    # set, so the runner's trust boundary is no wider than the one it had while
-    # the repository was private - the precondition docs/signing-ceremony.md
-    # accepted its residual risk on ("Residual risk, accepted 2026-08-23").
-    # Write access alone is not enough: an App that can push here but is not on
-    # the trusted list skips this job too.
-    #
-    # SKIPPED, NOT FAILED, for an untrusted PR: the author sees a skipped check
-    # rather than a red one they have no way to fix.
+    # So the mac mini takes exactly one kind of run: a push to main that the
+    # `route` job also calls trusted. That is the only event the keystore step
+    # below hands the key to, and only writers can push to main, so no pull
+    # request's code ever runs there. Every other run - pull requests from any
+    # author or fork, dispatches - builds DEBUG on a fresh GitHub-hosted runner
+    # with no secret and a read-only token, and is thrown away afterwards. An
+    # untrusted pull request therefore gets a real build instead of a skip.
+    # The trust boundary of the mac mini is narrower than it was: pull
+    # requests no longer reach it at all, so the precondition
+    # docs/signing-ceremony.md accepted its residual risk on still holds.
     needs: route
-    if: ${{ needs.route.outputs.trusted == 'true' }}
-    runs-on: [self-hosted, macOS, ARM64, mac-mini]
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.route.outputs.trusted == 'true' && fromJSON(needs.route.outputs.runner) || 'ubuntu-24.04' }}
     timeout-minutes: 30
     defaults:
       run:
@@ -141,6 +136,12 @@ jobs:
             exit 1
           }
           echo "::notice::using the Android SDK this runner advertises"
+
+      # The mac mini has uv installed; the hosted image does not. The
+      # cross-language checks below run the server's own tools through uv.
+      - name: Set up uv on the hosted runner
+        if: runner.environment == 'github-hosted'
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.0.0
 
       - name: Point Gradle at the SDK
         # local.properties is deliberately NOT committed - it is a machine path
@@ -304,12 +305,13 @@ jobs:
           # cannot detect that, because a build signed with the genuinely
           # stolen key matches the pin by definition.
           #
-          # Accepted because only the writer set executes here at all. The
-          # job-level condition above admits same-repository branches only, so
-          # the code that runs on this machine is the operator's and that of
-          # agents under the operator's control - the same set as when this
-          # repository was private, and unchanged by making it public. The
-          # acceptance rests on that condition; if it is ever relaxed, signing
+          # Accepted because only code already on main executes here. The
+          # job's runs-on sends a run to this machine only for a trusted push
+          # to main (#304); every pull request builds on a hosted
+          # runner. So the code that runs on this machine is what the
+          # operator and agents under the operator's control merged - a
+          # narrower set than when this repository was private. The
+          # acceptance rests on that runs-on; if it is ever relaxed, signing
           # must move to a runner that never executes candidate code.
           KEYSTORE_BASE64: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.MUSTER_KEYSTORE_BASE64 || '' }}
           # THE PIN, and the switch that makes absence fatal. Set once, as the

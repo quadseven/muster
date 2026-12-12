@@ -1,17 +1,19 @@
 name: _route - trusted runner or hosted runner
 
-# THE ONE PLACE THAT DECIDES WHO REACHES THE MAC MINI. Both self-hosted
-# workflows call this first and read two outputs:
+# THE ONE PLACE THAT DECIDES WHO REACHES THE MAC MINI. The agent build
+# (check.agent-android.yml) calls this first and reads two outputs:
 #
 #   trusted - 'true' only for a run this repo trusts (below), else 'false'.
 #   runner  - a JSON runs-on value: the mac mini labels when trusted, else
 #             "ubuntu-24.04". Read it with fromJSON().
 #
-# The server tests run on `runner`, so an untrusted pull request still gets
-# real CI, on a GitHub-hosted runner with no secrets, no OIDC token and a
-# read-only GITHUB_TOKEN. The agent build holds the signing key on a
-# persistent machine, so it runs only when `trusted` is 'true' and skips
-# otherwise. server/tests/test_trust_route.py pins the list and the routing.
+# The agent build holds the signing key on a persistent machine, so it takes
+# `runner` only for a trusted push to main, the one run that signs, and builds
+# on a GitHub-hosted runner with no secrets, no OIDC token and a read-only
+# GITHUB_TOKEN otherwise. Every other check runs hosted outright (#304):
+# this repository is public, so hosted minutes cost nothing, and the mac mini
+# is shared capacity. server/tests/test_trust_route.py pins the list and the
+# routing.
 #
 # Trusted means one of:
 #   - a push or schedule (only writers can start those);
