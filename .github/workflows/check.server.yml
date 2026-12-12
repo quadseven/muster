@@ -19,7 +19,7 @@ on:
 # each added a host the guard rejects, merged green, and the failure only
 # surfaced on the next server PR. A list of "paths that matter" goes stale the
 # moment someone adds another repo-wide guard; running on every change cannot.
-# The suite takes under a minute on either runner.
+# The suite takes under a minute.
 
 permissions:
   contents: read
@@ -29,28 +29,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  route:
-    # Trusted runs get the mac mini, every other run a hosted runner with no
-    # secrets. _route.yml holds the only copy of the trusted list.
-    name: trust route
-    uses: ./.github/workflows/_route.yml
-    permissions: {}
-
   pytest:
     name: server tests
-    # AN UNTRUSTED PULL REQUEST NEVER REACHES THE MAC MINI, AND STILL GETS TESTED.
+    # A GITHUB-HOSTED RUNNER FOR EVERY RUN, TRUSTED OR NOT (#304).
     #
-    # This job runs pytest, and anything a conftest imports at collection time,
-    # so on the mac mini it is code execution next to the signing key. The
-    # `route` job decides: a trusted run (a push, or a PR from a branch of this
-    # repo by a trusted author) lands on the mac mini; every other run, forks
-    # and untrusted Apps included, lands on a GitHub-hosted runner with a
-    # read-only token and no secret. The suite passes on Linux, so the check
-    # reports the truth either way.
-    needs: route
-    # Belt and braces: the mac mini labels only when the route also says
-    # trusted; any other combination is the hosted runner.
-    runs-on: ${{ needs.route.outputs.trusted == 'true' && fromJSON(needs.route.outputs.runner) || 'ubuntu-24.04' }}
+    # The suite is pure Python with no secret and no device, and this
+    # repository is public, so hosted minutes cost nothing. The mac mini is
+    # shared capacity that private repositories depend on, so it is kept for
+    # the one job that needs it: the release-signed agent build in
+    # check.agent-android.yml. This job runs pytest, and anything a conftest
+    # imports at collection time, so it also stays away from the machine that
+    # holds the signing key. The check name `server tests` is what the main
+    # ruleset requires; keep it.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     timeout-minutes: 10
@@ -62,14 +53,11 @@ jobs:
         with:
           persist-credentials: false
 
-      # The mac mini has uv installed; the hosted runner does not.
-      - name: Set up uv on the hosted runner
-        if: ${{ needs.route.outputs.trusted != 'true' }}
+      - name: Set up uv
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.0.0
 
       - name: pytest
         # --python 3.12 pinned rather than whatever the runner happens to have:
-        # the mini currently carries 3.14, and a test suite that silently moves
-        # interpreter when homebrew updates is a suite that fails for reasons
-        # nobody changed.
+        # a test suite that silently moves interpreter when the runner image
+        # updates is a suite that fails for reasons nobody changed.
         run: uv run --group dev --python 3.12 python -m pytest -q
