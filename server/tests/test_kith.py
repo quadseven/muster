@@ -265,6 +265,54 @@ def test_expired_certificates_drop_out_of_the_revocation_list(kith, clock):
     ] == ["BBBB"]
 
 
+def test_wipe_pending_device_stays_revoked_for_pki_queries(kith, clock):
+    """Queueing a wipe clears revoked_at on the row, but OCSP and CRL must
+    keep reporting the certificate as revoked until the wipe is called off on
+    a previously active device or the device is readmitted."""
+    device_key = key_id(b"device-one")
+    kith.issued(a_device(), a_certificate("AAAA"))
+
+    clock.advance(60)
+    revoked_at = clock()
+    kith.set_revoked(device_key, True)
+    assert kith.certificate_status("AAAA").revoked_at == revoked_at
+    assert [s.certificate.serial for s in kith.unexpired_revocations(clock())] == ["AAAA"]
+
+    clock.advance(60)
+    kith.set_wipe_pending(device_key, True)
+    # Preserves the original revocation timestamp while the wipe is pending.
+    assert kith.certificate_status("AAAA").revoked_at == revoked_at
+    revocations = kith.unexpired_revocations(clock())
+    assert [(s.certificate.serial, s.revoked_at) for s in revocations] == [
+        ("AAAA", revoked_at)
+    ]
+
+    clock.advance(60)
+    kith.set_wipe_pending(device_key, False)
+    assert kith.certificate_status("AAAA").revoked_at == revoked_at
+    assert [s.certificate.serial for s in kith.unexpired_revocations(clock())] == ["AAAA"]
+
+
+def test_wipe_pending_active_device_is_revoked_for_pki_until_called_off(kith, clock):
+    """An active device queued for wipe is reported revoked at wipe_pending_at,
+    and returns to good if the wipe is called off."""
+    device_key = key_id(b"device-one")
+    kith.issued(a_device(), a_certificate("AAAA"))
+
+    clock.advance(60)
+    wipe_at = clock()
+    kith.set_wipe_pending(device_key, True)
+    assert kith.certificate_status("AAAA").revoked_at == wipe_at
+    assert [(s.certificate.serial, s.revoked_at) for s in kith.unexpired_revocations(clock())] == [
+        ("AAAA", wipe_at)
+    ]
+
+    clock.advance(60)
+    kith.set_wipe_pending(device_key, False)
+    assert kith.certificate_status("AAAA").revoked_at is None
+    assert kith.unexpired_revocations(clock()) == []
+
+
 def test_last_seen_only_moves_forward(kith, clock):
     """A deferred touch that drains late must not drag last_seen backwards."""
     kith.issued(a_device(), a_certificate("AAAA"))
@@ -958,8 +1006,12 @@ def test_revocation_queries_join_device_identity_to_certificate_serials():
         if "JOIN kith_device d ON d.key_id = c.key_id" in sql
     ]
     assert len(statements) == 2
+    coalesced = "COALESCE(d.revoked_at, d.revoked_before_wipe_at, d.wipe_pending_at)"
+    assert coalesced in statements[0]
     assert "c.serial = %s" in statements[0]
-    assert "d.revoked_at IS NOT NULL AND c.not_after > %s" in statements[1]
+    assert coalesced in statements[1]
+    assert f"{coalesced} IS NOT NULL" in statements[1]
+    assert "c.not_after > %s" in statements[1]
 
 
 def test_values_are_passed_as_parameters_and_never_interpolated():

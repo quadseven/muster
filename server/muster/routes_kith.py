@@ -258,11 +258,13 @@ def _register_short_renewal_route(app: FastAPI, state: State, admin) -> None:
             ) from exc
         if member is None:
             raise HTTPException(status_code=404, detail="no such device")
-        if member.device.revoked_at is not None:
-            raise HTTPException(
-                status_code=409,
-                detail="this device is revoked and cannot renew; readmit it first",
+        if member.device.revoked_at is not None or member.device.wipe_pending_at is not None:
+            detail = (
+                "this device is waiting to be wiped and cannot renew; call off the wipe first"
+                if member.device.wipe_pending_at is not None
+                else "this device is revoked and cannot renew; readmit it first"
             )
+            raise HTTPException(status_code=409, detail=detail)
         request = short_renewal.Armed(
             lifetime=dt.timedelta(hours=lifetime_hours),
             armed_at=state.kith.now(),

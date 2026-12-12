@@ -7007,3 +7007,113 @@ def test_revocation_artifacts_and_the_apk_are_never_gzipped(
     assert json_route.status_code == 200
     assert json_route.headers["content-type"] == "application/json"
     assert json_route.headers.get("content-encoding") == "gzip"
+
+
+def _signed_proof(client, key, identity) -> dict:
+    nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
+    return {
+        "nonce": nonce,
+        "signature_b64": base64.b64encode(
+            key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
+        ).decode(),
+        "certificate_pem": identity.certificate_pem.decode(),
+    }
+
+
+def _assert_revoked_in_pki(client, state, certificate_pem: str, serial: int) -> None:
+    parsed = ocsp.load_der_ocsp_response(
+        _ask_ocsp(client, state, _ocsp_request_der(state, certificate_pem)).content
+    )
+    assert parsed.response_status == ocsp.OCSPResponseStatus.SUCCESSFUL
+    assert parsed.certificate_status == ocsp.OCSPCertStatus.REVOKED
+
+    crl = x509.load_der_x509_crl(_fetch_crl(client, state).content)
+    assert serial in [entry.serial_number for entry in crl]
+
+
+def test_wipe_pending_device_is_refused_everywhere_except_wipe_delivery_and_ack(
+    tmp_path,
+):
+    """Queueing a wipe on a revoked device keeps revocation effective across
+    all non-wipe device routes, short-renewal, OCSP, and CRL while still
+    allowing wipe delivery on /v1/device/config and acknowledgement on
+    /v1/device/wipe."""
+    from muster import policy
+
+    state = _revocation_state()
+    client, key, identity, key_id_ = _revoked_device(state, tmp_path)
+    cert_pem = identity.certificate_pem.decode()
+    serial = x509.load_pem_x509_certificate(identity.certificate_pem).serial_number
+
+    # Revoked before wipe: OCSP and CRL report revoked.
+    _assert_revoked_in_pki(client, state, cert_pem, serial)
+
+    # Queue wipe over the revoked device.
+    assert client.post(
+        f"/v1/kith/{key_id_}/wipe", json={"wipe": True}, cookies=ADMIN
+    ).status_code == 200
+
+    # Console JSON contract remains mutually exclusive.
+    view = client.get(f"/v1/kith/{key_id_}", cookies=ADMIN).json()["device"]
+    assert view["revoked_at"] is None
+    assert view["wipe_pending_at"] is not None
+
+    # OCSP and CRL still report revoked while wipe is pending.
+    _assert_revoked_in_pki(client, state, cert_pem, serial)
+
+    # Non-wipe device routes all return 403 with Cache-Control: no-store.
+    refused_requests = [
+        ("/v1/auth/verify", {}),
+        ("/v1/enroll/renew", {"csr_pem": ""}),
+        ("/v1/device/renew", {"csr_pem": ""}),
+        ("/v1/device/asset", {"name": "wallpaper.png"}),
+        ("/v1/device/diagnostics", {"diagnostics": ["ok"]}),
+        ("/v1/device/report", {"steps": [], "packages": []}),
+        ("/v1/device/reboot", {}),
+    ]
+    for path, extra in refused_requests:
+        response = client.post(
+            path, json={**_signed_proof(client, key, identity), **extra}
+        )
+        assert response.status_code == 403, f"{path} returned {response.status_code}"
+        assert response.headers.get("cache-control") == "no-store", path
+
+    # Arming short renewal is refused with 409 while wipe is pending.
+    short_resp = _arm(client, key_id_, lifetime_hours=24)
+    assert short_resp.status_code == 409
+
+    # /v1/device/config delivers only the wipe file and suppresses renew_after.
+    config_resp = _fetch_config(client, key, identity)
+    assert config_resp.status_code == 200
+    body = config_resp.json()
+    assert set(body["files"]) == {policy.WIPE_FILE}
+    assert body["renew_after"] is None
+
+    # /v1/device/wipe acknowledges the wipe and transitions to revoked.
+    ack_resp = _acknowledge_wipe(client, key, identity)
+    assert ack_resp.status_code == 200
+    assert ack_resp.json()["revoked"] is True
+
+    # After acknowledgement, /v1/device/config is refused and PKI stays revoked.
+    after_ack = _fetch_config(client, key, identity)
+    assert after_ack.status_code == 403
+    assert after_ack.headers.get("cache-control") == "no-store"
+    _assert_revoked_in_pki(client, state, cert_pem, serial)
+
+
+def test_calling_off_wipe_on_revoked_device_keeps_pki_revoked(tmp_path):
+    """Cancelling a wipe on a previously revoked device restores revoked_at
+    and keeps OCSP and CRL reporting the certificate as revoked."""
+    state = _revocation_state()
+    client, _key, identity, key_id_ = _revoked_device(state, tmp_path)
+    cert_pem = identity.certificate_pem.decode()
+    serial = x509.load_pem_x509_certificate(identity.certificate_pem).serial_number
+
+    assert client.post(
+        f"/v1/kith/{key_id_}/wipe", json={"wipe": True}, cookies=ADMIN
+    ).status_code == 200
+    _assert_revoked_in_pki(client, state, cert_pem, serial)
+
+    _call_off_wipe(client, key_id_)
+    _assert_revoked_in_pki(client, state, cert_pem, serial)
+

@@ -66,12 +66,12 @@ _ROWS = {
     #        revoke    readmit  wipe     call_off_wipe  reboot   call_off_reboot  ack_wipe  ack_reboot
     "A":    ("R*",     "A",     "Q*",    "A",           "A+B*",  "A",             409,      409),
     "R":    ("R*",     "A",     "QR*",   "R",           409,     "R",             403,      403),
-    "Q":    ("R*",     "A",     "Q*",    "A",           "Q+B*",  "Q",             "R*",     409),
-    "QR":   ("R*",     "A",     "QR*",   "R",           "QR+B*", "QR",            "R*",     409),
+    "Q":    ("R*",     "A",     "Q*",    "A",           "Q+B*",  "Q",             "R*",     403),
+    "QR":   ("R*",     "A",     "QR*",   "R",           "QR+B*", "QR",            "R*",     403),
     "A+B":  ("R*+B",   "A+B",   "Q*+B",  "A+B",         "A+B*",  "A",             409,      "A"),
     "R+B":  ("R*+B",   "A+B",   "QR*+B", "R+B",         409,     "R",             403,      403),
-    "Q+B":  ("R*+B",   "A+B",   "Q*+B",  "A+B",         "Q+B*",  "Q",             "R*+B",   "Q"),
-    "QR+B": ("R*+B",   "A+B",   "QR*+B", "R+B",         "QR+B*", "QR",            "R*+B",   "QR"),
+    "Q+B":  ("R*+B",   "A+B",   "Q*+B",  "A+B",         "Q+B*",  "Q",             "R*+B",   403),
+    "QR+B": ("R*+B",   "A+B",   "QR*+B", "R+B",         "QR+B*", "QR",            "R*+B",   403),
 }
 
 TRANSITIONS = {
@@ -80,14 +80,17 @@ TRANSITIONS = {
     for index, verb in enumerate(VERBS)
 }
 
-# WHAT `Kith` DOES WHEN THE ROUTE IN FRONT OF IT IS NOT THERE. Three cells differ
-# because the refusal lives above this seam today: `_proven_device` stops a
-# revoked device, and the reboot route refuses to arm one. Worth pinning, because
-# anything that moves those checks has to move them on purpose.
+# WHAT `Kith` DOES WHEN THE ROUTE IN FRONT OF IT IS NOT THERE. These cells
+# differ because the refusal lives above this seam today: `_proven_device`
+# stops a revoked or wipe-pending device on non-wipe routes, and the reboot
+# route refuses to arm a revoked one. Worth pinning, because anything that
+# moves those checks has to move them on purpose.
 PAST_THE_ROUTES = {
     ("R", "reboot"): "R+B*",
     ("R+B", "reboot"): "R+B*",
     ("R+B", "ack_reboot"): "R",
+    ("Q+B", "ack_reboot"): "Q",
+    ("QR+B", "ack_reboot"): "QR",
 }
 
 # What each state is answered on the device channel: a status, then the files
