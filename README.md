@@ -2,7 +2,7 @@
 
 A device enrollment and identity plane for one household's endpoints.
 
-Last checked against the code: 2026-11-01.
+Last checked against the code: 2026-12-12.
 
 To muster is to assemble a company and take the roll. muster gives each phone,
 router, laptop or IoT device a short-lived client certificate as its identity
@@ -109,14 +109,14 @@ repository is public, so read that file first.
 
 ## How it deploys
 
-A merge deploys nothing, to the server or to the site.
+A merge deploys nothing today, to the server or to the site.
 
-- Site: `site/` does not deploy on merge until
-  [#210](https://github.com/quadseven/muster/issues/210) lands. It was open on
-  2026-11-01, blocked on a workflow push and a Pages deploy token. The real
-  path is a hand upload with `wrangler pages deploy site` to a Cloudflare Pages
-  project. The domain apex is a hand-made CNAME to that project, outside
-  Pulumi. Production holds whatever was last uploaded.
+- Site: `deploy.site-pages.yml` deploys `site/` on each push to `main` that
+  touches it, but its only run (2026-11-08) failed on the missing Pages
+  deploy token, tracked in [#210](https://github.com/quadseven/muster/issues/210).
+  Until the token is set, production holds whatever was last uploaded by
+  hand with `wrangler pages deploy site`. The domain apex is a hand-made
+  CNAME to that project, outside Pulumi.
 - Server: a merge touching `server/**` publishes
   `ghcr.io/quadseven/muster-server:sha-<12>`, a private package. An operator
   repins the digest in the manifest in the private infrastructure repo and
