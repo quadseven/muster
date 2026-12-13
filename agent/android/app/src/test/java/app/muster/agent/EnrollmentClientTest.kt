@@ -262,17 +262,30 @@ class EnrollmentClientTest {
 
     @Test
     fun writesTheStatusMapForTheCrossLanguageCheck() {
-        // Handed to CI, which compares it against the server's own map. The two
-        // live in different languages and neither suite can see the other -
-        // which is exactly how a device ends up retrying something that will
-        // never succeed.
-        val json = JSONObject()
+        // Handed to CI, which compares it against the server's own maps across
+        // enrollment, proof verification, and renewal. The two halves live in
+        // different languages and neither suite can see the other.
+        val enrollment = JSONObject()
         EnrollmentClient.STATUS_MEANINGS.forEach { (code, meaning) ->
-            json.put(code.toString(), meaning)
+            enrollment.put(code.toString(), meaning)
         }
+        val proof = JSONObject()
+        ProvenExchange.PROOF_STATUS_CODES.forEach { (status, codes) ->
+            proof.put(status.toString(), org.json.JSONArray(codes))
+        }
+        val renewal = JSONObject()
+        RenewalClient.RENEWAL_STATUS_CODES.forEach { (status, codes) ->
+            renewal.put(status.toString(), org.json.JSONArray(codes))
+        }
+        val json = JSONObject()
+            .put("enrollment", enrollment)
+            .put("proof", proof)
+            .put("renewal", renewal)
         val out = File("build/cross-language/agent-status-map.json")
         out.parentFile.mkdirs()
         out.writeText(json.toString())
         assertTrue(EnrollmentClient.STATUS_MEANINGS.isNotEmpty())
+        assertTrue(ProvenExchange.PROOF_STATUS_CODES.isNotEmpty())
+        assertTrue(RenewalClient.RENEWAL_STATUS_CODES.isNotEmpty())
     }
 }

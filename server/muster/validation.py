@@ -71,8 +71,12 @@ def strip_inputs(errors: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 async def validation_refusal(
     _request: Request, exc: RequestValidationError
 ) -> JSONResponse:
-    """FastAPI's 422, with rejected inputs stripped and every error made sendable."""
-    return JSONResponse(
-        status_code=422,
-        content={"detail": sendable(jsonable_encoder(strip_inputs(exc.errors())))},
+    """FastAPI's 422, with rejected inputs stripped and central scrubbing applied."""
+    from muster.errors import error_response
+
+    return error_response(
+        422,
+        sendable(jsonable_encoder(strip_inputs(exc.errors()))),
+        code="validation-error",
+        retryable=False,
     )

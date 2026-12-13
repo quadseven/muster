@@ -2079,6 +2079,9 @@
         const formatted = formatValidationDetail(body.detail);
         if (formatted) return formatted;
       }
+      if (body && typeof body.code === 'string' && body.code.trim()) {
+        return body.code.trim().replace(/-/g, ' ');
+      }
     } catch (error) {
       // Not JSON. Fall back to the status code with a clear next step.
     }

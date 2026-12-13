@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 from cryptography.hazmat.primitives import serialization
 from fastapi import Body, FastAPI, HTTPException, Response
 
+from muster import errors
 from muster import kith as kith_store
 from muster import telemetry
 from muster.ca import Identity, Untrusted, validate_csr
@@ -123,7 +124,7 @@ _NO_SUCH_REQUEST = (
 
 def _store_down(state: "State") -> HTTPException:
     state.telemetry.count("enroll.store.unreachable")
-    return HTTPException(status_code=503, detail=_STORE_DOWN)
+    return errors.refusal(503, _STORE_DOWN, code="service-unavailable")
 
 
 # THERE IS NO PAIRING QR ANY MORE, and its absence is deliberate rather than an
@@ -225,7 +226,7 @@ def _issue(state: "State", request_id: str, pending) -> dict:
             device_name=pending.device_name, error=str(bad),
         )
         state.telemetry.count("ca.issue.refused", tags=["reason:untrusted-csr"])
-        raise HTTPException(status_code=422, detail=str(bad)) from bad
+        raise errors.refusal(422, str(bad), code="untrusted-csr") from bad
 
     # CACHED HERE AND WRITTEN TO THE SHARED STORE (muster#243). The
     # certificate sits in the kith with collected_at NULL until the device
@@ -293,18 +294,17 @@ def _parse_and_validate_csr(csr_pem: str) -> tuple[bytes, bytes]:
         csr = x509.load_pem_x509_csr(csr_pem.encode())
         public_der = _spki_der(csr.public_key())
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "unreadable CSR: send a valid PEM-encoded PKCS 10 CSR "
-                "with a P-256 EC public key"
-            ),
+        raise errors.refusal(
+            400,
+            "unreadable CSR: send a valid PEM-encoded PKCS 10 CSR "
+            "with a P-256 EC public key",
+            code="malformed-request",
         ) from exc
 
     try:
         validate_csr(csr)
     except Untrusted as bad:
-        raise HTTPException(status_code=422, detail=str(bad)) from bad
+        raise errors.refusal(422, str(bad), code="untrusted-csr") from bad
 
     return csr.public_bytes(serialization.Encoding.DER), public_der
 
@@ -330,12 +330,11 @@ def register(app: FastAPI, state: State, admin) -> None:
         # response fails to render, so a constrained field turns the bad value
         # into a 500 anyway (muster#272). This detail names no value.
         if not (math.isfinite(ttl_s) and 0 < ttl_s <= MAX_CODE_TTL_S):
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    "ttl_s must be a finite number of seconds, more than 0 "
-                    f"and at most {MAX_CODE_TTL_S:g}"
-                ),
+            raise errors.refusal(
+                422,
+                "ttl_s must be a finite number of seconds, more than 0 "
+                f"and at most {MAX_CODE_TTL_S:g}",
+                code="validation-error",
             )
         try:
             code = state.enrollment.mint(ttl_s=ttl_s, shape=Shape.TYPED)
@@ -403,8 +402,10 @@ def register(app: FastAPI, state: State, admin) -> None:
                 state.telemetry.count(
                     "enroll.vouch.refused", tags=[f"reason:{refused.outcome.value}"]
                 )
-                raise HTTPException(
-                    status_code=_STATUS[refused.outcome], detail=str(refused)
+                raise errors.refusal(
+                    _STATUS[refused.outcome],
+                    str(refused),
+                    code=refused.outcome.value,
                 ) from refused
 
             return _issue(state, request_id, pending)
@@ -417,8 +418,10 @@ def register(app: FastAPI, state: State, admin) -> None:
         except CeremonyUnreachable as unreachable:
             raise _store_down(state) from unreachable
         except Refused as refused:
-            raise HTTPException(
-                status_code=_STATUS[refused.outcome], detail=str(refused)
+            raise errors.refusal(
+                _STATUS[refused.outcome],
+                str(refused),
+                code=refused.outcome.value,
             ) from refused
         telemetry.event(
             "enrollment declined",
@@ -443,7 +446,9 @@ def register(app: FastAPI, state: State, admin) -> None:
         try:
             device_name = clean_device_name(device_name)
         except ValueError as unusable:
-            raise HTTPException(status_code=400, detail=str(unusable)) from unusable
+            raise errors.refusal(
+                400, str(unusable), code="malformed-request"
+            ) from unusable
 
         csr_der, public_der = _parse_and_validate_csr(csr_pem)
 
@@ -478,8 +483,10 @@ def register(app: FastAPI, state: State, admin) -> None:
                 "enroll.present.refused",
                 tags=[f"reason:{refused.outcome.value}", f"shape:{shape}"],
             )
-            raise HTTPException(
-                status_code=_STATUS[refused.outcome], detail=str(refused)
+            raise errors.refusal(
+                _STATUS[refused.outcome],
+                str(refused),
+                code=refused.outcome.value,
             ) from refused
 
         # The fingerprint in the HTTP 202 response below is retained only for
@@ -549,7 +556,7 @@ def register(app: FastAPI, state: State, admin) -> None:
         # request, and asking the store anyway lets a NUL byte become a
         # refused statement on an open route.
         if not _REQUEST_ID.match(request_id):
-            raise HTTPException(status_code=404, detail=_NO_SUCH_REQUEST)
+            raise errors.refusal(404, _NO_SUCH_REQUEST, code="not-found")
 
         try:
             waiting = state.enrollment.is_pending(request_id)
@@ -596,14 +603,15 @@ def register(app: FastAPI, state: State, admin) -> None:
             # Answering 404 because the DATABASE is unreachable would tell a
             # device to abandon a certificate muster really did sign for it.
             state.telemetry.count("enroll.collect.unreachable")
-            raise HTTPException(
-                status_code=503,
-                detail="the kith store is unreachable; this request may exist. "
-                       "Retry - do not start a new enrollment.",
+            raise errors.refusal(
+                503,
+                "the kith store is unreachable; this request may exist. "
+                "Retry - do not start a new enrollment.",
+                code="service-unavailable",
             ) from unreachable
 
         if held is None:
-            raise HTTPException(status_code=404, detail=_NO_SUCH_REQUEST)
+            raise errors.refusal(404, _NO_SUCH_REQUEST, code="not-found")
 
         state.kith.collected(request_id)
         state.telemetry.count("enroll.collect.from_store")

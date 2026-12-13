@@ -102,15 +102,16 @@ import os
 import threading
 from dataclasses import dataclass, field
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES
 from starlette.concurrency import run_in_threadpool
 
 from muster.ca import Authority
 from muster.proof import Proofs
-from muster import administrator, console, policy
+from muster import administrator, console, errors, policy
 from muster import assets as asset_store
 from muster import kith as kith_store
 from muster import device_channel, routes_agent, routes_enroll, routes_kith
@@ -235,8 +236,10 @@ def _require_admin(state: State):
     async def dependency(request: Request) -> console.Actor:
         actor: console.Actor = getattr(request.state, "actor", console.ANONYMOUS)
         if not actor.signed_in:
-            raise HTTPException(
-                status_code=401, detail="administrator sign-in required"
+            raise errors.refusal(
+                401,
+                "administrator sign-in required",
+                code="admin-sign-in-required",
             )
         return actor
 
@@ -308,7 +311,9 @@ def create_app(state: State) -> FastAPI:
         title="muster", version="0.1.0", lifespan=lifespan,
         docs_url=None, redoc_url=None,
     )
-    # FastAPI's own 422 crashed on an input it could not echo back (muster#296).
+    # FastAPI's own 422 crashed on an input it could not echo back (muster#296),
+    # and every HTTPException passes through the shared envelope + scrubber.
+    app.add_exception_handler(StarletteHTTPException, errors.http_exception_handler)
     app.add_exception_handler(RequestValidationError, validation.validation_refusal)
     routes_revocation.register(app, state)
     # Before any route is registered, and in an order this asserts: who is
@@ -339,10 +344,12 @@ def create_app(state: State) -> FastAPI:
         if content_length is not None:
             try:
                 if int(content_length) > asset_store.MAX_BYTES:
-                    raise HTTPException(status_code=413, detail="asset is too large")
+                    raise errors.refusal(
+                        413, "asset is too large", code="payload-too-large"
+                    )
             except ValueError as exc:
-                raise HTTPException(
-                    status_code=400, detail="invalid content length"
+                raise errors.refusal(
+                    400, "invalid content length", code="malformed-request"
                 ) from exc
 
         chunks: list[bytes] = []
@@ -350,7 +357,9 @@ def create_app(state: State) -> FastAPI:
         async for chunk in request.stream():
             size += len(chunk)
             if size > asset_store.MAX_BYTES:
-                raise HTTPException(status_code=413, detail="asset is too large")
+                raise errors.refusal(
+                    413, "asset is too large", code="payload-too-large"
+                )
             chunks.append(chunk)
         # OFF THE EVENT LOOP. This route is `async` so it can stream the body,
         # and `put` blocks: a bounded wait on the share, then an fsync of up to
@@ -360,13 +369,21 @@ def create_app(state: State) -> FastAPI:
         try:
             asset = await run_in_threadpool(state.assets.put, name, b"".join(chunks))
         except asset_store.Unknown as unknown:
-            raise HTTPException(status_code=400, detail=str(unknown)) from unknown
+            raise errors.refusal(
+                400, str(unknown), code="malformed-request"
+            ) from unknown
         except asset_store.TooLarge as too_large:
-            raise HTTPException(status_code=413, detail=str(too_large)) from too_large
+            raise errors.refusal(
+                413, str(too_large), code="payload-too-large"
+            ) from too_large
         except asset_store.NoSource as no_store:
-            raise HTTPException(status_code=503, detail=str(no_store)) from no_store
+            raise errors.refusal(
+                503, str(no_store), code="service-unavailable"
+            ) from no_store
         except asset_store.Unavailable as unavailable:
-            raise HTTPException(status_code=503, detail=str(unavailable)) from unavailable
+            raise errors.refusal(
+                503, str(unavailable), code="service-unavailable"
+            ) from unavailable
 
         state.telemetry.count("admin.asset.uploaded")
         telemetry.event(

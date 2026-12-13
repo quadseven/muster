@@ -45,7 +45,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from muster import administrator as admin_module
-from muster import telemetry
+from muster import errors, telemetry
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle, types only
     from muster.api import State
@@ -228,15 +228,13 @@ class AdministratorMiddleware(BaseHTTPMiddleware):
                 "auth.cross_origin.refused",
                 tags=[f"reason:{why.split(':', 1)[0]}"],
             )
-            return JSONResponse(
-                {
-                    "detail": (
-                        "Refused: this request came from another origin. Check "
-                        "MUSTER_BASE_URL and open the console from its "
-                        "configured origin."
-                    )
-                },
-                status_code=403,
+            return errors.error_response(
+                403,
+                "Refused: this request came from another origin. Check "
+                "MUSTER_BASE_URL and open the console from its "
+                "configured origin.",
+                code="cross-origin-refused",
+                retryable=False,
             )
         actor = ANONYMOUS
         renewed: admin_module.Tokens | None = None

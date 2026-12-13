@@ -42,6 +42,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
 from muster import assets as asset_store
+from muster import errors as error_contract
 from muster import kith as kith_store
 from muster import policy, short_renewal, standing, telemetry
 from muster.ca import BACKDATE, Identity, Untrusted
@@ -179,8 +180,8 @@ def refusing(
             )
         if event is not None:
             telemetry.event(event, **fields, error=str(cannot_say))
-        raise HTTPException(
-            status_code=503, detail=said, headers=dict(NO_STORE)
+        raise error_contract.refusal(
+            503, said, code="service-unavailable", headers=dict(NO_STORE)
         ) from cannot_say
 
 
@@ -304,6 +305,41 @@ _PROOF_STATUS = {
     Verdict.CERT_UNREADABLE: 400,
     Verdict.CERT_NOT_OURS: 401,
 }
+
+
+def _group_status_codes(pairs: list[tuple[int, str]]) -> dict[int, list[str]]:
+    grouped: dict[int, set[str]] = {}
+    for status, code in pairs:
+        grouped.setdefault(status, set()).add(code)
+    return {status: sorted(codes) for status, codes in sorted(grouped.items())}
+
+
+# Compared symmetrically against ProvenExchange.PROOF_STATUS_CODES in CI so
+# server `_PROOF_STATUS` and proven-device refusal statuses cannot drift.
+PROOF_STATUS_CODES: dict[int, list[str]] = _group_status_codes(
+    [
+        *[(status, verdict.value) for verdict, status in _PROOF_STATUS.items()],
+        (400, "malformed-request"),
+        (403, "device-revoked"),
+        (429, "rate-limited"),
+        (503, "service-unavailable"),
+    ]
+)
+
+# Compared symmetrically against RenewalClient.RENEWAL_STATUS_CODES in CI.
+RENEWAL_STATUS_CODES: dict[int, list[str]] = _group_status_codes(
+    [
+        *[(status, verdict.value) for verdict, status in _PROOF_STATUS.items()],
+        (400, "malformed-request"),
+        (403, "device-revoked"),
+        (403, "not-enrolled"),
+        (403, "key-mismatch"),
+        (409, "renewal-too-early"),
+        (409, "renewal-recently-issued"),
+        (422, "untrusted-csr"),
+        (503, "service-unavailable"),
+    ]
+)
 
 _PROOF_DETAIL = {
     Verdict.NO_SUCH_NONCE: (
@@ -464,18 +500,20 @@ def _proven_device(
     # be configured again until the entry expires, on a phone nobody is holding.
     uncached = {"Cache-Control": "no-store"}
     if state.proofs is None:
-        raise HTTPException(
-            status_code=503, detail=_PROOFS_NOT_CONFIGURED, headers=uncached
+        raise error_contract.refusal(
+            503,
+            _PROOFS_NOT_CONFIGURED,
+            code="service-unavailable",
+            headers=uncached,
         )
     try:
         signature = base64.b64decode(signature_b64, validate=True)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "signature is not valid base64: encode the raw signature "
-                "bytes with standard base64 and retry"
-            ),
+        raise error_contract.refusal(
+            400,
+            "signature is not valid base64: encode the raw signature "
+            "bytes with standard base64 and retry",
+            code="malformed-request",
             headers=uncached,
         ) from exc
 
@@ -486,12 +524,11 @@ def _proven_device(
     try:
         certificate = certificate_pem.encode()
     except UnicodeEncodeError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "certificate is not valid UTF-8 text; "
-                "send a UTF-8 PEM-encoded X.509 certificate and retry"
-            ),
+        raise error_contract.refusal(
+            400,
+            "certificate is not valid UTF-8 text; "
+            "send a UTF-8 PEM-encoded X.509 certificate and retry",
+            code="malformed-request",
             headers=uncached,
         ) from exc
 
@@ -534,9 +571,10 @@ def _proven_device(
         # renewing, and a total would hide both behind each other.
         telemetry.event("proof refused", verdict=verdict.value)
         state.telemetry.count("proof.refused", tags=[f"verdict:{verdict.value}"])
-        raise HTTPException(
-            status_code=_PROOF_STATUS[verdict],
-            detail=_refusal_detail(verdict, expired_detail),
+        raise error_contract.refusal(
+            _PROOF_STATUS[verdict],
+            _refusal_detail(verdict, expired_detail),
+            code=verdict.value,
             headers=uncached,
         )
 
@@ -612,9 +650,10 @@ def _proven_device(
             # that it is being refused.
             telemetry.event("revoked device refused", key_id=proven)
             state.telemetry.count("proof.refused", tags=["verdict:revoked"])
-            raise HTTPException(
-                status_code=403,
-                detail=standing.REVOKED_DETAIL,
+            raise error_contract.refusal(
+                403,
+                standing.REVOKED_DETAIL,
+                code="device-revoked",
                 headers=uncached,
             )
 
@@ -667,7 +706,9 @@ def _register_proof_routes(app: FastAPI, state: State) -> None:
         issued a certificate for.
         """
         if state.proofs is None:
-            raise HTTPException(status_code=503, detail=_PROOFS_NOT_CONFIGURED)
+            raise error_contract.refusal(
+                503, _PROOFS_NOT_CONFIGURED, code="service-unavailable"
+            )
         # SWEPT HERE, BECAUSE THERE IS NOWHERE ELSE. `Proofs.sweep` existed with
         # tests and no caller: an unanswered challenge stayed in memory forever,
         # so anyone who could reach this open endpoint could grow the process
@@ -698,9 +739,10 @@ def _register_proof_routes(app: FastAPI, state: State) -> None:
                 state.telemetry.count(
                     "proof.challenge.refused", tags=["reason:capacity"]
                 )
-                raise HTTPException(
-                    status_code=429,
-                    detail="too many active proof challenges. Retry.",
+                raise error_contract.refusal(
+                    429,
+                    "too many active proof challenges. Retry.",
+                    code="rate-limited",
                     headers={"Retry-After": str(int(NONCE_TTL_S))},
                 ) from full
         return {"nonce": issued.nonce, "ttl_s": issued.ttl_s}
@@ -944,14 +986,19 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         ).key_id
         byte_count = sum(len(line.encode("utf-8")) for line in diagnostics)
         if any(len(line) > telemetry.DIAGNOSTIC_LINE_CHARS for line in diagnostics):
-            raise HTTPException(status_code=413, detail="diagnostic line is too large")
+            raise error_contract.refusal(
+                413, "diagnostic line is too large", code="payload-too-large"
+            )
         if byte_count > DIAGNOSTIC_MAX_BYTES:
-            raise HTTPException(status_code=413, detail="diagnostic report is too large")
+            raise error_contract.refusal(
+                413, "diagnostic report is too large", code="payload-too-large"
+            )
         if not _take_diagnostic_slot(state, proven):
             state.telemetry.count("device.diagnostics.refused", tags=["reason:rate-limit"])
-            raise HTTPException(
-                status_code=429,
-                detail="diagnostics may be sent once per minute",
+            raise error_contract.refusal(
+                429,
+                "diagnostics may be sent once per minute",
+                code="rate-limited",
                 headers={"Retry-After": str(DIAGNOSTIC_INTERVAL_S)},
             )
         safe_diagnostics = [telemetry.sanitize_diagnostic(line) for line in diagnostics]
@@ -997,14 +1044,17 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         ).key_id
         if not _take_diagnostic_slot(state, proven, state.report_last_sent):
             state.telemetry.count("device.report.refused", tags=["reason:rate-limit"])
-            raise HTTPException(
-                status_code=429,
-                detail="a report may be sent once per minute",
+            raise error_contract.refusal(
+                429,
+                "a report may be sent once per minute",
+                code="rate-limited",
                 headers={"Retry-After": str(DIAGNOSTIC_INTERVAL_S)},
             )
         kept = tuple(_kept_step(step) for step in steps)
         if _report_bytes(kept) > REPORT_MAX_BYTES:
-            raise HTTPException(status_code=413, detail="report is too large")
+            raise error_contract.refusal(
+                413, "report is too large", code="payload-too-large"
+            )
         clean_patch = security_patch.strip()[:64] if security_patch is not None else None
         clean_build = build_id.strip()[:64] if build_id is not None else None
         # 503 and the device keeps going: it sends a fresher report at its
@@ -1176,21 +1226,21 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
             ):
                 member = state.kith.member(proven)
         if member is None:
-            raise HTTPException(
-                status_code=403,
-                detail="this device is not in the kith and must enroll first",
+            raise error_contract.refusal(
+                403,
+                "this device is not in the kith and must enroll first",
+                code="not-enrolled",
             )
 
         # CHECKED HERE, AFTER THE PROOF, for the reason the parameter's own
         # comment gives: the emptiness of this field must never be answerable
         # without an identity.
         if not csr_pem:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "no CSR was provided in this renewal request; "
-                    "include a PEM-encoded PKCS 10 CSR and retry"
-                ),
+            raise error_contract.refusal(
+                400,
+                "no CSR was provided in this renewal request; "
+                "include a PEM-encoded PKCS 10 CSR and retry",
+                code="malformed-request",
             )
         # The key is read inside the try: the parse is lazy, and a key type the
         # library does not know only raises when it is read (muster#294).
@@ -1198,12 +1248,11 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
             csr = x509.load_pem_x509_csr(csr_pem.encode())
             offered = key_id(_spki_der(csr.public_key()))
         except Exception as exc:  # noqa: BLE001 - every parse failure is one answer
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "unreadable CSR: send a valid PEM-encoded PKCS 10 CSR "
-                    "with a P-256 EC public key"
-                ),
+            raise error_contract.refusal(
+                400,
+                "unreadable CSR: send a valid PEM-encoded PKCS 10 CSR "
+                "with a P-256 EC public key",
+                code="malformed-request",
             ) from exc
 
         if offered != proven:
@@ -1213,11 +1262,12 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
             # says what the rule is instead.
             state.telemetry.count("device.renew.refused", tags=["reason:different-key"])
             telemetry.event("renewal offered a different key", key_id=proven)
-            raise HTTPException(
-                status_code=403,
-                detail="the CSR carries a different public key. Renewal keeps "
-                       "the enrolled key; a new key is a new device and needs a "
-                       "pairing code and an administrator.",
+            raise error_contract.refusal(
+                403,
+                "the CSR carries a different public key. Renewal keeps "
+                "the enrolled key; a new key is a new device and needs a "
+                "pairing code and an administrator.",
+                code="key-mismatch",
             )
 
         # THE NAME COMES FROM THE CERTIFICATE muster ITSELF SIGNED, not from the
@@ -1232,10 +1282,11 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         current = device.certificate
         common = current.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
         if not common:
-            raise HTTPException(
-                status_code=422,
-                detail="the presented certificate has no common name, so muster "
-                       "cannot tell what to name the renewal",
+            raise error_contract.refusal(
+                422,
+                "the presented certificate has no common name, so muster "
+                "cannot tell what to name the renewal",
+                code="untrusted-csr",
             )
         device_name = str(common[0].value)
 
@@ -1271,10 +1322,11 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
                 key_id=proven, old_serial=f"{current.serial_number:X}",
                 renew_after=earliest.isoformat(), trigger=said,
             )
-            raise HTTPException(
-                status_code=409,
-                detail=f"too early; this certificate may be renewed from "
-                       f"{earliest.isoformat()}",
+            raise error_contract.refusal(
+                409,
+                f"too early; this certificate may be renewed from "
+                f"{earliest.isoformat()}",
+                code="renewal-too-early",
             )
 
         # NOT AGAIN SO SOON (muster#228). The check above reads the certificate
@@ -1431,10 +1483,11 @@ def _enforce_renewal_spacing(
             key_id=proven, old_serial=f"{current.serial_number:X}",
             last_issued=last.isoformat(), trigger=said,
         )
-        raise HTTPException(
-            status_code=409,
-            detail=f"a certificate was issued to this device recently; "
-                   f"renew again from {again.isoformat()}",
+        raise error_contract.refusal(
+            409,
+            f"a certificate was issued to this device recently; "
+            f"renew again from {again.isoformat()}",
+            code="renewal-recently-issued",
         )
 
 
@@ -1543,7 +1596,7 @@ def _issue_renewal(
     except Untrusted as bad:
         restore()
         state.telemetry.count("ca.issue.refused", tags=["reason:untrusted-csr"])
-        raise HTTPException(status_code=422, detail=str(bad)) from bad
+        raise error_contract.refusal(422, str(bad), code="untrusted-csr") from bad
     except BaseException:
         restore()
         raise

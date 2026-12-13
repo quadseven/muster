@@ -130,11 +130,16 @@ class ProvenExchange(
     }
 
     private fun classifyForbidden(rawDetail: String): Outcome<Nothing> {
-        val parsed = parseDetail(rawDetail)
-        return if (isRevocationDetail(parsed)) {
-            Outcome.Revoked(parsed)
+        val parsed = parseError(rawDetail)
+        val isRevoked = when (parsed.code) {
+            CODE_DEVICE_REVOKED -> true
+            null -> isRevocationDetail(parsed.detail)
+            else -> false
+        }
+        return if (isRevoked) {
+            Outcome.Revoked(parsed.detail)
         } else {
-            Outcome.Forbidden(parsed)
+            Outcome.Forbidden(parsed.detail)
         }
     }
 
@@ -189,30 +194,97 @@ class ProvenExchange(
         const val SIGNING_FAILED = "could not sign muster's nonce"
         const val UNREADABLE_CHALLENGE = "unreadable challenge"
         const val UNEXPECTED_RESPONSE = "unexpected server response"
+        const val CODE_DEVICE_REVOKED = "device-revoked"
+
+        /**
+         * What this client expects each proof-layer HTTP status and machine
+         * `code` to mean, exported so CI can compare it symmetrically against
+         * `server/muster/device_channel.py:PROOF_STATUS_CODES`.
+         */
+        val PROOF_STATUS_CODES: Map<Int, List<String>> = mapOf(
+            400 to listOf("cert-unreadable", "malformed-request", "no-such-nonce"),
+            401 to listOf("bad-signature", "cert-not-ours"),
+            403 to listOf("device-revoked"),
+            408 to listOf("nonce-expired"),
+            409 to listOf("cert-expired"),
+            429 to listOf("rate-limited"),
+            503 to listOf("service-unavailable"),
+        )
+
+        /** Parsed structured error body from a muster HTTP refusal. */
+        data class ErrorBody(val code: String?, val detail: String)
 
         private val WHITESPACE = Regex("\\s+")
 
         /**
-         * Extract a plain-text detail from a server error body.
+         * Parse a structured `{"code": "...", "detail": "..."}` error body.
          *
-         * Parses FastAPI `{"detail": "..."}` payloads into trimmed, bounded
-         * plain text, replaces HTML or malformed/non-detail JSON bodies with
-         * [UNEXPECTED_RESPONSE], and keeps ordinary plain text bounded.
+         * Preserves backward compatibility with legacy servers that omit
+         * `code` or send FastAPI validation `detail` arrays, and replaces
+         * HTML or unreadable JSON bodies with [UNEXPECTED_RESPONSE].
          */
-        fun parseDetail(raw: String): String {
+        fun parseError(raw: String): ErrorBody {
             val trimmed = raw.trim()
-            if (trimmed.isEmpty()) return ""
-            if (trimmed.startsWith("{")) return parseJsonDetail(trimmed)
-            if (trimmed.startsWith("<") || trimmed.startsWith("[")) return UNEXPECTED_RESPONSE
-            return normalize(trimmed)
+            if (trimmed.isEmpty()) return ErrorBody(code = null, detail = "")
+            if (trimmed.startsWith("{")) return parseJsonError(trimmed)
+            if (trimmed.startsWith("<") || trimmed.startsWith("[")) {
+                return ErrorBody(code = null, detail = UNEXPECTED_RESPONSE)
+            }
+            return ErrorBody(code = null, detail = normalize(trimmed))
         }
 
-        private fun parseJsonDetail(raw: String): String = try {
-            val value = JSONObject(raw).opt("detail")
-            val text = (value as? String)?.let { normalize(it) }.orEmpty()
-            text.ifEmpty { UNEXPECTED_RESPONSE }
+        /**
+         * Extract a plain-text detail from a server error body.
+         *
+         * Parses FastAPI `{"code": "...", "detail": "..."}` payloads into
+         * trimmed, bounded plain text, replaces HTML or malformed/non-detail
+         * JSON bodies with [UNEXPECTED_RESPONSE], and keeps ordinary plain
+         * text bounded.
+         */
+        fun parseDetail(raw: String): String = parseError(raw).detail
+
+        private fun parseJsonError(raw: String): ErrorBody = try {
+            val json = JSONObject(raw)
+            val code = (json.opt("code") as? String)?.trim()?.ifEmpty { null }
+            val value = json.opt("detail")
+            val text = when (value) {
+                is String -> normalize(value)
+                is JSONArray -> formatValidationArray(value)
+                else -> ""
+            }
+            val detail = text.ifEmpty {
+                code?.replace('-', ' ')?.let { normalize(it) } ?: UNEXPECTED_RESPONSE
+            }
+            ErrorBody(code = code, detail = detail)
         } catch (_: JSONException) {
-            UNEXPECTED_RESPONSE
+            ErrorBody(code = null, detail = UNEXPECTED_RESPONSE)
+        }
+
+        private fun formatValidationArray(items: JSONArray): String {
+            val parts = mutableListOf<String>()
+            for (i in 0 until items.length()) {
+                val entry = items.opt(i)
+                if (entry is String && entry.isNotBlank()) {
+                    parts += entry.trim()
+                    continue
+                }
+                if (entry !is JSONObject) continue
+                val msg = (entry.opt("msg") as? String)?.trim().orEmpty()
+                if (msg.isEmpty()) continue
+                val locArray = entry.optJSONArray("loc")
+                val locParts = mutableListOf<String>()
+                if (locArray != null) {
+                    for (j in 0 until locArray.length()) {
+                        val segment = locArray.opt(j)?.toString()?.trim().orEmpty()
+                        if (segment.isNotEmpty() && segment != "body") {
+                            locParts += segment
+                        }
+                    }
+                }
+                val loc = locParts.joinToString(".")
+                parts += if (loc.isNotEmpty()) "$loc: $msg" else msg
+            }
+            return if (parts.isEmpty()) "" else normalize(parts.joinToString("; "))
         }
 
         private fun normalize(text: String): String =

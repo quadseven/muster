@@ -25,10 +25,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from muster import assets as asset_store
+from muster import errors
 
 # An order of magnitude over the largest body a legitimate caller sends. That
 # is a device check-in report at its per-field bounds, a few tens of kilobytes;
@@ -124,5 +124,11 @@ class RequestBodyLimit:
 
 
 async def _refuse(scope: Scope, receive: Receive, send: Send) -> None:
-    response = JSONResponse({"detail": _DETAIL}, status_code=413, headers=_HEADERS)
+    response = errors.error_response(
+        413,
+        _DETAIL,
+        code="payload-too-large",
+        retryable=False,
+        headers=_HEADERS,
+    )
     await response(scope, receive, send)
