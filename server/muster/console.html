@@ -704,8 +704,6 @@
   // the payload of a QR the operator is deliberately putting on their own
   // screen. It is a credential for a network and grants nothing here.
   const $ = (id) => document.getElementById(id);
-  let poll = null;
-  let devicePoll = null;
   let section = 'overview';
   let lastPendingError = '';
   let lastDevicesError = '';
@@ -826,29 +824,109 @@
     if (button) show(button.dataset.section);
   };
 
+  function isAbortError(error) {
+    return Boolean(error && error.name === 'AbortError');
+  }
+
+  function createPoller(task, intervalMs = 2000) {
+    let active = false;
+    let timer = null;
+    let controller = null;
+    let seq = 0;
+
+    function clearTimer() {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    }
+
+    function abortInFlight() {
+      if (controller) {
+        controller.abort();
+        controller = null;
+      }
+    }
+
+    function schedule() {
+      clearTimer();
+      if (!active || document.visibilityState !== 'visible') return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (!active || document.visibilityState !== 'visible') return;
+        task();
+      }, intervalMs);
+    }
+
+    function begin() {
+      clearTimer();
+      abortInFlight();
+      const currentController = new AbortController();
+      controller = currentController;
+      const id = ++seq;
+      return {
+        signal: currentController.signal,
+        isCurrent: () => active && seq === id && !currentController.signal.aborted,
+        finish: () => {
+          if (controller === currentController) controller = null;
+          if (active && seq === id) schedule();
+        },
+      };
+    }
+
+    function start() {
+      active = true;
+      if (document.visibilityState === 'visible') task();
+      else clearTimer();
+    }
+
+    function stop() {
+      active = false;
+      seq += 1;
+      clearTimer();
+      abortInFlight();
+    }
+
+    function refreshNow() {
+      if (!active) return;
+      task();
+    }
+
+    function onVisibilityChange() {
+      if (!active) return;
+      if (document.visibilityState === 'visible') {
+        if (!controller) task();
+      } else {
+        clearTimer();
+      }
+    }
+
+    return { begin, start, stop, refreshNow, onVisibilityChange };
+  }
+
+  const pendingPoller = createPoller(refresh, 2000);
+  const devicePoller = createPoller(refreshDevices, 2000);
+
+  document.addEventListener('visibilitychange', () => {
+    pendingPoller.onVisibilityChange();
+    devicePoller.onVisibilityChange();
+  });
+
   function startPolling() {
-    refresh();
-    if (poll) return;
-    poll = setInterval(() => {
-      if (document.visibilityState === 'visible') refresh();
-    }, 2000);
+    pendingPoller.start();
   }
 
   function stopPolling() {
-    if (poll) { clearInterval(poll); poll = null; }
+    pendingPoller.stop();
     lastPendingError = '';
   }
 
   function startDevicePolling() {
-    refreshDevices();
-    if (devicePoll) return;
-    devicePoll = setInterval(() => {
-      if (document.visibilityState === 'visible') refreshDevices();
-    }, 2000);
+    devicePoller.start();
   }
 
   function stopDevicePolling() {
-    if (devicePoll) { clearInterval(devicePoll); devicePoll = null; }
+    devicePoller.stop();
     lastDevicesError = '';
   }
 
@@ -1073,11 +1151,14 @@
   }
 
   async function refresh() {
+    const run = pendingPoller.begin();
     let pending;
     try {
-      const response = await api('/v1/enroll/requests');
+      const response = await api('/v1/enroll/requests', { signal: run.signal });
+      if (!run.isCurrent()) return;
       if (!response.ok) {
         const detail = await refusalDetail(response);
+        if (!run.isCurrent()) return;
         const sep = detail.endsWith('.') ? ' ' : '. ';
         reportPendingError(
           'Could not load pending requests: ' + detail + sep + 'Retrying automatically.',
@@ -1085,12 +1166,16 @@
         return;
       }
       ({ pending } = await response.json());
+      if (!run.isCurrent()) return;
     } catch (error) {
+      if (isAbortError(error) || !run.isCurrent()) return;
       if (error && error.message === 'signed out') return;
       reportPendingError(
         'Could not reach Muster to load pending requests. Check your connection; retrying automatically.',
       );
       return;
+    } finally {
+      run.finish();
     }
     lastPendingError = '';
     reconcileList($('pending'), pending, {
@@ -1102,18 +1187,28 @@
   }
 
   async function refreshDevices() {
+    const run = devicePoller.begin();
     let devices;
     try {
-      const response = await api('/v1/kith');
-      if (!response.ok) throw new Error(await refusalDetail(response));
+      const response = await api('/v1/kith', { signal: run.signal });
+      if (!run.isCurrent()) return;
+      if (!response.ok) {
+        const detail = await refusalDetail(response);
+        if (!run.isCurrent()) return;
+        throw new Error(detail);
+      }
       ({ devices } = await response.json());
+      if (!run.isCurrent()) return;
     } catch (error) {
-      if (error.message === 'signed out') return;
+      if (isAbortError(error) || !run.isCurrent()) return;
+      if (error && error.message === 'signed out') return;
       if (error.message !== lastDevicesError) {
         lastDevicesError = error.message;
         showListAlert($('devices'), error.message);
       }
       return;
+    } finally {
+      run.finish();
     }
     lastDevicesError = '';
     const newestPatch = fleetNewestPatch(devices);
@@ -1575,7 +1670,7 @@
       } else {
         clearAlert();
       }
-      refresh();
+      pendingPoller.refreshNow();
     } catch (error) {
       if (error && error.message === 'signed out') return;
       showAlert('Could not complete that vouch. Check your connection and try again.');
@@ -1708,7 +1803,7 @@
       } else {
         clearAlert();
       }
-      refreshDevices();
+      devicePoller.refreshNow();
     } catch (error) {
       if (error && error.message === 'signed out') return;
       showAlert('Could not complete that action. Check your connection and try again.');

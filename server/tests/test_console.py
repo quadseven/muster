@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import logging
 import re
+import shutil
+import subprocess
 import urllib.parse
 
 import httpx
@@ -1609,6 +1612,466 @@ def test_describe_agent_distinguishes_503_from_500_and_network_errors():
     assert "const detail = await refusalDetail(response);" in agent_fn
     assert "target.textContent = 'Unavailable: ' + detail;" in agent_fn
     assert "Check your connection and reopen Settings to retry." in agent_fn
+
+
+# ---- chained setTimeout polling and cancellation ---------------------------
+
+
+def _extract_console_script() -> str:
+    html = _console_html()
+    match = re.search(
+        r'<script\s+nonce="__CSP_NONCE__">(.*?)</script>',
+        html,
+        flags=re.S,
+    )
+    assert match is not None, "expected single nonced <script> block in console.html"
+    return match.group(1)
+
+
+def _assert_poller_uses_chained_timers(script: str) -> None:
+    poller_fn = script.split("function createPoller(", 1)[1].split(
+        "const pendingPoller =", 1
+    )[0]
+    assert "setTimeout(" in poller_fn
+    assert "clearTimeout(" in poller_fn
+    assert "new AbortController()" in poller_fn
+    assert "controller.abort()" in poller_fn
+    assert "document.visibilityState !== 'visible'" in poller_fn
+    assert "setInterval" not in poller_fn
+
+
+def _assert_poller_wiring_and_visibility(script: str) -> None:
+    start_pending = script.split("function startPolling()", 1)[1].split(
+        "function stopPolling()", 1
+    )[0]
+    start_devices = script.split("function startDevicePolling()", 1)[1].split(
+        "function stopDevicePolling()", 1
+    )[0]
+    assert "pendingPoller.start();" in start_pending
+    assert "setInterval" not in start_pending
+    assert "devicePoller.start();" in start_devices
+    assert "setInterval" not in start_devices
+
+    assert "document.addEventListener('visibilitychange'" in script
+    assert "pendingPoller.onVisibilityChange();" in script
+    assert "devicePoller.onVisibilityChange();" in script
+
+
+def _assert_refresh_and_manual_triggers_wired(script: str) -> None:
+    refresh_fn = script.split("async function refresh()", 1)[1].split(
+        "async function refreshDevices()", 1
+    )[0]
+    devices_fn = script.split("async function refreshDevices()", 1)[1].split(
+        "function fleetNewestPatch(", 1
+    )[0]
+    for fn_body, path in (
+        (refresh_fn, "'/v1/enroll/requests'"),
+        (devices_fn, "'/v1/kith'"),
+    ):
+        assert f"api({path}, {{ signal: run.signal }})" in fn_body
+        assert "isAbortError(error) || !run.isCurrent()" in fn_body
+        assert "run.finish();" in fn_body
+
+    approve_fn = script.split("$('approve').onclick = async () => {", 1)[1].split(
+        "let deviceAction = null;", 1
+    )[0]
+    device_fn = script.split("$('device-action-confirm').onclick = async () => {", 1)[
+        1
+    ].split("// ---- the provisioning QR", 1)[0]
+    assert "pendingPoller.refreshNow();" in approve_fn
+    assert "devicePoller.refreshNow();" in device_fn
+
+
+def test_console_polling_uses_chained_timers_abort_and_visibility():
+    """Overview and devices pollers use chained setTimeout + AbortController; pairingTimer keeps setInterval."""
+    script = _extract_console_script()
+    assert script.count("setInterval(") == 1, "only pairingTimer may use setInterval"
+    assert "pairingTimer = setInterval(tick, 1000);" in script
+
+    _assert_poller_uses_chained_timers(script)
+    _assert_poller_wiring_and_visibility(script)
+    _assert_refresh_and_manual_triggers_wired(script)
+
+
+_POLLING_HARNESS_JS = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const scriptSource = fs.readFileSync(0, 'utf8');
+
+class FakeNode {
+  constructor(tag, id = '') {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.hidden = false;
+    this.disabled = false;
+    this.open = false;
+    this.className = '';
+    this.textContent = '';
+    this.value = '';
+    this.dataset = {};
+    this.attrs = new Map();
+    this.children = [];
+    this.parentNode = null;
+    this.onclick = null;
+    this.listeners = new Map();
+    this.tabIndex = 0;
+  }
+  get firstElementChild() { return this.children[0] || null; }
+  get nextElementSibling() {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.children.indexOf(this);
+    return idx >= 0 && idx + 1 < this.parentNode.children.length
+      ? this.parentNode.children[idx + 1] : null;
+  }
+  get childNodes() { return this.children; }
+  setAttribute(k, v) { this.attrs.set(k, String(v)); }
+  getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+  removeAttribute(k) { this.attrs.delete(k); }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n.parentNode) n.remove();
+      n.parentNode = this;
+      this.children.push(n);
+    }
+  }
+  prepend(...nodes) {
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const n = nodes[i];
+      if (n.parentNode) n.remove();
+      n.parentNode = this;
+      this.children.unshift(n);
+    }
+  }
+  insertBefore(node, ref) {
+    if (node.parentNode) node.remove();
+    node.parentNode = this;
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx === -1) this.children.push(node);
+    else this.children.splice(idx, 0, node);
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx !== -1) this.parentNode.children.splice(idx, 1);
+    this.parentNode = null;
+  }
+  replaceChildren(...nodes) {
+    for (const c of this.children) c.parentNode = null;
+    this.children = [];
+    this.append(...nodes);
+  }
+  contains(other) {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+  closest() { return null; }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+  focus() {}
+}
+
+let now = 0;
+let nextTimerId = 1;
+const timers = new Map();
+
+function fakeSetTimeout(fn, delay) {
+  const id = nextTimerId++;
+  timers.set(id, { id, fn, at: now + Math.max(0, delay || 0) });
+  return id;
+}
+
+function fakeClearTimeout(id) {
+  timers.delete(id);
+}
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 12; i++) {
+    await Promise.resolve();
+  }
+}
+
+async function advanceBy(ms) {
+  const target = now + ms;
+  await flushMicrotasks();
+  while (true) {
+    let earliest = null;
+    for (const t of timers.values()) {
+      if (t.at <= target && (!earliest || t.at < earliest.at || (t.at === earliest.at && t.id < earliest.id))) {
+        earliest = t;
+      }
+    }
+    if (!earliest) break;
+    timers.delete(earliest.id);
+    now = earliest.at;
+    earliest.fn();
+    await flushMicrotasks();
+  }
+  now = target;
+  await flushMicrotasks();
+}
+
+const elements = new Map();
+function getEl(id) {
+  if (!elements.has(id)) elements.set(id, new FakeNode('div', id));
+  return elements.get(id);
+}
+
+const docListeners = new Map();
+const documentObj = {
+  visibilityState: 'visible',
+  activeElement: null,
+  getElementById: getEl,
+  createElement: (tag) => new FakeNode(tag),
+  querySelectorAll: () => [],
+  querySelector: () => null,
+  addEventListener(type, fn) {
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  },
+  dispatchVisibility(state) {
+    this.visibilityState = state;
+    for (const fn of docListeners.get('visibilitychange') || []) fn();
+  },
+};
+
+const stats = {
+  '/v1/enroll/requests': { inFlight: 0, maxInFlight: 0, starts: [], aborted: 0 },
+  '/v1/kith': { inFlight: 0, maxInFlight: 0, starts: [], aborted: 0 },
+};
+
+let sessionSignedIn = true;
+let pollDelayMs = 2500;
+let pendingPayload = [];
+let devicesPayload = [];
+let nextPendingStatus = 200;
+let ignoreNextAbort = false;
+let staleResolver = null;
+
+function makeResponse(status, body) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    async json() { return body; },
+  };
+}
+
+function fakeFetch(path, options = {}) {
+  if (path === '/v1/session') {
+    return Promise.resolve(makeResponse(200, {
+      signed_in: sessionSignedIn,
+      sign_in_configured: true,
+      email: 'admin@example.test',
+      subject: 'admin-sub',
+      kind: 'oidc',
+    }));
+  }
+  if (path.endsWith('/vouch') || path.endsWith('/revoke')) {
+    return Promise.resolve(makeResponse(200, { ok: true }));
+  }
+  const bucket = stats[path];
+  assert(bucket, 'unexpected fetch path: ' + path);
+  bucket.inFlight += 1;
+  if (bucket.inFlight > bucket.maxInFlight) bucket.maxInFlight = bucket.inFlight;
+  bucket.starts.push(now);
+
+  const ignoreAbort = ignoreNextAbort && path === '/v1/enroll/requests';
+  if (ignoreAbort) ignoreNextAbort = false;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (cb) => {
+      if (settled) return;
+      settled = true;
+      bucket.inFlight -= 1;
+      cb();
+    };
+    const onAbort = () => {
+      bucket.aborted += 1;
+      if (ignoreAbort) return;
+      fakeClearTimeout(tid);
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      finish(() => reject(err));
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+        return;
+      }
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const complete = (overridePayload) => {
+      if (options.signal) options.signal.removeEventListener('abort', onAbort);
+      if (path === '/v1/enroll/requests') {
+        const status = nextPendingStatus;
+        nextPendingStatus = 200;
+        const payload = overridePayload !== undefined ? overridePayload : pendingPayload;
+        finish(() => resolve(makeResponse(status, { pending: payload })));
+      } else {
+        finish(() => resolve(makeResponse(200, { devices: devicesPayload })));
+      }
+    };
+    let tid = null;
+    if (ignoreAbort) {
+      staleResolver = complete;
+    } else {
+      tid = fakeSetTimeout(() => complete(), pollDelayMs);
+    }
+  });
+}
+
+const sandbox = {
+  document: documentObj,
+  window: { location: { origin: 'https://muster.example.test', href: '' } },
+  fetch: fakeFetch,
+  AbortController,
+  setTimeout: fakeSetTimeout,
+  clearTimeout: fakeClearTimeout,
+  setInterval: () => { throw new Error('polling must not call setInterval'); },
+  clearInterval: () => {},
+  requestAnimationFrame: (fn) => fn(),
+  URL: { createObjectURL: () => 'blob:fake', revokeObjectURL: () => {} },
+  Blob,
+  Date,
+  Math,
+  Set,
+  Map,
+  Array,
+  Object,
+  Error,
+  String,
+  Boolean,
+  encodeURIComponent,
+  JSON,
+  Promise,
+};
+
+vm.runInNewContext(scriptSource, sandbox);
+
+(async () => {
+  await flushMicrotasks();
+
+  // 1. 2500ms slow responses on overview (/v1/enroll/requests) never overlap.
+  await advanceBy(10000);
+  const overviewStats = { ...stats['/v1/enroll/requests'], starts: [...stats['/v1/enroll/requests'].starts] };
+  assert.strictEqual(overviewStats.maxInFlight, 1, 'overview requests overlapped');
+  assert.deepStrictEqual(overviewStats.starts, [0, 4500, 9000], 'expected 2500ms response + 2000ms gap');
+
+  // 2. Switch to devices: aborts in-flight overview poll, runs 2500ms slow /v1/kith with maxInFlight === 1.
+  sandbox.show('devices');
+  await flushMicrotasks();
+  assert.strictEqual(stats['/v1/enroll/requests'].aborted, 1, 'switching to devices must abort in-flight overview poll');
+  assert.strictEqual(getEl('pending').children.some((c) => c.getAttribute('role') === 'alert'), false);
+  await advanceBy(10000);
+  const devicesStats = { ...stats['/v1/kith'], starts: [...stats['/v1/kith'].starts] };
+  assert.strictEqual(devicesStats.maxInFlight, 1, 'devices requests overlapped');
+  assert.deepStrictEqual(devicesStats.starts, [10000, 14500, 19000]);
+
+  // 3. Visibility pause/resume: hide while waiting for next tick, advance 10s (no polls), then show -> immediate poll.
+  await advanceBy(1500); // t=21500: previous 19000+2500 request just completed at 21500, timer armed for 23500
+  const startsBeforeHide = stats['/v1/kith'].starts.length;
+  documentObj.dispatchVisibility('hidden');
+  await advanceBy(10000);
+  assert.strictEqual(stats['/v1/kith'].starts.length, startsBeforeHide, 'polled while tab hidden');
+  documentObj.dispatchVisibility('visible');
+  await flushMicrotasks();
+  assert.strictEqual(stats['/v1/kith'].starts.length, startsBeforeHide + 1, 'did not refresh on visibilitychange');
+  assert.strictEqual(stats['/v1/kith'].maxInFlight, 1);
+
+  // 4. Post-action device refresh aborts in-flight /v1/kith poll, fetches immediately, and resets the 2000ms timer.
+  const kithStartsBeforeAction = stats['/v1/kith'].starts.length;
+  const kithAbortsBeforeAction = stats['/v1/kith'].aborted;
+  sandbox.openDeviceAction({ key_id: 'dev-1', name: 'Phone', fingerprint: 'AA:BB' }, 'revoke');
+  await getEl('device-action-confirm').onclick();
+  await flushMicrotasks();
+  assert.strictEqual(stats['/v1/kith'].aborted, kithAbortsBeforeAction + 1, 'post-action did not abort in-flight /v1/kith');
+  assert.strictEqual(stats['/v1/kith'].starts.length, kithStartsBeforeAction + 1, 'post-action did not fetch /v1/kith immediately');
+  assert.strictEqual(stats['/v1/kith'].maxInFlight, 1);
+
+  // 5. Rapid section switch (devices -> overview -> devices -> overview) aborts superseded polls without error alerts.
+  sandbox.show('overview');
+  await flushMicrotasks();
+  sandbox.show('devices');
+  await flushMicrotasks();
+  sandbox.show('overview');
+  await flushMicrotasks();
+  assert.strictEqual(getEl('devices').children.some((c) => c.getAttribute('role') === 'alert'), false);
+  assert.strictEqual(getEl('pending').children.some((c) => c.getAttribute('role') === 'alert'), false);
+
+  // 6. Post-vouch manual refresh + late out-of-order response from superseded poll cannot overwrite newer DOM.
+  assert.strictEqual(stats['/v1/enroll/requests'].maxInFlight, 1, 'overview requests overlapped before stale test');
+  pollDelayMs = 500;
+  await advanceBy(3000); // settle overview poll
+  ignoreNextAbort = true;
+  await advanceBy(2000); // start slow overview poll that ignores abort
+  assert(staleResolver !== null, 'expected stale resolver');
+  pendingPayload = [{ request_id: 'req-new', device_name: 'NewPhone', fingerprint: 'CC:DD', shape: 'typed' }];
+  sandbox.openConfirm(pendingPayload[0]);
+  await getEl('approve').onclick();
+  await advanceBy(500); // newer post-vouch refresh settles and renders req-new
+  assert.strictEqual(getEl('pending').children.length, 1);
+  assert.strictEqual(getEl('pending').children[0].dataset.key, 'req-new');
+  // Now resolve the stale superseded poll with an older payload; sequence guard must drop it.
+  staleResolver([{ request_id: 'req-stale', device_name: 'OldPhone', fingerprint: '11:22', shape: 'typed' }]);
+  await flushMicrotasks();
+  assert.strictEqual(getEl('pending').children.length, 1);
+  assert.strictEqual(getEl('pending').children[0].dataset.key, 'req-new', 'stale response overwrote newer DOM');
+
+  // 7. 401 sign-out during in-flight poll stops polling cleanly with no error alert.
+  sessionSignedIn = false;
+  nextPendingStatus = 401;
+  await advanceBy(3000);
+  const startsAfterSignout = stats['/v1/enroll/requests'].starts.length;
+  await advanceBy(10000);
+  assert.strictEqual(stats['/v1/enroll/requests'].starts.length, startsAfterSignout, 'continued polling after 401 sign-out');
+  assert.strictEqual(getEl('pending').children.some((c) => c.getAttribute('role') === 'alert'), false);
+
+  console.log(JSON.stringify({
+    ok: true,
+    overviewMaxInFlight: overviewStats.maxInFlight,
+    devicesMaxInFlight: devicesStats.maxInFlight,
+  }));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+
+
+def test_console_polling_never_overlaps_under_2500ms_slow_responses():
+    """Verify live console.html JS keeps max concurrency at 1 under 2500ms responses, visibility changes, and aborts."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed in this environment")
+    script = _extract_console_script()
+    result = subprocess.run(
+        [node, "-e", _POLLING_HARNESS_JS],
+        input=script,
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    assert result.returncode == 0, (
+        f"polling harness failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+    summary = json.loads(result.stdout.strip().splitlines()[-1])
+    assert summary["ok"] is True
+    assert summary["overviewMaxInFlight"] == 1
+    assert summary["devicesMaxInFlight"] == 1
+
 
 
 
