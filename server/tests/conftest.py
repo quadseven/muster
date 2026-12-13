@@ -179,9 +179,20 @@ class FakeProvider:
         return administrator.SignIn(**settings)
 
 
+@pytest.fixture(scope="session")
+def provider_rsa_key() -> rsa.RSAPrivateKey:
+    """One 3072-bit RSA key shared across function-scoped provider fixtures."""
+    return rsa.generate_private_key(
+        # 3072, not 2048: RSA below 3072 bits is weak by the post-quantum
+        # bar, throwaway fixtures included.
+        public_exponent=65537,
+        key_size=3072,
+    )
+
+
 @pytest.fixture()
-def provider() -> FakeProvider:
-    return FakeProvider()
+def provider(provider_rsa_key: rsa.RSAPrivateKey) -> FakeProvider:
+    return FakeProvider(key=provider_rsa_key)
 
 
 @pytest.fixture()
