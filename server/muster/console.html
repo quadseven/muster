@@ -81,6 +81,11 @@
     --stone: #6B7280;
     --panel: #FFFFFF;
 
+    /* Interactive tokens aliased strictly to Charcoal and Stone (WCAG 1.4.11 / 2.4.7). */
+    --control-border: var(--stone);
+    --control-border-hover: var(--charcoal);
+    --focus-ring: var(--charcoal);
+
     /* The type scale, as given. Satoshi is the face; the fallback is the
        system stack because the license has not been checked for serving a
        webfont from our own origin, and fetching one from anybody else's is
@@ -128,17 +133,23 @@
   nav { display: flex; gap: .25rem; margin-left: 1rem; flex: 1; flex-wrap: wrap; }
   nav button {
     font: inherit; font-size: .95rem; color: var(--stone); background: none;
-    border: 0; border-radius: .4rem; padding: .45rem .7rem; cursor: pointer;
+    border: 0; border-bottom: 2px solid transparent; border-radius: .4rem;
+    padding: .45rem .7rem; cursor: pointer;
     display: flex; align-items: center; gap: .45rem;
   }
   nav button:hover { color: var(--charcoal); background: var(--warm-white); }
-  nav button[aria-current="page"] { color: var(--charcoal); font-weight: 500; }
+  nav button[aria-current="page"] {
+    color: var(--charcoal); font-weight: 500;
+    border-bottom: 2px solid var(--charcoal); border-radius: .4rem .4rem 0 0;
+  }
   /* The one accent, on the one section you are in. */
   nav button::before {
-    content: ""; width: .4rem; height: .4rem; border-radius: 50%;
-    background: transparent;
+    content: ""; width: .55rem; height: .55rem; border-radius: 50%;
+    background: transparent; border: 1.5px solid transparent; flex: none;
   }
-  nav button[aria-current="page"]::before { background: var(--amber); }
+  nav button[aria-current="page"]::before {
+    background: var(--amber); border: 1.5px solid var(--charcoal);
+  }
   .who { display: flex; align-items: center; gap: .75rem; font-size: .9rem; }
   /* The address is who you are, not a thing to read in full; a long one used
      to push the sections onto a second line at any width. */
@@ -161,17 +172,20 @@
   .action {
     font: inherit; font-size: .95rem; font-weight: 500;
     padding: .6rem 1.1rem; border-radius: .45rem;
-    border: 1px solid var(--mist); background: var(--panel);
+    border: 1px solid var(--control-border); background: var(--panel);
     color: var(--charcoal); cursor: pointer;
     text-decoration: none; display: inline-block; line-height: 1.4;
   }
-  .action:hover { border-color: var(--stone); }
+  .action:hover { border-color: var(--control-border-hover); }
   .action.primary {
     background: var(--charcoal); border-color: var(--charcoal); color: var(--warm-white);
   }
   .action.primary:hover { opacity: .9; }
   .action:disabled, .action[aria-disabled="true"] { opacity: .45; cursor: not-allowed; }
-  .action[aria-disabled="true"]:hover { border-color: var(--mist); }
+  .action:disabled:hover, .action[aria-disabled="true"]:hover { border-color: var(--control-border); }
+  .action.primary:disabled:hover, .action.primary[aria-disabled="true"]:hover {
+    opacity: .45; border-color: var(--charcoal);
+  }
   .action.danger[aria-disabled="true"]:hover {
     background: var(--panel); color: var(--charcoal); border-color: var(--charcoal);
   }
@@ -287,10 +301,17 @@
   .field { display: block; font-size: .9rem; color: var(--stone); margin-bottom: .3rem; }
   .field-input {
     font: inherit; width: 100%; padding: .55rem .7rem;
-    border: 1px solid var(--mist); border-radius: .45rem;
+    border: 1px solid var(--control-border); border-radius: .45rem;
     background: var(--warm-white); color: var(--charcoal);
   }
-  .field-input:focus { outline: 2px solid var(--amber); outline-offset: 1px; }
+  .field-input:hover { border-color: var(--control-border-hover); }
+  .field-input:focus-visible,
+  .action:focus-visible,
+  nav button:focus-visible,
+  details summary:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
 
   /* ---- provisioning ---- */
   .steps { margin: .9rem 0 0; padding-left: 1.2rem; color: var(--stone); }
