@@ -76,7 +76,7 @@ async def validation_refusal(
 
     return error_response(
         422,
-        jsonable_encoder(strip_inputs(exc.errors())),
+        sendable(jsonable_encoder(strip_inputs(exc.errors()))),
         code="validation-error",
         retryable=False,
     )

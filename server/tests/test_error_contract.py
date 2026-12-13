@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from muster import errors, telemetry
+from muster.errors import scrub_error_text, scrub_error_value
 from muster.api import State, create_app
 from muster.ca import Authority
 from muster.enroll import Enrollment
@@ -27,17 +28,34 @@ def state():
     )
 
 
-def test_scrub_error_text_leaves_ordinary_operator_prose_unchanged():
-    """Ordinary error prose — including words like 'file:' and 'pairing code' —
-    must come back unchanged so scrubbing never mangles operator guidance."""
-    messages = [
+@pytest.mark.parametrize(
+    "message",
+    [
+        "a | b",
         "enrollment request was not found or was already collected; start a new enrollment",
         "certificate was not issued by this muster CA; enroll this device with a pairing code",
         "muster refuses a shared wifi file: it holds a passphrase",
         "no such device",
-    ]
-    for message in messages:
-        assert errors.scrub_error_text(message) == message
+    ],
+)
+def test_scrub_error_text_leaves_ordinary_operator_prose_unchanged(message):
+    """Ordinary error prose — including bare pipes, 'file:', and 'pairing code' —
+    must come back unchanged so scrubbing never mangles operator guidance."""
+    assert scrub_error_text(message) == message
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "a | b",
+        "no such device",
+        ["body", "device_name", "a | b"],
+        {"loc": ["body", "device_name"], "msg": "Field required", "type": "missing"},
+    ],
+)
+def test_scrub_error_value_leaves_ordinary_values_unchanged(value):
+    """Ordinary text, lists, and dicts without `_NEVER_LOG` keys come back unchanged."""
+    assert scrub_error_value(value) == value
 
 
 @pytest.mark.parametrize(
