@@ -418,7 +418,11 @@ def register(app: FastAPI, state: State, admin) -> None:
         return Response(
             content=svg,
             media_type="image/svg+xml",
-            headers=dict(_NO_STORE),
+            headers={
+                **_NO_STORE,
+                "Cross-Origin-Resource-Policy": "same-origin",
+                "Content-Security-Policy": "frame-ancestors 'none'",
+            },
         )
 
     @app.post("/v1/provision/qr", dependencies=[admin])

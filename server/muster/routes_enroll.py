@@ -291,8 +291,10 @@ def register(app: FastAPI, state: State, admin) -> None:
         A scanned code has to travel inside a provisioning QR to be worth
         anything - the whole point is that nothing reads it aloud - so handing
         one back as JSON would produce a 192-character string for an operator to
-        type, which is the exact opposite of both paths. /v1/provision/qr.svg is
-        where the other shape is minted, and it never returns it as text either.
+        type, which is the exact opposite of both paths. POST /v1/provision/qr
+        is where the other shape is minted, and it never returns it as text
+        either; GET /v1/provision/qr.svg is strictly read-only and returns only
+        a printable QR without a pairing code.
         """
         # CHECKED BY HAND rather than with constraints on Body: a pydantic
         # refusal quotes the input back, and a NaN or Infinity in a JSON

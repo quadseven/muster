@@ -22,7 +22,7 @@ from muster import console, telemetry
 from muster.administrator import Provider
 from muster.api import State, create_app
 from muster.ca import Authority
-from muster.enroll import Enrollment
+from muster.enroll import Enrollment, Shape
 from tests.conftest import (
     ADMIN_SUBJECT,
     AUTHORIZE_URL,
@@ -32,6 +32,7 @@ from tests.conftest import (
     STRANGER_SUBJECT,
     TOKEN_URL,
 )
+from tests.test_provisioning import _fake_apk
 
 def build_state(provider, **overrides) -> State:
     settings = {
@@ -433,6 +434,72 @@ def test_a_device_enrolling_is_not_an_administrative_action(client, caplog):
     )
 
     assert not [r for r in caplog.records if r.message == "administrative action"]
+
+
+def test_get_provision_qr_svg_is_read_only_with_embedding_headers(provider, tmp_path):
+    """GET /v1/provision/qr.svg stays read-only, sets embedding protection
+    headers, and refuses hands_free=true or role parameters."""
+    apk, _cert = _fake_apk(tmp_path / "agent.apk")
+    state = build_state(provider, agent_apk=str(apk))
+    client = TestClient(create_app(state))
+    sign_in_with(client, provider)
+
+    plain = client.get("/v1/provision/qr.svg")
+    assert plain.status_code == 200
+    assert plain.headers.get("cache-control") == "no-store"
+    assert plain.headers.get("cross-origin-resource-policy") == "same-origin"
+    assert plain.headers.get("content-security-policy") == "frame-ancestors 'none'"
+    assert state.enrollment.store.list_codes() == []
+
+    explicit = client.get("/v1/provision/qr.svg?hands_free=false")
+    assert explicit.status_code == 200
+    assert state.enrollment.store.list_codes() == []
+
+    for query in (
+        "/v1/provision/qr.svg?hands_free=true",
+        "/v1/provision/qr.svg?role=zippie",
+    ):
+        refused = client.get(query)
+        assert refused.status_code == 400, query
+        assert "POST /v1/provision/qr" in refused.json()["detail"], query
+    assert state.enrollment.store.list_codes() == []
+
+
+def test_post_provision_qr_enforces_csrf_and_audits_minted_code(
+    provider, tmp_path, caplog
+):
+    """POST /v1/provision/qr rejects cross-site and same-site fetches with 403,
+    and on same-origin mints one scanned code while logging the admin actor."""
+    apk, _cert = _fake_apk(tmp_path / "agent.apk")
+    state = build_state(provider, agent_apk=str(apk))
+    client = TestClient(create_app(state))
+    sign_in_with(client, provider)
+    caplog.set_level(logging.INFO, logger="muster")
+    caplog.clear()
+
+    for fetch_site in ("cross-site", "same-site"):
+        refused = client.post(
+            "/v1/provision/qr",
+            json={},
+            headers={"Sec-Fetch-Site": fetch_site},
+        )
+        assert refused.status_code == 403, fetch_site
+    assert state.enrollment.store.list_codes() == []
+
+    minted = client.post(
+        "/v1/provision/qr",
+        json={},
+        headers={"Sec-Fetch-Site": "same-origin"},
+    )
+    assert minted.status_code == 200
+    codes = state.enrollment.store.list_codes()
+    assert len(codes) == 1
+    assert codes[0].shape is Shape.SCANNED
+
+    recorded = [r for r in caplog.records if r.message == "administrative action"]
+    assert recorded, [r.message for r in caplog.records]
+    assert recorded[-1].fields["actor"] == ADMIN_SUBJECT
+    assert recorded[-1].fields["route"] == "/v1/provision/qr"
 
 
 # ---- the order that makes the record worth having --------------------------

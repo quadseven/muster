@@ -67,11 +67,12 @@ exposed and nobody is looking yet.
 TWO ENDPOINTS MINT PAIRING CODES, AND THEY MINT DIFFERENT ONES.
 `POST /v1/enroll/codes` returns six digits for a person to type;
 `POST /v1/provision/qr` puts 192 bits into a QR that a wiped phone reads off
-a monitor, and never returns it as text. The shapes are not interchangeable and
-the reason is a security one - see enroll.py's module docstring and CONTEXT.md.
-The short version: with nobody holding the handset there is no second copy of
-the fingerprint to compare, so the code has to be the thing that cannot be
-guessed.
+a monitor, and never returns it as text. `GET /v1/provision/qr.svg` is strictly
+read-only and returns only a printable QR without a pairing code. The shapes are
+not interchangeable and the reason is a security one - see enroll.py's module
+docstring and CONTEXT.md. The short version: with nobody holding the handset
+there is no second copy of the fingerprint to compare, so the code has to be
+the thing that cannot be guessed.
 
 WHY `request_id` IS ENOUGH FOR THE DEVICE TO POLL WITH. It is 96 bits from
 `secrets.token_urlsafe`, returned only to the presenter, and it identifies one
