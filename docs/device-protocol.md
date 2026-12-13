@@ -35,10 +35,10 @@ UA="muster-device-client/1.0"
 `muster`'s certificate authority (`server/muster/ca.py`) requires an **ECDSA
 P-256 (`SECP256R1`)** key pair and a self-signed PEM-encoded PKCS 10 CSR.
 
-- **RSA keys fail** with HTTP `422`.
-- **Ed25519 keys fail** with HTTP `422`.
+- **RSA keys fail** with HTTP `422` at enroll (scanned codes) or at vouch (typed codes).
+- **Ed25519 keys fail** with HTTP `422` at enroll (scanned codes) or at vouch (typed codes).
 - **Other elliptic curves** (such as P-384, P-521, or `secp192r1`) **fail** with
-  HTTP `422`.
+  HTTP `422` at enroll (scanned codes) or at vouch (typed codes).
 
 Generate a P-256 private key (`0600`) and CSR with `openssl`:
 
