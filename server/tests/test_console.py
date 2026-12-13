@@ -1628,12 +1628,7 @@ def _extract_console_script() -> str:
     return match.group(1)
 
 
-def test_console_polling_uses_chained_timers_abort_and_visibility():
-    """Overview and devices pollers use chained setTimeout + AbortController; pairingTimer keeps setInterval."""
-    script = _extract_console_script()
-    assert script.count("setInterval(") == 1, "only pairingTimer may use setInterval"
-    assert "pairingTimer = setInterval(tick, 1000);" in script
-
+def _assert_poller_uses_chained_timers(script: str) -> None:
     poller_fn = script.split("function createPoller(", 1)[1].split(
         "const pendingPoller =", 1
     )[0]
@@ -1644,6 +1639,8 @@ def test_console_polling_uses_chained_timers_abort_and_visibility():
     assert "document.visibilityState !== 'visible'" in poller_fn
     assert "setInterval" not in poller_fn
 
+
+def _assert_poller_wiring_and_visibility(script: str) -> None:
     start_pending = script.split("function startPolling()", 1)[1].split(
         "function stopPolling()", 1
     )[0]
@@ -1659,6 +1656,8 @@ def test_console_polling_uses_chained_timers_abort_and_visibility():
     assert "pendingPoller.onVisibilityChange();" in script
     assert "devicePoller.onVisibilityChange();" in script
 
+
+def _assert_refresh_and_manual_triggers_wired(script: str) -> None:
     refresh_fn = script.split("async function refresh()", 1)[1].split(
         "async function refreshDevices()", 1
     )[0]
@@ -1681,6 +1680,17 @@ def test_console_polling_uses_chained_timers_abort_and_visibility():
     ].split("// ---- the provisioning QR", 1)[0]
     assert "pendingPoller.refreshNow();" in approve_fn
     assert "devicePoller.refreshNow();" in device_fn
+
+
+def test_console_polling_uses_chained_timers_abort_and_visibility():
+    """Overview and devices pollers use chained setTimeout + AbortController; pairingTimer keeps setInterval."""
+    script = _extract_console_script()
+    assert script.count("setInterval(") == 1, "only pairingTimer may use setInterval"
+    assert "pairingTimer = setInterval(tick, 1000);" in script
+
+    _assert_poller_uses_chained_timers(script)
+    _assert_poller_wiring_and_visibility(script)
+    _assert_refresh_and_manual_triggers_wired(script)
 
 
 _POLLING_HARNESS_JS = r"""
