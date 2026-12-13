@@ -1104,3 +1104,218 @@ def test_reading_is_never_refused_for_its_origin(client, provider):
     sign_in_with(client, provider)
     read = client.get("/v1/enroll/requests", headers={"Sec-Fetch-Site": "cross-site"})
     assert read.status_code == 200
+
+
+# ---- non-text contrast for interactive controls (WCAG 1.4.11 / 2.4.7) -----
+
+
+def _extract_console_style() -> str:
+    html = _console_html()
+    match = re.search(
+        r'<style\s+nonce="__CSP_NONCE__">(.*?)</style>',
+        html,
+        flags=re.S,
+    )
+    assert match is not None, "expected single nonced <style> block in console.html"
+    return re.sub(r"/\*.*?\*/", "", match.group(1), flags=re.S)
+
+
+def _parse_css_rules(css: str) -> list[tuple[list[str], dict[str, str]]]:
+    """Parse top-level CSS rules into (selectors, declarations) pairs."""
+    rules: list[tuple[list[str], dict[str, str]]] = []
+    i = 0
+    n = len(css)
+    while i < n:
+        while i < n and css[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        brace = css.find("{", i)
+        if brace == -1:
+            break
+        prelude = css[i:brace].strip()
+        depth = 1
+        j = brace + 1
+        while j < n and depth > 0:
+            if css[j] == "{":
+                depth += 1
+            elif css[j] == "}":
+                depth -= 1
+            j += 1
+        body = css[brace + 1 : j - 1]
+        i = j
+        if prelude.startswith("@"):
+            continue
+        selectors = [
+            " ".join(sel.split()) for sel in prelude.split(",") if sel.strip()
+        ]
+        decls: dict[str, str] = {}
+        for part in body.split(";"):
+            if ":" not in part:
+                continue
+            prop, val = part.split(":", 1)
+            decls[prop.strip()] = " ".join(val.split())
+        rules.append((selectors, decls))
+    return rules
+
+
+def _resolve_var(value: str, tokens: dict[str, str], seen: set[str] | None = None) -> str:
+    """Resolve CSS var(--token) references recursively to a concrete value."""
+    seen = seen or set()
+    match = re.fullmatch(r"var\(\s*(--[a-zA-Z0-9-]+)\s*\)", value.strip())
+    if not match:
+        return value.strip()
+    name = match.group(1)
+    assert name not in seen, f"cyclic CSS custom property: {name}"
+    assert name in tokens, f"undefined CSS custom property: {name}"
+    return _resolve_var(tokens[name], tokens, seen | {name})
+
+
+def _extract_color(decl_value: str, tokens: dict[str, str]) -> str:
+    """Extract and resolve a hex color from a CSS color or shorthand declaration."""
+    for token in decl_value.split():
+        resolved = _resolve_var(token, tokens)
+        if re.fullmatch(r"#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}", resolved):
+            return resolved.upper()
+    raise AssertionError(f"no resolvable hex color in {decl_value!r}")
+
+
+def _relative_luminance(hex_color: str) -> float:
+    h = hex_color.lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    channels = []
+    for idx in (0, 2, 4):
+        srgb = int(h[idx : idx + 2], 16) / 255.0
+        if srgb <= 0.04045:
+            channels.append(srgb / 12.92)
+        else:
+            channels.append(((srgb + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def _contrast_ratio(color_a: str, color_b: str) -> float:
+    l1 = _relative_luminance(color_a)
+    l2 = _relative_luminance(color_b)
+    lighter, darker = max(l1, l2), min(l1, l2)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def _declarations_for(
+    rules: list[tuple[list[str], dict[str, str]]], selector: str
+) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    for selectors, decls in rules:
+        if selector in selectors:
+            merged.update(decls)
+    return merged
+
+
+def test_interactive_tokens_alias_brand_palette_without_new_hex_colors():
+    """Semantic interactive tokens in :root must alias existing Charcoal/Stone brand tokens."""
+    css = _extract_console_style()
+    rules = _parse_css_rules(css)
+    root = _declarations_for(rules, ":root")
+
+    brand_hexes = {
+        "--charcoal": "#1D1F23",
+        "--amber": "#FFB703",
+        "--warm-white": "#FAF7F2",
+        "--mist": "#E9ECEF",
+        "--stone": "#6B7280",
+        "--panel": "#FFFFFF",
+    }
+    for name, expected_hex in brand_hexes.items():
+        assert root.get(name, "").upper() == expected_hex
+
+    # Zero new hex colors in :root: every hex value declared in :root belongs to brand_hexes.
+    hex_tokens = {
+        k: v.upper()
+        for k, v in root.items()
+        if k.startswith("--") and re.fullmatch(r"#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}", v)
+    }
+    assert hex_tokens == brand_hexes
+
+    assert root.get("--control-border") == "var(--stone)"
+    assert root.get("--control-border-hover") == "var(--charcoal)"
+    assert root.get("--focus-ring") == "var(--charcoal)"
+
+
+def test_interactive_controls_meet_wcag_non_text_contrast():
+    """All interactive control borders, hover borders, focus rings, and active nav
+    indicators must achieve at least 3.0:1 W3C relative luminance contrast."""
+    css = _extract_console_style()
+    rules = _parse_css_rules(css)
+    tokens = {
+        k: v for k, v in _declarations_for(rules, ":root").items() if k.startswith("--")
+    }
+
+    panel_bg = _resolve_var("var(--panel)", tokens).upper()
+    warm_bg = _resolve_var("var(--warm-white)", tokens).upper()
+    amber = _resolve_var("var(--amber)", tokens).upper()
+
+    # 1. Form inputs (.field-input) and hover state
+    field_input = _declarations_for(rules, ".field-input")
+    field_border = _extract_color(field_input.get("border", ""), tokens)
+    assert _contrast_ratio(field_border, panel_bg) >= 3.0
+    assert _contrast_ratio(field_border, warm_bg) >= 3.0
+
+    field_hover = _declarations_for(rules, ".field-input:hover")
+    field_hover_border = _extract_color(
+        field_hover.get("border-color", field_hover.get("border", "")), tokens
+    )
+    assert _contrast_ratio(field_hover_border, panel_bg) >= 3.0
+    assert _contrast_ratio(field_hover_border, warm_bg) >= 3.0
+
+    # 2. Secondary action buttons (.action) and hover state
+    action = _declarations_for(rules, ".action")
+    action_border = _extract_color(action.get("border", ""), tokens)
+    assert _contrast_ratio(action_border, panel_bg) >= 3.0
+    assert _contrast_ratio(action_border, warm_bg) >= 3.0
+
+    action_hover = _declarations_for(rules, ".action:hover")
+    action_hover_border = _extract_color(
+        action_hover.get("border-color", action_hover.get("border", "")), tokens
+    )
+    assert _contrast_ratio(action_hover_border, panel_bg) >= 3.0
+    assert _contrast_ratio(action_hover_border, warm_bg) >= 3.0
+
+    # Disabled aria-disabled actions must not darken to hover border or revert to --mist.
+    action_disabled_hover = _declarations_for(rules, '.action[aria-disabled="true"]:hover')
+    assert action_disabled_hover.get("border-color") == "var(--control-border)"
+
+    # 3. Shared :focus-visible outline across all interactive controls (no low-contrast :focus)
+    assert not _declarations_for(rules, ".field-input:focus"), (
+        "legacy .field-input:focus rule should be replaced by shared :focus-visible"
+    )
+    for selector in (
+        ".field-input:focus-visible",
+        ".action:focus-visible",
+        "nav button:focus-visible",
+        "details summary:focus-visible",
+    ):
+        decls = _declarations_for(rules, selector)
+        outline = decls.get("outline", "")
+        assert "2px" in outline, f"{selector} must declare a 2px outline"
+        ring_color = _extract_color(outline, tokens)
+        assert _contrast_ratio(ring_color, panel_bg) >= 3.0
+        assert _contrast_ratio(ring_color, warm_bg) >= 3.0
+        assert decls.get("outline-offset") == "2px", (
+            f"{selector} must declare outline-offset: 2px"
+        )
+
+    # 4. Active navigation indicator: 1.5px high-contrast ring on amber dot + 2px bottom bar
+    active_nav = _declarations_for(rules, 'nav button[aria-current="page"]')
+    bottom_bar = active_nav.get("border-bottom", "")
+    assert "2px" in bottom_bar, "active nav tab must carry a 2px bottom indicator bar"
+    bar_color = _extract_color(bottom_bar, tokens)
+    assert _contrast_ratio(bar_color, panel_bg) >= 3.0
+
+    active_dot = _declarations_for(rules, 'nav button[aria-current="page"]::before')
+    assert _extract_color(active_dot.get("background", ""), tokens) == amber
+    dot_border = active_dot.get("border", "")
+    assert "1.5px" in dot_border, "active nav dot must carry a 1.5px ring"
+    dot_ring_color = _extract_color(dot_border, tokens)
+    assert _contrast_ratio(dot_ring_color, amber) >= 3.0
+    assert _contrast_ratio(dot_ring_color, panel_bg) >= 3.0
+
