@@ -1,6 +1,7 @@
 package app.muster.agent
 
 import java.io.StringWriter
+import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.PublicKey
 import java.security.Signature
@@ -99,6 +100,28 @@ object CertificateRequest {
     fun toPem(csr: PKCS10CertificationRequest): String {
         val out = StringWriter()
         PemWriter(out).use { it.writeObject(PemObject("CERTIFICATE REQUEST", csr.encoded)) }
+        return out.toString()
+    }
+
+    private const val HEX = "0123456789ABCDEF"
+
+    /**
+     * SHA-256 of the X.509 SubjectPublicKeyInfo DER bytes, formatted as four
+     * space-separated uppercase 4-character hex groups (`XXXX XXXX XXXX XXXX`).
+     *
+     * Matches `server/muster/enroll.py:fingerprint` over `_spki_der` so the
+     * handset can compute and display its own key fingerprint independently of
+     * the server response.
+     */
+    fun fingerprint(publicKey: PublicKey): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(publicKey.encoded)
+        val out = StringBuilder(19)
+        for (i in 0 until 8) {
+            if (i > 0 && i % 2 == 0) out.append(' ')
+            val b = digest[i].toInt() and 0xFF
+            out.append(HEX[b ushr 4])
+            out.append(HEX[b and 0x0F])
+        }
         return out.toString()
     }
 }
