@@ -55,14 +55,16 @@ each with the failure behind it: [DECISIONS.md](DECISIONS.md).
 
 For a complete local walkthrough (generating a local CA, configuring `.env`,
 signing in, and enrolling a device), see
-[docs/quickstart.md](docs/quickstart.md). When running on plain HTTP
+[docs/quickstart.md](docs/quickstart.md). When running locally on plain HTTP
 (`http://127.0.0.1:8000`) without TLS termination, set
-`MUSTER_COOKIE_SECURE=false` so browser sign-in cookies work.
+`MUSTER_COOKIE_SECURE=false` in `.env` so browser sign-in cookies work (leave
+it `true` behind HTTPS in production).
 
-From `server/`, with the settings below set:
+From `server/`, with `.env` configured (or the settings below exported in the
+environment):
 
 ```sh
-uv run --python 3.12 uvicorn --factory muster.api:app_from_env --port 8000
+uv run --env-file ../.env --python 3.12 uvicorn --factory muster.api:app_from_env --port 8000
 ```
 
 It refuses to start and names what is missing.
