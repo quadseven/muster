@@ -8,6 +8,7 @@ here is ordinary certificate hygiene.
 from __future__ import annotations
 
 import datetime as dt
+import stat
 
 import pytest
 from cryptography import x509
@@ -249,3 +250,48 @@ def test_a_sub_p256_curve_is_refused(ca, curve):
 
     with pytest.raises(Untrusted, match="P-256"):
         _issued(ca, csr_der)
+
+
+def test_write_pem_files_creates_loadable_ca_with_expected_permissions(ca, tmp_path):
+    """`write_pem_files` writes owner-only key.pem and readable cert.pem that
+    `Authority.load` accepts and can issue device certificates from."""
+    out_dir = tmp_path / "nested" / "ca"
+    key_path, cert_path = ca.write_pem_files(out_dir)
+
+    assert key_path == out_dir / "key.pem"
+    assert cert_path == out_dir / "cert.pem"
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(cert_path.stat().st_mode) == 0o644
+
+    loaded = Authority.load(key_path, cert_path)
+    csr_der, _ = _csr()
+    identity = loaded.issue(csr_der, "pixel-9")
+    device_cert = x509.load_pem_x509_certificate(identity.certificate_pem)
+    device_cert.verify_directly_issued_by(loaded.certificate_chain[0])
+
+
+@pytest.mark.parametrize(
+    "existing_names",
+    [("key.pem",), ("cert.pem",), ("key.pem", "cert.pem")],
+)
+def test_write_pem_files_refuses_to_clobber_existing_files(ca, tmp_path, existing_names):
+    """Refusing before writing either file keeps existing CA files intact and
+    avoids creating a partial sibling file."""
+    out_dir = tmp_path / "ca"
+    out_dir.mkdir()
+    sentinels = {}
+    for name in existing_names:
+        path = out_dir / name
+        content = f"sentinel-{name}".encode()
+        path.write_bytes(content)
+        sentinels[name] = content
+
+    with pytest.raises(FileExistsError):
+        ca.write_pem_files(out_dir)
+
+    for name in ("key.pem", "cert.pem"):
+        path = out_dir / name
+        if name in sentinels:
+            assert path.read_bytes() == sentinels[name]
+        else:
+            assert not path.exists()

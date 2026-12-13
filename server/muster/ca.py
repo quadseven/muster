@@ -22,6 +22,7 @@ so certificate lifetimes stay deliberately shorter than a year.
 from __future__ import annotations
 
 import datetime as dt
+import os
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -67,6 +68,21 @@ MIN_RENEWAL_RUNWAY = dt.timedelta(days=14)
 # on http because the issuer signs it.
 DEFAULT_CRL_URL = "http://crl.muster.example/"
 DEFAULT_OCSP_URL = "http://ocsp.muster.example/"
+
+
+def _write_exclusive(path: Path, data: bytes, mode: int) -> None:
+    """Create `path` exclusively with exact `mode`, refusing symlinks and overwrites."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, mode)
+    try:
+        os.fchmod(fd, mode)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
 
 
 class Untrusted(Exception):
@@ -227,6 +243,39 @@ class Authority:
             certificate.public_bytes(serialization.Encoding.PEM)
             for certificate in self._certificate_chain
         )
+
+    def write_pem_files(self, out_dir: Path) -> tuple[Path, Path]:
+        """Write `key.pem` (0600) and `cert.pem` (0644) exclusively to `out_dir`.
+
+        Refuses to overwrite if either file already exists, because replacing a
+        live CA orphans every enrolled device.
+        """
+        target_dir = Path(out_dir)
+        if target_dir.exists() and not target_dir.is_dir():
+            raise NotADirectoryError(f"{target_dir} exists and is not a directory")
+
+        key_path = target_dir / "key.pem"
+        cert_path = target_dir / "cert.pem"
+        existing = [path for path in (key_path, cert_path) if os.path.lexists(path)]
+        if existing:
+            names = ", ".join(str(path) for path in existing)
+            raise FileExistsError(
+                f"refusing to overwrite existing CA file(s): {names}"
+            )
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        key_pem = self._key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        _write_exclusive(key_path, key_pem, 0o600)
+        try:
+            _write_exclusive(cert_path, self.certificate_pem, 0o644)
+        except BaseException:
+            key_path.unlink(missing_ok=True)
+            raise
+        return key_path, cert_path
 
     def crl(
         self,
