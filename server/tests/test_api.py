@@ -23,7 +23,7 @@ import pytest
 from cryptography import x509
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509 import ocsp
 from cryptography.x509.oid import NameOID
 from fastapi.testclient import TestClient
@@ -732,6 +732,64 @@ def test_malformed_pem_csr_on_enrollment_returns_safe_400(state):
     assert "https://" not in detail
     assert "cryptography" not in detail.lower()
     assert "MalformedFraming" not in detail
+
+
+def _tampered_p256_csr_pem() -> str:
+    """A P-256 CSR with a flipped signature byte."""
+    csr_pem, _ = _csr_pem()
+    der = bytearray(
+        x509.load_pem_x509_csr(csr_pem.encode()).public_bytes(serialization.Encoding.DER)
+    )
+    der[-1] ^= 0xFF
+    body = base64.encodebytes(bytes(der)).decode()
+    return f"-----BEGIN CERTIFICATE REQUEST-----\n{body}-----END CERTIFICATE REQUEST-----\n"
+
+
+def _rsa_csr_pem() -> str:
+    """A self-signed 3072-bit RSA CSR."""
+    rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+    csr = (
+        x509.CertificateSigningRequestBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "wrong-key")]))
+        .sign(rsa_key, hashes.SHA256())
+    )
+    return csr.public_bytes(serialization.Encoding.PEM).decode()
+
+
+def _non_p256_ec_csr_pem() -> str:
+    """A self-signed EC CSR on a non-P-256 curve."""
+    ec_key = ec.generate_private_key(ec.SECP384R1())
+    csr = (
+        x509.CertificateSigningRequestBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "wrong-curve")]))
+        .sign(ec_key, hashes.SHA256())
+    )
+    return csr.public_bytes(serialization.Encoding.PEM).decode()
+
+
+@pytest.mark.parametrize(
+    "bad_csr_factory",
+    [_tampered_p256_csr_pem, _rsa_csr_pem, _non_p256_ec_csr_pem],
+    ids=["tampered-p256", "rsa", "secp384r1"],
+)
+def test_invalid_csr_is_422_and_does_not_spend_typed_code(client, bad_csr_factory):
+    """An invalid CSR is rejected with 422 before the pairing code is claimed."""
+    code = client.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
+    rejected = client.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": bad_csr_factory(), "device_name": "pixel"},
+    )
+    assert rejected.status_code == 422
+    assert client.get("/v1/enroll/requests", cookies=ADMIN).json()["pending"] == []
+
+    valid_csr, _ = _csr_pem()
+    retried = client.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": valid_csr, "device_name": "pixel"},
+    )
+    assert retried.status_code == 202
+    pending = client.get("/v1/enroll/requests", cookies=ADMIN).json()["pending"]
+    assert len(pending) == 1
 
 
 def test_invalid_base64_signature_on_verify_returns_safe_uncached_400(state):
@@ -2750,6 +2808,32 @@ def test_an_unsignable_csr_on_the_qr_path_fails_the_presentation(state, tmp_path
     assert presented.status_code == 422
     # And nothing was left behind for a human to find.
     assert client.get("/v1/enroll/requests", cookies=ADMIN).json()["pending"] == []
+
+
+def test_tampered_csr_is_422_and_does_not_spend_scanned_code(state, tmp_path):
+    """A tampered P-256 CSR on a scanned code returns 422 and preserves the code."""
+    client, _apk = _published(state, tmp_path)
+    client.post("/v1/provision/qr", json={}, cookies=ADMIN)
+    code = _minted(state).code
+
+    rejected = client.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": _tampered_p256_csr_pem(), "device_name": "pixel-6a"},
+    )
+    assert rejected.status_code == 422
+    assert client.get("/v1/enroll/requests", cookies=ADMIN).json()["pending"] == []
+
+    valid_csr, _ = _csr_pem()
+    retried = client.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": valid_csr, "device_name": "pixel-6a"},
+    )
+    assert retried.status_code == 202
+    identity = client.get(
+        f"/v1/enroll/requests/{retried.json()['request_id']}/identity"
+    )
+    assert identity.status_code == 200
+    assert "BEGIN CERTIFICATE" in identity.json()["certificate_pem"]
 
 
 def test_a_scanned_qr_does_not_burn_a_typed_codes_budget_or_the_reverse(

@@ -28,7 +28,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509 import ocsp
@@ -87,6 +87,44 @@ def _write_exclusive(path: Path, data: bytes, mode: int) -> None:
 
 class Untrusted(Exception):
     """The request cannot be turned into an identity."""
+
+
+def validate_csr(csr: x509.CertificateSigningRequest) -> ec.EllipticCurvePublicKey:
+    """Verify a parsed CSR's self-signature and P-256 EC public key."""
+    # A CSR is self-signed by the key it carries. If that signature does not
+    # verify, the sender does not hold the private key for the public key
+    # they are asking us to certify - which is the entire claim being made.
+    try:
+        signature_valid = csr.is_signature_valid
+    except (UnsupportedAlgorithm, ValueError) as exc:
+        raise Untrusted(
+            "the CSR's self-signature uses an unsupported or malformed algorithm"
+        ) from exc
+    if not signature_valid:
+        raise Untrusted(
+            "the CSR's self-signature does not verify: the sender does not "
+            "hold the key they are asking to have certified"
+        )
+
+    public_key = csr.public_key()
+    if not isinstance(public_key, ec.EllipticCurvePublicKey):
+        raise Untrusted(
+            f"expected an EC key, got {type(public_key).__name__}. Devices "
+            "generate P-256; anything else did not come from our agent."
+        )
+    # THE CURVE, NOT JUST THE TYPE. The message above has always said
+    # "Devices generate P-256", but the check above only asked whether the
+    # key was EC at all - so a CSR on secp192r1 was certified clean, and a
+    # ~96-bit key carried a full device identity signed by this CA. Every
+    # EC curve passes an isinstance test; only this line makes the sentence
+    # above true.
+    if not isinstance(public_key.curve, ec.SECP256R1):
+        raise Untrusted(
+            f"expected a P-256 key, got {public_key.curve.name} "
+            f"({public_key.key_size}-bit). Devices generate P-256; anything "
+            "else did not come from our agent."
+        )
+    return public_key
 
 
 @dataclass
@@ -403,33 +441,7 @@ class Authority:
                 "certificate signing request"
             ) from exc
 
-        # A CSR is self-signed by the key it carries. If that signature does not
-        # verify, the sender does not hold the private key for the public key
-        # they are asking us to certify - which is the entire claim being made.
-        if not csr.is_signature_valid:
-            raise Untrusted(
-                "the CSR's self-signature does not verify: the sender does not "
-                "hold the key they are asking to have certified"
-            )
-
-        public_key = csr.public_key()
-        if not isinstance(public_key, ec.EllipticCurvePublicKey):
-            raise Untrusted(
-                f"expected an EC key, got {type(public_key).__name__}. Devices "
-                "generate P-256; anything else did not come from our agent."
-            )
-        # THE CURVE, NOT JUST THE TYPE. The message above has always said
-        # "Devices generate P-256", but the check above only asked whether the
-        # key was EC at all - so a CSR on secp192r1 was certified clean, and a
-        # ~96-bit key carried a full device identity signed by this CA. Every
-        # EC curve passes an isinstance test; only this line makes the sentence
-        # above true.
-        if not isinstance(public_key.curve, ec.SECP256R1):
-            raise Untrusted(
-                f"expected a P-256 key, got {public_key.curve.name} "
-                f"({public_key.key_size}-bit). Devices generate P-256; anything "
-                "else did not come from our agent."
-            )
+        public_key = validate_csr(csr)
 
         now = self._clock()
         not_before = now - BACKDATE

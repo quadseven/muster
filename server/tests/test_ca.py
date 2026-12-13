@@ -12,6 +12,7 @@ import stat
 
 import pytest
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
@@ -22,6 +23,7 @@ from muster.ca import (
     MIN_RENEWAL_RUNWAY,
     Authority,
     Untrusted,
+    validate_csr,
 )
 
 
@@ -295,3 +297,23 @@ def test_write_pem_files_refuses_to_clobber_existing_files(ca, tmp_path, existin
             assert path.read_bytes() == sentinels[name]
         else:
             assert not path.exists()
+
+
+class _FailingSignatureCSR:
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    @property
+    def is_signature_valid(self) -> bool:
+        raise self._exc
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [UnsupportedAlgorithm("exotic oid"), ValueError("malformed signature")],
+    ids=["unsupported-algorithm", "value-error"],
+)
+def test_validate_csr_converts_signature_verification_errors_to_untrusted(exc):
+    """Exotic or malformed signature OIDs map to Untrusted rather than 500."""
+    with pytest.raises(Untrusted, match="unsupported or malformed"):
+        validate_csr(_FailingSignatureCSR(exc))
