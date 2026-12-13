@@ -767,6 +767,8 @@ def test_provision_server_url_failure_includes_next_step_guidance(
     assert rc == 3
     err = capsys.readouterr().err
     assert "the server URL did not land:" in err
-    assert "POST /v1/device/config" in err
+    assert "Next:" in err
+    assert "adb devices" in err
+    assert "debuggable agent build" in err
     assert "enrollment screen" in err
 
