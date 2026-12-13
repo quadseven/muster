@@ -145,6 +145,32 @@ def test_a_providers_error_is_shown_escaped_exactly_once(client, provider):
     assert "<b>access_denied</b>" not in landed.text
     assert "&lt;b&gt;access_denied&lt;/b&gt; &amp; more" in landed.text
     assert "&amp;lt;" not in landed.text, "escaped twice"
+    assert "MUSTER_BASE_URL" in landed.text
+    assert "retry sign-in" in landed.text
+
+
+def test_callback_refusal_page_scrubs_provider_transport_errors(provider):
+    def refuse(request):
+        raise httpx.ConnectError("internal-idp.invalid:8443 connection refused")
+
+    state = build_state(
+        provider,
+        sign_in=provider.sign_in(transport=httpx.MockTransport(refuse)),
+    )
+    client = TestClient(create_app(state))
+    started = client.get("/auth/signin", follow_redirects=False)
+    code, flow = provider.redeem(started.headers["location"])
+
+    landed = client.get(
+        f"/auth/callback?code={code}&state={urllib.parse.quote(flow)}",
+        follow_redirects=False,
+    )
+
+    assert landed.status_code == 403
+    assert "internal-idp.invalid" not in landed.text
+    assert "connection refused" not in landed.text
+    assert "MUSTER_OIDC_TOKEN_URL" in landed.text
+    assert "retry" in landed.text.lower()
 
 
 def test_a_callback_in_a_browser_that_did_not_start_it_is_refused(client, provider):
@@ -238,6 +264,7 @@ def test_somebody_else_in_the_estate_is_told_why_they_cannot_come_in(
 
     assert refused.status_code == 403
     assert STRANGER_SUBJECT in refused.text
+    assert "MUSTER_ADMIN_SUBJECTS" in refused.text
     assert "Back to Muster" in refused.text
     assert client.get("/v1/session").json()["signed_in"] is False
 
@@ -1062,6 +1089,9 @@ def test_a_sibling_site_cannot_mint_a_code_with_the_operators_cookie(client, pro
         )
         assert refused.status_code == 403, site
         assert "another origin" in refused.text
+        detail = refused.json()["detail"]
+        assert "MUSTER_BASE_URL" in detail
+        assert "configured origin" in detail
 
 
 def test_the_consoles_own_page_still_mints_a_code(client, provider):

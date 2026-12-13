@@ -582,9 +582,13 @@ class SignIn:
                     RENEWAL_MEMORY_S,
                 )
             except Exception as exc:  # noqa: BLE001 - any store outage is retryable
+                telemetry.log.warning(
+                    "claiming shared renewal lease failed (%s)",
+                    type(exc).__name__,
+                )
                 raise Refused(
                     Outcome.PROVIDER_UNREACHABLE,
-                    f"the shared renewal store is unreachable: {exc}",
+                    "the shared renewal store is unreachable; retry shortly",
                 ) from exc
 
             if status == "cached" and sealed:
@@ -674,7 +678,15 @@ class SignIn:
             # Exception - so a configured URL that httpx cannot parse would
             # otherwise escape this middleware as a 500 on every request that
             # carries a cookie, with no reason attached anywhere.
-            raise Refused(Outcome.PROVIDER_UNREACHABLE, str(exc)) from exc
+            telemetry.log.warning(
+                "OIDC token endpoint request failed (%s)",
+                type(exc).__name__,
+            )
+            raise Refused(
+                Outcome.PROVIDER_UNREACHABLE,
+                "could not reach the identity provider token endpoint; check "
+                "MUSTER_OIDC_TOKEN_URL and retry",
+            ) from exc
         if response.status_code != 200:
             # The body can carry an authorization code and, on some providers,
             # the client secret echoed back in an error description. Only the
@@ -686,9 +698,12 @@ class SignIn:
                 body = None
             if isinstance(body, dict):
                 error = str(body.get("error", ""))
+            detail = f"{response.status_code} {error}".strip()
             raise Refused(
                 Outcome.PROVIDER_REFUSED,
-                f"the identity provider refused the exchange: {response.status_code} {error}".strip(),
+                f"the identity provider refused the exchange: {detail}; check "
+                "MUSTER_OIDC_CLIENT_ID, MUSTER_OIDC_CLIENT_SECRET, and the "
+                "callback URL, or retry sign-in",
             )
         try:
             return response.json()
@@ -736,7 +751,8 @@ class SignIn:
             raise Refused(
                 Outcome.NOT_AN_ADMINISTRATOR,
                 f"this account is not an administrator of this muster (subject "
-                f"{administrator.subject})",
+                f"{administrator.subject}); add this subject to "
+                f"MUSTER_ADMIN_SUBJECTS and restart muster",
             )
 
     async def _verify(self, token: str) -> tuple[Administrator, dict]:
@@ -744,7 +760,10 @@ class SignIn:
         try:
             header = jwt.get_unverified_header(token)
         except jwt.PyJWTError as exc:
-            raise Refused(Outcome.MALFORMED, f"unreadable token header: {exc}") from exc
+            raise Refused(
+                Outcome.MALFORMED,
+                "the session token header could not be read; sign in again",
+            ) from exc
         kid = header.get("kid")
         if not kid:
             raise Refused(Outcome.MALFORMED, "the token names no signing key")
@@ -783,13 +802,26 @@ class SignIn:
             # a remedy that is not "sign in again": the caller can renew.
             raise Refused(Outcome.EXPIRED, "the session token has expired") from exc
         except jwt.InvalidAudienceError as exc:
-            raise Refused(Outcome.WRONG_AUDIENCE, str(exc)) from exc
+            raise Refused(
+                Outcome.WRONG_AUDIENCE,
+                "the token audience does not match MUSTER_OIDC_CLIENT_ID",
+            ) from exc
         except jwt.InvalidIssuerError as exc:
-            raise Refused(Outcome.WRONG_ISSUER, str(exc)) from exc
+            raise Refused(
+                Outcome.WRONG_ISSUER,
+                "the token issuer does not match MUSTER_OIDC_ISSUER",
+            ) from exc
         except jwt.InvalidSignatureError as exc:
-            raise Refused(Outcome.BAD_SIGNATURE, str(exc)) from exc
+            raise Refused(
+                Outcome.BAD_SIGNATURE,
+                "the token signature could not be verified; check "
+                "MUSTER_OIDC_JWKS_URL and sign in again",
+            ) from exc
         except jwt.PyJWTError as exc:
-            raise Refused(Outcome.MALFORMED, str(exc)) from exc
+            raise Refused(
+                Outcome.MALFORMED,
+                "the session token is invalid; sign in again",
+            ) from exc
 
         # Providers that stamp what a token is FOR say so here. An access token
         # is not a session: it is addressed to a resource server, and accepting
@@ -839,7 +871,15 @@ class SignIn:
         try:
             return RSAAlgorithm.from_jwk(key)
         except Exception as exc:  # noqa: BLE001 - any malformed JWK lands here
-            raise Refused(Outcome.MALFORMED, f"unusable signing key: {exc}") from exc
+            telemetry.log.warning(
+                "parsing OIDC signing key failed (%s)",
+                type(exc).__name__,
+            )
+            raise Refused(
+                Outcome.MALFORMED,
+                "the provider published an unusable signing key; check "
+                "MUSTER_OIDC_JWKS_URL",
+            ) from exc
 
     def _may_refetch(self) -> bool:
         return self.clock() - self._keys_fetched_at >= JWKS_REFETCH_INTERVAL_S
@@ -860,7 +900,15 @@ class SignIn:
                 response.raise_for_status()
                 document = response.json()
         except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
-            raise Refused(Outcome.PROVIDER_UNREACHABLE, str(exc)) from exc
+            telemetry.log.warning(
+                "OIDC JWKS fetch failed (%s)",
+                type(exc).__name__,
+            )
+            raise Refused(
+                Outcome.PROVIDER_UNREACHABLE,
+                "could not fetch signing keys from the identity provider; check "
+                "MUSTER_OIDC_JWKS_URL and retry",
+            ) from exc
         finally:
             self._keys_fetched_at = self.clock()
         # A JWKS document is an object with a `keys` list of objects. One that
