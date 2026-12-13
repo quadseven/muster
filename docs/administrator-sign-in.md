@@ -113,19 +113,23 @@ certificates for every device in the estate.
 **3. The subjects allowed to administer muster.** The pool is shared with the
 estate's other services, so *having an account there* is not *may vouch for
 devices*. `MUSTER_ADMIN_SUBJECTS` is the allowlist, and muster refuses to start
-with a provider configured and the list empty.
+with the list empty.
 
 It allows by the token's `sub` claim and never by email. An email address can be
-changed, released and registered by somebody else; a subject cannot. To find
-yours, sign in once - the refusal page names the exact subject it did not
-recognize, which is the string to put in the list.
+changed, released and registered by somebody else; a subject cannot. If you do
+not know your `sub` yet, set a temporary placeholder in `MUSTER_ADMIN_SUBJECTS`
+(for example `YOUR_SUBJECT_CLAIM_HERE`) so the server can start, then sign in
+once: `_require_administrator` refuses the unrecognized account and prints the
+exact `sub` claim on the refusal page. Replace the placeholder with that string
+and restart the server.
 
 **4. The environment.** In the cluster these arrive as a secret named
-`muster-sign-in`, which the Deployment manifest (in the operator's private ops
-repository - until 2026-09-02 this sentence pointed at `deploy/oke/muster.yaml`,
-a path that has never existed in this repository) reads as **optional**:
-until it exists the pod comes up token-only rather than crash-looping, and
-creating it plus a restart is the whole cutover.
+`muster-sign-in` (referenced by the Deployment manifest in the operator's
+private ops repository - until 2026-09-02 this sentence pointed at
+`deploy/oke/muster.yaml`, a path that has never existed in this repository).
+OIDC configuration is **required**: `app_from_env` refuses to start without
+these settings, and pods will not start until `muster-sign-in` exists with all
+required variables populated.
 
     MUSTER_OIDC_ISSUER            what the token's `iss` claim must equal
     MUSTER_OIDC_JWKS_URL          where the signing keys are published

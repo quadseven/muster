@@ -16,6 +16,9 @@ from pathlib import Path
 import pytest
 
 README = Path(__file__).resolve().parents[2] / "README.md"
+ADMIN_SIGN_IN_DOC = (
+    Path(__file__).resolve().parents[2] / "docs" / "administrator-sign-in.md"
+)
 
 REQUIRED = [
     "What it does",
@@ -113,3 +116,14 @@ def test_contributing_says_pull_request_and_points_to_agents_md():
 def test_kept_fact(fact):
     # Compare with line wrapping folded away, so rewrapping is not a loss.
     assert fact in " ".join(_text().split()), f"README dropped: {fact}"
+
+
+def test_run_and_test_locally_documents_env_file_and_cookie_secure():
+    body = _sections(_text()).get("Run and test locally", "")
+    assert "--env-file" in body
+    assert "MUSTER_COOKIE_SECURE=false" in body
+
+
+def test_administrator_sign_in_doc_does_not_claim_token_only_fallback():
+    text = ADMIN_SIGN_IN_DOC.read_text(encoding="utf-8")
+    assert "token-only" not in text.lower()
