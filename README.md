@@ -173,7 +173,7 @@ A merge deploys nothing today, to the server or to the site.
   non-Android client caveats.
 - [docs/state-of-play.md](docs/state-of-play.md): dated live state.
 - [docs/what-is-deployed.md](docs/what-is-deployed.md): how to recreate the
-  deployment. Parts are stale.
+  deployment.
 - [docs/provisioning-a-pixel.md](docs/provisioning-a-pixel.md),
   [docs/signing-ceremony.md](docs/signing-ceremony.md).
 - [Company-owned Android enrollment and recovery](docs/company-owned-android.md).
