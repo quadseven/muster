@@ -1039,6 +1039,10 @@ class PostgresRecords:
         self._timeout_s = timeout_s
         self._max_challenges = max_challenges
         self._connection = None
+        # Serialize all access to the single shared connection across callers
+        # (Kith, Enrollment, Proofs, ShortRenewals, SignIn). Lock ordering is
+        # always Kith._lock -> PostgresRecords._lock, never the reverse.
+        self._lock = threading.RLock()
 
     def describe(self) -> str:
         return "postgres"
@@ -1085,34 +1089,35 @@ class PostgresRecords:
     # ---- connection ------------------------------------------------------
 
     def _open(self):
-        if self._connection is not None:
-            return self._connection
-        try:
-            connection = self._connect(self._dsn, self._timeout_s)
-        except Exception as exc:  # noqa: BLE001 - anything here means no server
-            # A bad host, a refused port, a DSN that will not parse: none of
-            # them reached a server, so none of them can be a judgment on the
-            # row. See NoConnection.
-            raise NoConnection(f"{type(exc).__name__}: {exc}") from exc
-        try:
-            # No parameters, deliberately: psycopg only permits several
-            # statements in one execute() when none are passed, and the schema
-            # is several. There is nothing to parameterize in it anyway.
-            with connection.cursor() as cursor:
-                cursor.execute(SCHEMA.read_text())
-            connection.commit()
-        except Exception as exc:  # noqa: BLE001 - re-raised below, wrapped
-            # Closed HERE, because this connection has not been stored yet and
-            # so _run's cleanup cannot see it. A schema statement that fails -
-            # a role without CREATE, say - would otherwise leak one socket per
-            # attempt, forever, on a process that retries every sixty seconds.
-            _close_quietly(connection)
-            # NoConnection, not the driver's own class. A role that cannot
-            # CREATE fails the schema with ProgrammingError, and that is not a
-            # verdict on any row - every row is fine and the store is not ready.
-            raise NoConnection(f"{type(exc).__name__}: {exc}") from exc
-        self._connection = connection
-        return connection
+        with self._lock:
+            if self._connection is not None:
+                return self._connection
+            try:
+                connection = self._connect(self._dsn, self._timeout_s)
+            except Exception as exc:  # noqa: BLE001 - anything here means no server
+                # A bad host, a refused port, a DSN that will not parse: none of
+                # them reached a server, so none of them can be a judgment on the
+                # row. See NoConnection.
+                raise NoConnection(f"{type(exc).__name__}: {exc}") from exc
+            try:
+                # No parameters, deliberately: psycopg only permits several
+                # statements in one execute() when none are passed, and the schema
+                # is several. There is nothing to parameterize in it anyway.
+                with connection.cursor() as cursor:
+                    cursor.execute(SCHEMA.read_text())
+                connection.commit()
+            except Exception as exc:  # noqa: BLE001 - re-raised below, wrapped
+                # Closed HERE, because this connection has not been stored yet and
+                # so _run's cleanup cannot see it. A schema statement that fails -
+                # a role without CREATE, say - would otherwise leak one socket per
+                # attempt, forever, on a process that retries every sixty seconds.
+                _close_quietly(connection)
+                # NoConnection, not the driver's own class. A role that cannot
+                # CREATE fails the schema with ProgrammingError, and that is not a
+                # verdict on any row - every row is fine and the store is not ready.
+                raise NoConnection(f"{type(exc).__name__}: {exc}") from exc
+            self._connection = connection
+            return connection
 
     def _run(self, work):
         """One unit of work, retried ONCE if the connection we had was stale.
@@ -1130,13 +1135,14 @@ class PostgresRecords:
         failure is real and is reported as one - retrying that would just double
         the time an outage takes to be noticed.
         """
-        reused = self._connection is not None
-        try:
-            return self._attempt(work)
-        except Exception:
-            if not reused:
-                raise
-            return self._attempt(work)
+        with self._lock:
+            reused = self._connection is not None
+            try:
+                return self._attempt(work)
+            except Exception:
+                if not reused:
+                    raise
+                return self._attempt(work)
 
     def _attempt(self, work):
         """Run the work in one transaction, dropping the connection on error.
@@ -1146,16 +1152,17 @@ class PostgresRecords:
         that closed an idle socket, a CNPG primary that moved during failover.
         Reusing it would turn one outage into a permanent one for this pod.
         """
-        connection = self._open()
-        try:
-            with connection.cursor() as cursor:
-                result = work(cursor)
-            connection.commit()
-            return result
-        except Exception:
-            self._connection = None
-            _close_quietly(connection)
-            raise
+        with self._lock:
+            connection = self._open()
+            try:
+                with connection.cursor() as cursor:
+                    result = work(cursor)
+                connection.commit()
+                return result
+            except Exception:
+                self._connection = None
+                _close_quietly(connection)
+                raise
 
     # ---- writes ----------------------------------------------------------
 
