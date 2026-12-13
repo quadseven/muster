@@ -6,14 +6,15 @@ Last checked against the code: 2026-12-12.
 
 To muster is to assemble a company and take the roll. muster gives each phone,
 router, laptop or IoT device a short-lived client certificate as its identity
-and its membership.
+and its membership. Start with [CONTEXT.md](CONTEXT.md) for the canonical
+definitions of Muster's core nouns and verbs.
 
 ## What it does
 
 1. A device generates its own key and presents a CSR with a short-lived
    pairing code.
-2. An administrator **vouches** for it, and muster issues the certificate. The
-   device renews it when due.
+2. An administrator **vouches** (authorizes that specific enrollment) for it,
+   and muster issues the certificate. The device renews it when due.
 3. Lapse and revoke are different acts: lapse is an identity that expires
    without renewal, while revoke is an administrator cutting a device off.
 4. The pairing code is typed on the device, or carried in the provisioning QR.
@@ -22,7 +23,8 @@ and its membership.
 The six-tap QR flow provisioned a Pixel on 2026-08-19 with no cable, once; see
 [docs/android-constraints.md](docs/android-constraints.md). muster exists
 because mainstream MDM products and Android Management API refused the job, and
-because of a decision in [zippie](https://github.com/quadseven/zippie):
+because of a decision in the maintainer's companion project
+[zippie](https://github.com/quadseven/zippie):
 [docs/why-it-exists.md](docs/why-it-exists.md).
 
 ## Quick start
@@ -37,6 +39,9 @@ To boot the control plane locally and enroll a first test device end to end,
 follow [docs/quickstart.md](docs/quickstart.md).
 
 ## How it works
+
+Each enrolled device joins the **kith** (the set of devices Muster recognizes
+and tracks in Postgres or memory).
 
 ```mermaid
 flowchart LR
@@ -69,19 +74,22 @@ uv run --env-file ../.env --python 3.12 uvicorn --factory muster.api:app_from_en
 
 It refuses to start and names what is missing.
 
-`server tests` runs this, and it is the one lane check in `.loom/validation.conf`:
+`server tests` runs this (also used as the maintainer's Loom validation check
+in `.loom/validation.conf`, not required for self-hosting):
 
 ```sh
 cd server && uv run --group dev --python 3.12 python -m pytest -q
 ```
 
 Agent tests: `agent/tools/jvm-tests.sh` needs a JDK and the Gradle cache.
-For Android changes, Loom uses `agent/tools/jvm-lane-check.sh` to stage
-SHA-256-pinned Maven Central jars in its scratch directory before running
-the same harness. Keep `agent/tools/jvm-dependencies.lock` aligned with the
-Android Gradle dependency versions when updating them.
+In this repository's maintainer workflow, Loom runs
+`agent/tools/jvm-lane-check.sh` to stage SHA-256-pinned Maven Central jars in
+its scratch directory before running the same harness. Keep
+`agent/tools/jvm-dependencies.lock` aligned with the Android Gradle dependency
+versions when updating them.
 `cd agent/android && ./gradlew --no-daemon testDebugUnitTest` needs an Android
-SDK. CI runs the Gradle one on a self-hosted Mac.
+SDK. In this repository's CI, the Gradle build runs on the maintainer's
+self-hosted Mac runner (not required for self-hosting).
 
 ## Configuration
 
@@ -128,9 +136,10 @@ assets as ok. Open work: [goal issue](https://github.com/quadseven/muster/issues
 
 ## Contributing
 
-Changes land through a pull request. `main` requires `server tests` and
-`Grug - Chief`; the full merge gate is in [AGENTS.md](AGENTS.md). This
-repository is public, so read that file first.
+Changes land through a pull request. In this repository's maintainer workflow,
+`main` requires `server tests` and the `Grug - Chief` PR-check bot; the full
+merge gate is in [AGENTS.md](AGENTS.md). This repository is public, so read
+that file first.
 
 ## How it deploys
 
@@ -140,8 +149,9 @@ A merge deploys nothing today, to the server or to the site.
   touches it, but its only run (2026-11-08) failed on the missing Pages
   deploy token, tracked in [#210](https://github.com/quadseven/muster/issues/210).
   Until the token is set, production holds whatever was last uploaded by
-  hand with `wrangler pages deploy site`. The domain apex is a hand-made
-  CNAME to that project, outside Pulumi.
+  hand with `wrangler pages deploy site`. In the maintainer's reference setup,
+  the domain apex is a hand-made CNAME to that project, managed outside their
+  Pulumi infrastructure stack.
 - Server: a merge touching `server/**` publishes
   `ghcr.io/quadseven/muster-server:sha-<12>`, a private package. An operator
   repins the digest in the manifest in the private infrastructure repo and
@@ -149,7 +159,8 @@ A merge deploys nothing today, to the server or to the site.
 - Agent: a finished `agent - android` run on `main` rebuilds the image, which
   bakes in the APK. New devices fetch `/agent.apk` at provisioning. Enrolled
   devices update only when the `install-apps` policy names a newer APK in the
-  asset store, not through Play.
+  **asset store** (the server's persistent directory for operator-uploaded
+  wallpapers and APKs), not through Play.
 
 ## Layout
 

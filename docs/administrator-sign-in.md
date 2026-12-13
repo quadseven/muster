@@ -27,42 +27,52 @@ per mechanism) and why that is a price rather than a wall.
 Wired and live. `/v1/session` reports `sign_in_configured: true` and the boot
 line reports one administrator.
 
-**muster has its OWN pool, and the first attempt did not.** It was first
-pointed at an existing pool belonging to another application in this
-operator's estate, because "log in the same way" was read as "the same
+> **Reference household deployment (Cognito, Pulumi, SSM):** The maintainer runs
+> AWS Cognito managed via Pulumi and stores the client secret in AWS SSM
+> (Systems Manager Parameter Store). Self-hosters can use any standard OIDC
+> provider and secret manager by following the generic steps in
+> "What an operator must apply, by hand" below.
+
+**muster has its OWN identity pool/directory, and the first attempt did not.**
+It was first pointed at an existing directory belonging to another application
+in the maintainer's estate, because "log in the same way" was read as "the same
 directory". That other application has open self-registration and no MFA, so
 that made the identity source for a control plane holding a CA and owning
 Device Owner on phones a directory strangers could add themselves to. Nobody
 could administer muster without being in `MUSTER_ADMIN_SUBJECTS`, and that
 allowlist was the only control there was.
 
-    pool         muster's own, admin-create only, MFA-capable
-    app client   a confidential client, authorization-code flow
-    hosted UI    a Cognito-hosted sign-in page, muster's own domain
-    callback     https://enroll.muster.example/auth/callback
-    admins       one Cognito `sub`, in MUSTER_ADMIN_SUBJECTS
-
-**No pool in this operator's estate had a hosted UI until muster needed one.**
-The other application signs in with SRP straight from its own front end, so
-`MUSTER_OIDC_AUTHORIZE_URL` had nowhere to point - which is why this feature
-was built, tested and unreachable for as long as it was.
-
-The pool is declared in a separate identity-management Pulumi project, not
-alongside the application it was separated from, and not clicked into a
-console. A different project on purpose: declaring muster's identity beside
-an unrelated application would mean a `pulumi up` for that application is a
-`pulumi up` for the phone fleet's front door.
+> **Reference household deployment (Cognito configuration):**
+>
+>     pool         muster's own, admin-create only, MFA-capable
+>     app client   a confidential client, authorization-code flow
+>     hosted UI    a Cognito-hosted sign-in page, muster's own domain
+>     callback     https://enroll.muster.example/auth/callback
+>     admins       one Cognito `sub`, in MUSTER_ADMIN_SUBJECTS
+>
+> **No pool in the maintainer's estate had a hosted UI until muster needed one.**
+> The other application signs in with SRP (Secure Remote Password) straight from
+> its own front end, so `MUSTER_OIDC_AUTHORIZE_URL` had nowhere to point - which
+> is why this feature was built, tested and unreachable for as long as it was.
+>
+> The Cognito pool is declared in a separate identity-management Pulumi project,
+> not alongside the application it was separated from, and not clicked into a
+> console. A different project on purpose: declaring muster's identity beside an
+> unrelated application would mean a `pulumi up` for that application is a
+> `pulumi up` for the phone fleet's front door.
+>
+> The client secret lives in AWS SSM (Systems Manager Parameter Store) at
+> `/muster/prod/oidc-client-secret`; the `muster-oidc` Secret in the cluster is
+> a copy of it, and a cluster is not a backup. It is created with
+> `--from-literal` and not `--from-file`: a file adds a trailing newline, the
+> server then expects a secret nobody can produce, and the failure is a 401 that
+> never explains itself.
 
 **ADMINS ARE LISTED BY `sub`, NEVER BY EMAIL.** A subject is stable; an email
 address is not - it can be changed by whoever holds the account, so an
-allowlist keyed on one is an allowlist that can be joined. The pool has other
-real people in it who are deliberately not administrators of muster.
-
-The client secret lives in SSM at `/muster/prod/oidc-client-secret`; the
-`muster-oidc` Secret in the cluster is a copy of it, and a cluster is not a
-backup. It is created with `--from-literal` and not `--from-file`: a file adds
-a trailing newline, the server then expects a secret nobody can produce, and
-the failure is a 401 that never explains itself.
+allowlist keyed on one is an allowlist that can be joined. A shared identity
+directory may contain other real people who are deliberately not administrators
+of muster.
 
 Verified end to end at deploy time: `/auth/signin` answers 303 to the hosted
 UI's `/oauth2/authorize` endpoint carrying `response_type=code`,
@@ -72,14 +82,16 @@ answers that request rather than 404ing.
 ## What an operator must apply, by hand
 
 Nothing here creates cloud resources. muster reads five URLs and a list of
-subjects from its environment; somebody with access to the estate's identity
-provider has to produce them. This estate's rule is that infrastructure is IaC,
-and none of muster's is yet (`docs/what-is-deployed.md` is the interim record) -
-so this is written down rather than automated, and it moves into Pulumi with the
-rest.
+subjects from its environment; configure your OIDC provider to produce them.
 
-**1. An application client for muster, in the pool the estate already runs.**
-muster is another client of the existing pool, not a second identity story.
+> **Reference household deployment:** The maintainer's estate tracks
+> infrastructure as code, and the remaining hand-applied cluster pieces
+> documented in `docs/what-is-deployed.md` are tracked separately for eventual
+> Pulumi adoption.
+
+**1. Create an OIDC application client for muster.** Use a dedicated
+admin-only directory (no open self-registration, MFA enabled) or a separate
+client in your OIDC provider.
 
     grant                 authorization code, with PKCE
     scopes                openid, email
@@ -88,18 +100,18 @@ muster is another client of the existing pool, not a second identity story.
 
 The callback URL must match **exactly**, including the scheme and no trailing
 slash. muster builds it from `MUSTER_BASE_URL` rather than from the request's
-Host header, for the reason that variable exists at all: behind a tunnel the
-Host is whatever the proxy says, and a redirect URL taken from a header is one
-that anybody who can set a header can aim somewhere else.
+Host header, for the reason that variable exists at all: behind a proxy or
+tunnel the Host is whatever the proxy says, and a redirect URL taken from a
+header is one that anybody who can set a header can aim somewhere else.
 
 A client secret is supported and optional. With one, muster authenticates the
 token exchange with it; without one, PKCE alone carries the flow. PKCE is sent
 either way.
 
-**2. The four URLs.** All four are in the provider's OIDC discovery document, so
-there is no need to type any of them from memory. **If
-`authorization_endpoint` is missing from that document, the pool has never had
-its browser sign-in surface turned on, and that is the one thing to enable** -
+**2. Collect the four OIDC endpoint URLs.** All four are in the provider's OIDC
+discovery document, so there is no need to type any of them from memory. **If
+`authorization_endpoint` is missing from that document, the provider has not
+enabled its browser sign-in surface, and that is the one thing to enable** -
 muster sends the browser there, which is the whole reason it never handles a
 password.
 
@@ -110,10 +122,10 @@ service that fetches its own configuration at startup is one that cannot start
 when the provider is having a bad morning - on the process that signs
 certificates for every device in the estate.
 
-**3. The subjects allowed to administer muster.** The pool is shared with the
-estate's other services, so *having an account there* is not *may vouch for
-devices*. `MUSTER_ADMIN_SUBJECTS` is the allowlist, and muster refuses to start
-with the list empty.
+**3. List the subjects allowed to administer muster.** If your identity
+directory is shared with other services, *having an account there* is not *may
+vouch for devices*. `MUSTER_ADMIN_SUBJECTS` is the allowlist, and muster refuses
+to start with the list empty.
 
 It allows by the token's `sub` claim and never by email. An email address can be
 changed, released and registered by somebody else; a subject cannot. If you do
@@ -123,13 +135,17 @@ once: `_require_administrator` refuses the unrecognized account and prints the
 exact `sub` claim on the refusal page. Replace the placeholder with that string
 and restart the server.
 
-**4. The environment.** In the cluster these arrive as a secret named
-`muster-sign-in` (referenced by the Deployment manifest in the operator's
-private ops repository - until 2026-09-02 this sentence pointed at
-`deploy/oke/muster.yaml`, a path that has never existed in this repository).
-OIDC configuration is **required**: `app_from_env` refuses to start without
-these settings, and pods will not start until `muster-sign-in` exists with all
-required variables populated.
+**4. Supply the environment variables.** On Kubernetes, store them in a Secret
+(such as `muster-sign-in`) referenced by your Deployment manifest, or export
+them in `.env` for local runs. OIDC configuration is **required**:
+`app_from_env` refuses to start without these settings, and pods will not start
+until `muster-sign-in` exists with all required variables populated.
+
+> **Reference household deployment (historical note):** In the maintainer's
+> cluster, `muster-sign-in` is referenced by the Deployment manifest in their
+> private operations repository. Older revisions of this doc (before 2026-09-02)
+> pointed at `deploy/oke/muster.yaml`, a historical path that has never existed
+> in this repository.
 
     MUSTER_OIDC_ISSUER            what the token's `iss` claim must equal
     MUSTER_OIDC_JWKS_URL          where the signing keys are published
