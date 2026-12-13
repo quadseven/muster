@@ -56,8 +56,10 @@ agent requires a reset and reprovisioning in this procedure.
 Have ready:
 
 - the phone, and the ability to unenroll it from whatever owns it
-- for Route A: an administrator token, and the control plane reachable from
-  wherever the phone will sit
+- for Route A: browser OIDC administrator sign-in to the console
+  ([administrator-sign-in.md](administrator-sign-in.md); `MUSTER_OIDC_*` and
+  `MUSTER_ADMIN_SUBJECTS` must be configured), and the control plane reachable
+  from wherever the phone will sit
 - for Route B: a cable and the signer-verified APK from a successful
   `agent - android` build, published as `muster-agent-apk`
 - zippie's companion APK, if you want the phone to be a leg
@@ -92,26 +94,15 @@ Wi-Fi is opt-in there, behind a disclosure that says what it does: **the network
 password goes into the QR in clear text**, and the QR goes on a screen. Leave it
 closed and join a network by hand in the setup wizard if the room is not yours.
 
-From a shell, if the console is not reachable:
+Administrator access is browser-only OIDC ([administrator-sign-in.md](administrator-sign-in.md)),
+so there is no shell token or unauthenticated CLI command to mint a provisioning
+QR: always mint it from a signed-in browser session in the console's
+**Provisioning** panel. Wi-Fi credentials are never accepted in a query string
+(a query string lands in access logs, proxies, and browser history), and a
+pairing code minted into the QR never appears in a URL, response body, or log.
 
-    GET  /v1/provision/qr.svg    admin-only, the image, no wifi
-        ?hands_free=false        a QR to print or keep - see below
-    POST /v1/provision/qr        admin-only, the image AND what it commits to,
-                                 with wifi in the BODY: {"wifi_ssid": "...",
-                                 "wifi_password": "...", "wifi_security": "WPA",
-                                 "hands_free": true}
-
-The wifi parameters used to be accepted in the query string and are now refused
-there, with a message saying so. A query string is written to this server's
-access log, to whatever proxy is in front of it, and to the browser's history -
-three places a password cannot be deleted from afterwards. `hands_free` is
-allowed in the query, because it is a boolean and not a credential - what it
-chooses is whether a pairing code is minted INTO the QR, and the code itself
-never appears in a URL, a response body or a log.
-
-**Admin-only for two reasons now.** This payload can carry the wifi password in
-clear text, which used to be the one genuinely secret thing in the whole
-enrollment flow. It also carries a pairing code.
+**Admin-only for two reasons.** This payload can carry the Wi-Fi password in
+clear text, and by default it carries a self-vouched scanned pairing code.
 
 What the QR carries, none of which anybody types on the phone:
 
@@ -121,24 +112,25 @@ What the QR carries, none of which anybody types on the phone:
     muster.server_url       the control plane's own base URL
     muster.pairing_code     a scanned pairing code, unless hands_free=false
 
-**The code makes this QR perishable, and it expires in five minutes.** Everything
-else in the payload is stable for the life of the signing key. Draw it when the
-phone is in your hand, not before. The console counts the seconds down beside the
-image and says plainly when it has run out; from a shell, the plain GET answers
-`X-Muster-Pairing-Expires-In` and the POST says the same in `pairing`. A device
-that scans a stale QR still provisions - it just comes up waiting to be enrolled
-by hand, which is A4b below.
+**The code makes this QR perishable, and it expires in 10 minutes (600 seconds).**
+Everything else in the payload is stable for the life of the signing key. That
+600-second window covers the measured 332-second Pixel 6a provisioning run with
+headroom while keeping physical exposure to minutes. Draw the QR when the phone
+is in your hand, not before. The console counts the seconds down beside the image
+and says plainly when it has run out. A device that scans an expired QR still
+provisions - it just comes up waiting to be enrolled by hand, which is A4b below.
 
-**Do not print a QR that carries a code.** Use `?hands_free=false` for anything
-kept, printed or pasted into a runbook: the payload is then exactly what it was
-before this existed, and the device is enrolled by hand afterwards.
+**Do not print a QR that carries a code.** Use the `hands_free=false` option in
+the console for anything kept, printed or pasted into a runbook: the payload is
+then stable and carries no pairing code, and the device is enrolled by hand
+afterwards.
 
-**Read CONTEXT.md on what the code in the QR costs.** With nobody holding the
-handset there is no second copy of the key fingerprint, so the comparison an
-administrator makes when they vouch is weaker on this path. The code is 192 bits
-rather than six digits precisely because of that. Somebody who photographs this
-QR off your monitor within the window can provision a device of their own
-against it, and you will not be able to tell.
+**Read CONTEXT.md on what the code in the QR costs.** On the scanned path,
+minting the QR *is* the vouch: the code is 192 bits (not six digits) and
+self-vouched, so there is no second console approval step. Somebody who
+photographs this QR off your monitor within the 10-minute (600-second) window
+can provision and enroll a device of their own against it, and you will not be
+able to tell.
 
 **The server address rides in the QR, and this is what makes Route A a route.**
 It travels in the admin extras bundle, the agent's policy-compliance activity
@@ -184,31 +176,29 @@ The first is the gate in `android-constraints.md`; fall back to Route B. The
 second is ours, was fixed on 2026-08-19, and should not come back - a test
 asserts the manifest declares both activities.
 
-### A4. Vouch for it, without touching the phone
+### A4. Automatic enrollment (self-vouched scanned QR)
 
-**Written 2026-08-19 and NOT measured on a handset.** The extras half was - the
-server address landed on <device-serial> during provisioning with no cable - but
-nobody has watched a phone present itself. If it does not, A4b is how the device
-gets in, and that path is unchanged.
+Scanned QR pairing codes are **self-vouched** (`Shape.SCANNED.self_vouching`):
+minting the QR from your authenticated browser session *is* the administrator's
+vouch (`CONTEXT.md`). There is no second console approval step.
 
-The agent presents itself while setup is still finishing, using the code out of
-the QR. So the phone is on the last screen of its own setup and there is a
-pending request on the console. Go to the console and vouch for it.
+While setup is finishing, the agent presents its CSR with the scanned pairing
+code from the QR. Because the code is self-vouched, the server issues the client
+certificate immediately instead of queuing a pending request for manual console
+vouching, and the agent collects its certificate on its first poll and finishes
+setup enrolled in the kith.
 
-**What you are checking is not what you check on the typed path, and the console
-says so.** A scanned request is marked `scanned`, and there is no second copy of
-the fingerprint anywhere - the phone is not showing you one. What you are
-confirming is that this is the only request against the QR that was on your own
-monitor and that it arrived while you were standing there. `CONTEXT.md` has the
-reasoning and what it does not cover.
-
-The screen waits ninety seconds. If you take longer, the phone finishes setup
-anyway with its request already lodged, and collects the certificate at its next
-boot or when somebody taps Sync - nothing is lost and nothing has to be redone.
+The 10-minute (600-second) scanned pairing code window covers the measured
+332-second Pixel 6a provisioning run with headroom. If the QR code expires
+before the device presents itself, or if the QR was minted with
+`hands_free=false`, the device still finishes provisioning and falls back to
+manual enrollment in A4b below.
 
 ### A4b. Enroll it by hand, if it did not present itself
 
-This is also the path for a device provisioned from a `hands_free=false` QR.
+This is also the path for a device provisioned from a `hands_free=false` QR or
+a scanned QR whose 10-minute (600-second) pairing code expired before the device
+presented itself.
 If a lapsed device retains its old certificate, the enrollment form can refuse.
 See [Muster handset recovery](company-owned-android.md#recover-a-muster-handset).
 
@@ -368,9 +358,20 @@ reasoning.
 
 ### B4c. Which applications stay on the launcher
 
+For release builds, publish the allowlist through the control plane: write it
+into the `muster-policy` Secret as `kith.visible-apps` (or `<key_id>.visible-apps`
+or `<role>.visible-apps`), and the enrolled agent fetches it over
+`POST /v1/device/config` at every boot and check-in (`policy.md`).
+
+For **debug-only** builds (before release signing, while `run-as` is still
+allowed on the debuggable APK), you can push the same file over the cable:
+
 ```sh
 uv run --group dev python -m muster.cli visible-apps <serial> --file ./kitchen.visible-apps
 ```
+
+On a release-signed build this cable command fails loudly (`package not
+debuggable`), so use `POST /v1/device/config` above instead.
 
 One package name per line, and everything else with an icon is hidden -
 `setApplicationHidden`, so the package stays on the device and putting the name
@@ -389,9 +390,21 @@ force off a handset.
 
 ### B4d. Configuring an app on the device
 
+For release builds, publish the managed configuration through the control plane:
+write it into the `muster-policy` Secret at per-device (`<key_id>.app-config`)
+or per-role (`<role>.app-config`) scope - `app-config` is never served under the
+shared `kith` scope because it carries credentials - and the enrolled agent
+fetches it over `POST /v1/device/config` at every boot and check-in (`policy.md`).
+
+For **debug-only** builds (before release signing, while `run-as` is still
+allowed on the debuggable APK), you can push the same file over the cable:
+
 ```sh
 uv run --group dev python -m muster.cli app-config <serial> --file ./kitchen.appconfig
 ```
+
+On a release-signed build this cable command fails loudly (`package not
+debuggable`), so use `POST /v1/device/config` above instead.
 
 This is what turns an installed app into a contributing one: it pushes the
 credential a person would otherwise have to type into the phone, and grants the
@@ -430,7 +443,7 @@ a DPC may write and charging optimization is not among them. It stays an adb
 step, which is free here because the cable is still attached:
 
 ```sh
-cd ../zippie/companion-android/mdm && ./provision-device.sh
+adb shell settings put secure charge_optimization_mode 1
 ```
 
 On a Route A device this is the one thing that still needs somebody to go and
