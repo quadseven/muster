@@ -99,6 +99,20 @@ def test_garbage_is_refused_rather_than_crashing(ca):
         ca.issue(b"this is not a CSR", "pixel-6a-old")
 
 
+def test_truncated_der_csr_raises_untrusted_without_raw_parser_details(ca):
+    csr_der, _key = _csr()
+    truncated = csr_der[:12]
+
+    with pytest.raises(Untrusted) as caught:
+        ca.issue(truncated, "pixel-6a-old")
+
+    message = str(caught.value)
+    assert message.startswith("not a parseable CSR")
+    assert "DER-encoded" in message and "PKCS 10" in message
+    assert "ParseError" not in message
+    assert "ShortData" not in message
+
+
 def test_a_non_ec_key_is_refused(ca):
     """Our agent generates P-256. Anything else did not come from it, and a CA
     that signs whatever turns up cannot say what its devices hold."""

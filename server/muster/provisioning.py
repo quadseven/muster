@@ -91,12 +91,14 @@ def signing_certificate_der(apk_path: str | pathlib.Path) -> bytes:
         ]
         if not blocks:
             raise NotSigned(
-                f"{apk_path} has no META-INF signature block: it is unsigned, or "
-                "signed only with v2/v3, which this cannot read"
+                "the agent APK has no META-INF v1 signature block: it is "
+                "unsigned or signed only with v2/v3, which this cannot read"
             )
         certificates = pkcs7.load_der_pkcs7_certificates(apk.read(blocks[0]))
     if not certificates:
-        raise NotSigned(f"{apk_path}'s signature block contains no certificate")
+        raise NotSigned(
+            "the agent APK's META-INF v1 signature block contains no certificate"
+        )
     from cryptography.hazmat.primitives.serialization import Encoding
 
     return certificates[0].public_bytes(Encoding.DER)
