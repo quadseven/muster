@@ -50,46 +50,80 @@ def _present(client: TestClient, code: str) -> object:
     )
 
 
-def test_enrollment_present_refusals_return_actionable_details_and_preserve_tags(state):
+def _admin_client(state: State) -> TestClient:
     client = TestClient(create_app(state))
     client.cookies.update(ADMIN)
+    return client
 
-    # NO_SUCH_CODE -> 403
+
+def _assert_present_refusal(
+    state: State,
+    response,
+    *,
+    status: int,
+    outcome: Outcome,
+    guidance: str,
+) -> None:
+    assert response.status_code == status
+    detail = response.json()["detail"]
+    assert detail != outcome.value
+    assert guidance in detail
+    assert f"reason:{outcome.value}" in "\n".join(state.telemetry.sent)
+
+
+def test_present_unknown_code_returns_actionable_detail_and_tag(state):
+    client = _admin_client(state)
     no_code = _present(client, "000000")
-    assert no_code.status_code == 403
-    assert no_code.json()["detail"] != Outcome.NO_SUCH_CODE.value
-    assert "mint a new one" in no_code.json()["detail"]
+    _assert_present_refusal(
+        state,
+        no_code,
+        status=403,
+        outcome=Outcome.NO_SUCH_CODE,
+        guidance="mint a new one",
+    )
 
-    # CODE_EXPIRED -> 410
+
+def test_present_expired_code_returns_actionable_detail_and_tag(state):
+    client = _admin_client(state)
     expired_code = client.post("/v1/enroll/codes", json={"ttl_s": 60}).json()["code"]
     state.enrollment.clock.advance(61)
     expired = _present(client, expired_code)
-    assert expired.status_code == 410
-    assert expired.json()["detail"] != Outcome.CODE_EXPIRED.value
-    assert "mint a new code" in expired.json()["detail"]
+    _assert_present_refusal(
+        state,
+        expired,
+        status=410,
+        outcome=Outcome.CODE_EXPIRED,
+        guidance="mint a new code",
+    )
 
-    # CODE_USED -> 409
+
+def test_present_used_code_returns_actionable_detail_and_tag(state):
+    client = _admin_client(state)
     used_code = client.post("/v1/enroll/codes", json={"ttl_s": 60}).json()["code"]
     assert _present(client, used_code).status_code == 202
     reused = _present(client, used_code)
-    assert reused.status_code == 409
-    assert reused.json()["detail"] != Outcome.CODE_USED.value
-    assert "mint a new code" in reused.json()["detail"]
+    _assert_present_refusal(
+        state,
+        reused,
+        status=409,
+        outcome=Outcome.CODE_USED,
+        guidance="mint a new code",
+    )
 
-    # TOO_MANY_ATTEMPTS -> 429
+
+def test_present_too_many_attempts_returns_actionable_detail_and_tag(state):
+    client = _admin_client(state)
     locked_code = client.post("/v1/enroll/codes", json={"ttl_s": 60}).json()["code"]
     for _ in range(MAX_ATTEMPTS):
         assert _present(client, "999999").status_code == 403
     locked = _present(client, locked_code)
-    assert locked.status_code == 429
-    assert locked.json()["detail"] != Outcome.TOO_MANY_ATTEMPTS.value
-    assert "mint a new code" in locked.json()["detail"]
-
-    sent = "\n".join(state.telemetry.sent)
-    assert "reason:no-such-code" in sent
-    assert "reason:code-expired" in sent
-    assert "reason:code-used" in sent
-    assert "reason:too-many-attempts" in sent
+    _assert_present_refusal(
+        state,
+        locked,
+        status=429,
+        outcome=Outcome.TOO_MANY_ATTEMPTS,
+        guidance="mint a new code",
+    )
 
 
 def test_vouch_not_pending_and_collect_missing_return_actionable_details(state):
@@ -201,8 +235,7 @@ def test_invalid_server_ca_chain_returns_503_with_operator_guidance(state):
     assert "retry" in response.json()["detail"]
 
 
-def test_terse_device_channel_and_revoked_refusals_include_next_steps(state, monkeypatch):
-    # Proofs not configured -> 503 on both challenge and verify
+def test_unconfigured_proofs_refusals_include_next_steps(state):
     state.proofs = None
     unconfigured = TestClient(create_app(state))
     ch = unconfigured.post("/v1/auth/challenge", json={})
@@ -217,7 +250,8 @@ def test_terse_device_channel_and_revoked_refusals_include_next_steps(state, mon
     assert vf.status_code == 503
     assert vf.json()["detail"] == ch.json()["detail"]
 
-    # Non-UTF-8 certificate (lone surrogate) -> 400
+
+def test_non_utf8_certificate_refusal_includes_next_steps(state):
     client = _proof_client(state)
     bad_utf8 = client.post(
         "/v1/auth/verify",
@@ -231,8 +265,10 @@ def test_terse_device_channel_and_revoked_refusals_include_next_steps(state, mon
     assert "UTF-8" in bad_utf8.json()["detail"]
     assert "retry" in bad_utf8.json()["detail"]
 
-    # Missing CSR on renewal -> 400
-    key, identity, key_id = _enrolled(state, record=True)
+
+def test_missing_csr_on_renewal_includes_next_steps(state, monkeypatch):
+    client = _proof_client(state)
+    key, identity, _key_id = _enrolled(state, record=True)
     _past_renew_after(state, monkeypatch, identity)
     no_csr = _signed(client, key, identity, "/v1/enroll/renew")
     assert no_csr.status_code == 400
@@ -240,7 +276,10 @@ def test_terse_device_channel_and_revoked_refusals_include_next_steps(state, mon
     assert "CSR" in no_csr.json()["detail"]
     assert "retry" in no_csr.json()["detail"]
 
-    # Revoked device -> 403 with readmit or re-enroll guidance
+
+def test_revoked_device_refusal_includes_readmit_and_reenroll_guidance(state):
+    client = _proof_client(state)
+    key, identity, key_id = _enrolled(state, record=True)
     assert state.kith.set_revoked(key_id, True)
     revoked = _signed(client, key, identity, "/v1/auth/verify")
     assert revoked.status_code == 403
