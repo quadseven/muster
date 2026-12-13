@@ -214,6 +214,11 @@ log = logging.getLogger("muster.enroll")
 # dropping one early is a lost refusal.
 CODE_RETENTION_S = 4 * max(DEFAULT_CODE_TTL_S, DEFAULT_SCANNED_CODE_TTL_S)
 
+# How long a pending enrollment request stays waiting for an administrator to
+# vouch before expiring. Long enough to survive overnight, bounded so abandoned
+# requests do not stay in the queue indefinitely.
+PENDING_TTL_S = 86400.0
+
 # How often the sweeper runs. Codes live minutes and retention is tens of them;
 # a one-minute pass is frequent enough that the bound is real and cheap enough
 # that the scan is noise.
@@ -454,6 +459,9 @@ class Pending:
         if not self.fingerprint:
             self.fingerprint = fingerprint(self.public_key_der)
 
+    def expired_at(self, now: float, ttl_s: float = PENDING_TTL_S) -> bool:
+        return now - self.presented_at >= ttl_s
+
 
 class CeremonyUnreachable(Exception):
     """The shared ceremony store could not be read or written.
@@ -522,6 +530,10 @@ class CeremonyStore(Protocol):
 
     def list_pending(self) -> list[Pending]:
         """Every request waiting for a vouch."""
+        ...
+
+    def sweep_pending(self, now: float, ttl_s: float) -> int:
+        """Delete pending requests past their TTL; how many went."""
         ...
 
 
@@ -794,6 +806,9 @@ class Enrollment:
         entry = self._call(self.store.get_pending, request_id)
         if entry is None:
             raise Refused(Outcome.NOT_PENDING)
+        if entry.expired_at(self._now()):
+            self._call(self.store.take_pending, request_id)
+            raise Refused(Outcome.NOT_PENDING)
 
         # COMPARED AS BYTES (muster#302). `hmac.compare_digest` raises TypeError
         # on a str holding any non-ASCII character, so a fingerprint typed with
@@ -811,7 +826,14 @@ class Enrollment:
                 "somebody else may be enrolling against your pairing code",
             )
         taken = self._call(self.store.take_pending, request_id)
-        if taken is None:
+        if taken is None or taken.expired_at(self._now()):
+            raise Refused(Outcome.NOT_PENDING)
+        return taken
+
+    def decline(self, request_id: str) -> Pending:
+        """An administrator declines a pending request, removing it without issuing."""
+        taken = self._call(self.store.take_pending, request_id)
+        if taken is None or taken.expired_at(self._now()):
             raise Refused(Outcome.NOT_PENDING)
         return taken
 
@@ -822,33 +844,46 @@ class Enrollment:
         "no such request" (404, which a device reads as stop polling) while a
         human is still to be asked.
         """
-        return self._call(self.store.get_pending, request_id) is not None
+        entry = self._call(self.store.get_pending, request_id)
+        return entry is not None and not entry.expired_at(self._now())
 
     def list_pending(self) -> list[Pending]:
         """What is waiting to be vouched for, for the console's queue."""
-        return self._call(self.store.list_pending)
+        now = self._now()
+        return [
+            entry
+            for entry in self._call(self.store.list_pending)
+            if not entry.expired_at(now)
+        ]
 
     # ---- housekeeping ----------------------------------------------------
 
     def sweep(self) -> int:
-        """Drop codes whose window closed long enough ago to stop being evidence.
+        """Drop expired codes and expired pending requests.
 
         A code becomes sweep-eligible at `created_at + ttl_s + CODE_RETENTION_S`:
         until then a used code is still answered CODE_USED and an unused expired
         one CODE_EXPIRED, so a replay and a stale QR stay distinguishable. Past
         that, expiry is the honest answer and NO_SUCH_CODE is what a replay gets.
 
+        A pending request becomes sweep-eligible at `presented_at + PENDING_TTL_S`,
+        so abandoned enrollment requests do not accumulate in the queue.
+
         Wired to the app lifespan (`start_sweeping`, beside the kith flusher) -
         muster#103. A sweep that only runs when something else happens to run is
         decoration on a fleet this quiet, and the stored codes would grow
         without bound.
 
-        One DELETE in the store, so with two instances sweeping the same store
-        a dead code is deleted - and counted - by the first pass only.
+        One DELETE per table in the store, so with two instances sweeping the
+        same store each expired row is deleted - and counted - by the first pass
+        only.
 
         Returns how many went.
         """
-        return self._call(self.store.sweep_codes, self._now(), CODE_RETENTION_S)
+        now = self._now()
+        codes = self._call(self.store.sweep_codes, now, CODE_RETENTION_S)
+        pending = self._call(self.store.sweep_pending, now, PENDING_TTL_S)
+        return codes + pending
 
     def start_sweeping(self, interval_s: float = SWEEP_INTERVAL_S) -> None:
         """Sweep dead codes on a timer, because nothing else may ever run.

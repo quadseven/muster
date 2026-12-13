@@ -921,6 +921,18 @@ class MemoryRecords:
         with self._ceremony_lock:
             return list(self._pending.values())
 
+    def sweep_pending(self, now: float, ttl_s: float) -> int:
+        """Delete pending requests past their TTL. Returns how many went."""
+        with self._ceremony_lock:
+            dead = [
+                request_id
+                for request_id, entry in self._pending.items()
+                if entry.expired_at(now, ttl_s)
+            ]
+            for request_id in dead:
+                del self._pending[request_id]
+            return len(dead)
+
     def claim_renewal(
         self,
         token_hash: str,
@@ -1923,6 +1935,16 @@ class PostgresRecords:
 
         row = self._run(work)
         return _pending_from_row(row) if row is not None else None
+
+    def sweep_pending(self, now: float, ttl_s: float) -> int:
+        def work(cursor):
+            cursor.execute(
+                "DELETE FROM ceremony_pending WHERE presented_at + %s <= %s",
+                (ttl_s, now),
+            )
+            return cursor.rowcount
+
+        return self._run(work)
 
     def list_pending(self) -> list[Pending]:
         def work(cursor):

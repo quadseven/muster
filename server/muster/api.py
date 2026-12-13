@@ -14,6 +14,7 @@ WHO CAN REACH WHAT, because this is the part that gets it wrong:
                                POST /v1/enroll/codes
                                GET  /v1/enroll/requests
                                POST /v1/enroll/requests/{id}/vouch
+                               POST /v1/enroll/requests/{id}/decline
                                GET  /v1/provision/qr.svg
                                POST /v1/provision/qr
                                GET  /v1/kith

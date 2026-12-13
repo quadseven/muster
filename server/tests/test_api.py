@@ -219,6 +219,43 @@ def test_collecting_before_a_vouch_says_wait_rather_than_no(client):
     assert waiting.status_code == 202, "202 is retry; 404 would tell the device to stop"
 
 
+def test_admin_can_decline_a_pending_request(client):
+    code = client.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
+    csr_pem, _ = _csr_pem()
+    presented = client.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": csr_pem, "device_name": "pixel"},
+    ).json()
+    request_id = presented["request_id"]
+
+    assert client.post(f"/v1/enroll/requests/{request_id}/decline").status_code == 401
+
+    declined = client.post(
+        f"/v1/enroll/requests/{request_id}/decline", cookies=ADMIN
+    )
+    assert declined.status_code == 200, declined.text
+    assert declined.json() == {"request_id": request_id, "device_name": "pixel"}
+    assert client.get("/v1/enroll/requests", cookies=ADMIN).json()["pending"] == []
+    assert client.get(f"/v1/enroll/requests/{request_id}/identity").status_code == 404
+    assert (
+        client.post(f"/v1/enroll/requests/{request_id}/decline", cookies=ADMIN).status_code
+        == 404
+    )
+
+
+def test_decline_returns_503_when_ceremony_store_is_unreachable(
+    client, state, monkeypatch
+):
+    def _down(_request_id):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(state.enrollment.store, "take_pending", _down)
+
+    response = client.post("/v1/enroll/requests/req-1/decline", cookies=ADMIN)
+    assert response.status_code == 503
+    assert "do not start a new enrollment" in response.json()["detail"]
+
+
 # ---- one ceremony, two replicas -------------------------------------------
 #
 # Muster runs one replica today, but every step must already work when the
@@ -514,7 +551,8 @@ def test_a_pairing_code_that_could_not_have_been_minted_is_not_an_outage(clock):
     "method,path",
     [("post", "/v1/enroll/codes"),
      ("get", "/v1/enroll/requests"),
-     ("post", "/v1/enroll/requests/anything/vouch")],
+     ("post", "/v1/enroll/requests/anything/vouch"),
+     ("post", "/v1/enroll/requests/anything/decline")],
 )
 def test_admin_endpoints_refuse_without_a_token(client, method, path):
     # GET takes no body in this client, so the kwarg cannot be passed blindly.
@@ -3346,6 +3384,7 @@ ADMINISTRATOR_ONLY = {
     ("POST", "/v1/enroll/codes"),
     ("GET", "/v1/enroll/requests"),
     ("POST", "/v1/enroll/requests/{request_id}/vouch"),
+    ("POST", "/v1/enroll/requests/{request_id}/decline"),
     # The provisioning QR, and the same QR with what it commits to beside it.
     # Administrator-only because the payload can carry a network password in
     # clear text - see the endpoint's own docstring.

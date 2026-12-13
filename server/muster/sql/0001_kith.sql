@@ -321,6 +321,7 @@ CREATE TABLE IF NOT EXISTS ceremony_pending (
     shape           text NOT NULL,
     role            text NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS ceremony_pending_presented_at ON ceremony_pending (presented_at);
 
 -- CROSS-REPLICA ADMINISTRATOR REFRESH COORDINATION (muster#250).
 --
