@@ -1501,23 +1501,18 @@ class PostgresRecords:
     # Two near-identical queries is two places for the "newest certificate"
     # definition to drift, and a device list that disagreed with the device page
     # about which certificate is current would be a bad thing to debug.
-    # `issued_at DESC, serial DESC`, AND THE SECOND KEY IS NOT DECORATION. These
-    # are two independent scalar subqueries, so on an issued_at tie - two
-    # certificates written from the same drained backlog, sharing a timestamp -
-    # PostgreSQL is free to pick a different row for each, and the serial and
-    # the expiry on one line would describe two different certificates. Serial
-    # is unique, so it makes the order total. `MemoryRecords` sorts by the same
-    # pair for the same reason; the two must not disagree about which
-    # certificate is the current one.
+    # `issued_at DESC, serial DESC`, AND THE SECOND KEY IS NOT DECORATION. On an
+    # issued_at tie - two certificates written from the same drained backlog,
+    # sharing a timestamp - serial is unique and makes the order total, matching
+    # `MemoryRecords`. Fetching both `serial` and `not_after` in one lateral
+    # join guarantees they come from the same winning row and lets PostgreSQL
+    # satisfy both lookups from `kith_certificate_key_id_issued_at_serial_idx`
+    # via an index-only scan with no sort or GROUP BY.
     _ROLL = (
         "SELECT d.key_id, d.fingerprint, d.name, d.first_seen, d.last_seen,"
-        "       count(c.serial),"
-        "       (SELECT serial FROM kith_certificate n"
-        "          WHERE n.key_id = d.key_id"
-        "          ORDER BY n.issued_at DESC, n.serial DESC LIMIT 1),"
-        "       (SELECT not_after FROM kith_certificate n"
-        "          WHERE n.key_id = d.key_id"
-        "          ORDER BY n.issued_at DESC, n.serial DESC LIMIT 1),"
+        "       cert_count.n,"
+        "       latest.serial,"
+        "       latest.not_after,"
         # LAST in the list, deliberately: `_member_from_row` reads by position,
         # so appending leaves every existing index meaning what it meant.
         "       d.role,"
@@ -1531,21 +1526,29 @@ class PostgresRecords:
         # muster#77, appended for the same positional reason.
         "       d.check_in_interval_s"
         "  FROM kith_device d"
-        "  LEFT JOIN kith_certificate c ON c.key_id = d.key_id"
+        "  LEFT JOIN LATERAL ("
+        "    SELECT n.serial, n.not_after"
+        "      FROM kith_certificate n"
+        "     WHERE n.key_id = d.key_id"
+        "     ORDER BY n.issued_at DESC, n.serial DESC LIMIT 1"
+        "  ) latest ON TRUE"
+        "  LEFT JOIN LATERAL ("
+        "    SELECT count(*) AS n"
+        "      FROM kith_certificate c"
+        "     WHERE c.key_id = d.key_id"
+        "  ) cert_count ON TRUE"
     )
 
     def roll(self) -> list[Member]:
         def work(cursor):
-            cursor.execute(self._ROLL + " GROUP BY d.key_id ORDER BY d.first_seen")
+            cursor.execute(self._ROLL + " ORDER BY d.first_seen")
             return cursor.fetchall()
 
         return [_member_from_row(row) for row in self._run(work)]
 
     def member(self, key_id: str) -> Member | None:
         def work(cursor):
-            cursor.execute(
-                self._ROLL + " WHERE d.key_id = %s GROUP BY d.key_id", (key_id,)
-            )
+            cursor.execute(self._ROLL + " WHERE d.key_id = %s", (key_id,))
             return cursor.fetchone()
 
         row = self._run(work)
