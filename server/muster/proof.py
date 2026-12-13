@@ -185,9 +185,9 @@ class Proofs:
     clock: object
     ca_certificate: x509.Certificate
     ca_chain: tuple[x509.Certificate, ...] = ()
-    # Locking moved into the store with the dict (muster#270): the memory store
-    # guards every touch with its own lock, and Postgres needs none because
-    # each call is one statement.
+    # Locking lives in the store: both the memory store and PostgresRecords
+    # serialize access with their own internal locks so concurrent callers
+    # never share an unsynchronized structure or database connection.
     store: ChallengeStore = field(default_factory=_default_store)
 
     def __post_init__(self) -> None:
