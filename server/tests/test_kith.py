@@ -1142,6 +1142,10 @@ class _StatefulCodeCursor:
         )
         if select_n == 1:
             self._conn.first_selected.set()
+            # Open the contention window only once the second thread is
+            # running, so a slow runner cannot make the test degrade into a
+            # sequential run that proves nothing about the lock.
+            self._conn.second_started.wait(timeout=5.0)
             self._conn.second_entered.wait(timeout=0.15)
         elif select_n >= 2:
             self._conn.second_entered.set()
@@ -1178,6 +1182,7 @@ class _StatefulCodeConnection:
         self._selects = 0
         self.first_selected = threading.Event()
         self.second_entered = threading.Event()
+        self.second_started = threading.Event()
 
     def cursor(self):
         return _StatefulCodeCursor(self)
@@ -1273,7 +1278,11 @@ def test_concurrent_claim_code_calls_do_not_overlap_or_double_spend():
                 errors.append(exc)
 
     t1 = threading.Thread(target=worker)
-    t2 = threading.Thread(target=worker)
+    def second_worker():
+        connection.second_started.set()
+        worker()
+
+    t2 = threading.Thread(target=second_worker)
     t1.start()
     assert connection.first_selected.wait(timeout=2.0)
     t2.start()
@@ -1281,6 +1290,7 @@ def test_concurrent_claim_code_calls_do_not_overlap_or_double_spend():
     t2.join(timeout=5.0)
 
     assert not errors
+    assert connection.second_started.is_set()
     assert not connection.overlapped
     assert len(results) == 2
     assert sorted(spent for _, spent in results) == [False, True]
