@@ -51,6 +51,9 @@
 <style>
   :root {
     --ink: #ECE8E1;
+    --ink-secondary: rgba(236, 232, 225, 0.62);
+    --ink-muted: rgba(236, 232, 225, 0.56);
+    --ink-subtle: rgba(236, 232, 225, 0.52);
     --page: #101110;
     --panel: #0A0B0A;
     --accent: #FFB703;
@@ -132,7 +135,7 @@
     max-width: 46ch;
     font-size: clamp(15.5px, 1.6vw, 17px);
     line-height: 1.68;
-    color: rgba(236, 232, 225, 0.62);
+    color: var(--ink-secondary);
     text-wrap: pretty;
   }
 
@@ -221,7 +224,7 @@
     font-family: var(--mono);
     font-size: 10px;
     letter-spacing: -0.01em;
-    color: rgba(236, 232, 225, 0.38);
+    color: var(--ink-muted);
     padding-bottom: 14px;
     border-bottom: 1px solid rgba(236, 232, 225, 0.1);
   }
@@ -261,7 +264,7 @@
     font-family: var(--mono);
     font-size: 10px;
     letter-spacing: -0.03em;
-    color: rgba(236, 232, 225, 0.42);
+    color: var(--ink-secondary);
     text-transform: lowercase;
   }
 
@@ -272,22 +275,22 @@
     font-family: var(--mono);
     font-size: 10px;
     letter-spacing: -0.03em;
-    color: rgba(236, 232, 225, 0.34);
+    color: var(--ink-muted);
   }
 
   .row--renewing .row__dot { background: var(--accent); }
   .row--renewing .row__state { color: var(--accent); }
 
   .row--off .row__dot { background: rgba(236, 232, 225, 0.14); }
-  .row--off .row__name { color: rgba(236, 232, 225, 0.38); }
-  .row--off .row__state { color: rgba(236, 232, 225, 0.26); }
+  .row--off .row__name { color: var(--ink-muted); }
+  .row--off .row__state { color: var(--ink-subtle); }
 
   .path { margin-top: auto; padding-top: clamp(34px, 5vw, 40px); }
   .path__label {
     font-family: var(--mono);
     font-size: 10px;
     letter-spacing: -0.01em;
-    color: rgba(236, 232, 225, 0.3);
+    color: var(--ink-muted);
     margin-bottom: 14px;
   }
   .path__steps {
@@ -298,15 +301,15 @@
     font-family: var(--mono);
     font-size: 11px;
     letter-spacing: -0.02em;
-    color: rgba(236, 232, 225, 0.5);
+    color: var(--ink-secondary);
   }
-  .path__sep { color: rgba(236, 232, 225, 0.22); }
+  .path__sep { color: var(--ink-subtle); }
   .path__step--now { color: var(--accent); }
   .status {
     margin-top: 22px;
     font-size: 12.5px;
     line-height: 1.6;
-    color: rgba(236, 232, 225, 0.3);
+    color: var(--ink-muted);
   }
 
   /*
@@ -410,10 +413,10 @@
     <div class="path">
       <div class="path__label">the happy path</div>
       <div class="path__steps">
-        <span>mint</span><span class="path__sep">/</span>
-        <span>present</span><span class="path__sep">/</span>
-        <span class="path__step--now">vouch</span><span class="path__sep">/</span>
-        <span>issue</span><span class="path__sep">/</span>
+        <span>mint</span><span class="path__sep" aria-hidden="true">/</span>
+        <span>present</span><span class="path__sep" aria-hidden="true">/</span>
+        <span class="path__step--now">vouch</span><span class="path__sep" aria-hidden="true">/</span>
+        <span>issue</span><span class="path__sep" aria-hidden="true">/</span>
         <span>renew</span>
       </div>
       <div class="status">Early. The enrollment exchange is implemented and tested; the Android agent comes first.</div>
