@@ -40,6 +40,7 @@ from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from muster import assets as asset_store
 from muster import errors as error_contract
@@ -83,7 +84,7 @@ def _extract_proof_binding(raw_body: bytes) -> tuple[str | None, int | None]:
         return None, None
     try:
         parsed = json.loads(raw_body)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None, None
     if not isinstance(parsed, dict):
         return None, None
@@ -96,7 +97,7 @@ def _extract_proof_binding(raw_body: bytes) -> tuple[str | None, int | None]:
         proof_version = -1
     try:
         digest = payload_digest(parsed)
-    except (TypeError, ValueError, UnicodeEncodeError):
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError):
         return None, proof_version
     return digest, proof_version
 
@@ -122,7 +123,7 @@ class UncachedRoute(APIRoute):
             request.state.proof_version = proof_version
             try:
                 response = await handler(request)
-            except HTTPException as refused:
+            except StarletteHTTPException as refused:
                 refused.headers = {**(refused.headers or {}), **NO_STORE}
                 raise
             except RequestValidationError as invalid:
