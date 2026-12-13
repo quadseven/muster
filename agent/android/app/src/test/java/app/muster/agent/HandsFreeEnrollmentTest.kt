@@ -87,13 +87,13 @@ class HandsFreeEnrollmentTest {
             JSONObject().put("request_id", requestId).put("fingerprint", fingerprint).toString(),
         )
 
-    private fun issued() = EnrollmentClient.Transport.Reply(
+    private fun issued(bundle: TestCertificates.IssuedBundle) = EnrollmentClient.Transport.Reply(
         200,
         JSONObject()
-            .put("certificate_pem", "CERT")
-            .put("ca_pem", "CA")
-            .put("not_after", "2026-11-16T00:00:00+00:00")
-            .put("renew_after", "2026-09-17T00:00:00+00:00")
+            .put("certificate_pem", bundle.certificatePem)
+            .put("ca_pem", bundle.caPem)
+            .put("not_after", bundle.notAfter)
+            .put("renew_after", bundle.renewAfter)
             .toString(),
     )
 
@@ -149,7 +149,9 @@ class HandsFreeEnrollmentTest {
     fun theVouchIsCollectedAndTheHandoverIsThrownAway() {
         val handover = Handover(code = "scanned", request = "req-1")
         val identity = Identity()
-        val (hands, transport, _built) = subject(mutableListOf(issued()), handover, identity)
+        val keys = Keys()
+        val bundle = TestCertificates.issueBundle(keys.ensure().publicKey)
+        val (hands, transport, _built) = subject(mutableListOf(issued(bundle)), handover, identity, keys = keys)
 
         assertTrue(hands.advance() is HandsFreeEnrollment.Move.Enrolled)
         assertTrue(identity.hasIdentity())
@@ -163,13 +165,16 @@ class HandsFreeEnrollmentTest {
         // The acceptance criterion, end to end through the states a real device
         // passes: present, wait while a human walks to the console, collect.
         val handover = Handover(code = "scanned")
+        val keys = Keys()
+        val bundle = TestCertificates.issueBundle(keys.ensure().publicKey)
         val (hands, _transport, _built) = subject(
             mutableListOf(
                 accepted(),
                 EnrollmentClient.Transport.Reply(202, "{}"),
-                issued(),
+                issued(bundle),
             ),
             handover,
+            keys = keys,
         )
 
         val slept = mutableListOf<Long>()
@@ -182,6 +187,35 @@ class HandsFreeEnrollmentTest {
 
         assertTrue(move is HandsFreeEnrollment.Move.Enrolled)
         assertEquals(listOf(3_000L, 3_000L), slept)
+    }
+
+    @Test
+    fun anInvalidIssuedCertificateRetriesWithoutSavingOrForgettingTheHandover() {
+        val keys = Keys()
+        val valid = TestCertificates.issueBundle(keys.ensure().publicKey)
+        val invalidBundles = listOf(
+            valid.copy(certificatePem = "not-a-certificate"),
+            TestCertificates.issueBundle(TestCertificates.generateKeyPair().public),
+            valid.copy(caPem = TestCertificates.createRootCa("Wrong CA").pem),
+            valid.copy(renewAfter = "not-a-timestamp"),
+        )
+        val handover = Handover(code = "scanned", request = "req-1")
+        val identity = Identity()
+        val (hands, _transport, _built) = subject(
+            invalidBundles.map { issued(it) }.toMutableList(),
+            handover,
+            identity,
+            keys = keys,
+        )
+
+        repeat(invalidBundles.size) {
+            val move = hands.advance()
+            assertTrue("expected Retry, got $move", move is HandsFreeEnrollment.Move.Retry)
+            assertFalse("invalid certificate must not mark device enrolled", identity.hasIdentity())
+            assertEquals("req-1", handover.requestId())
+            assertEquals("scanned", handover.pairingCode())
+            assertEquals(0, handover.forgotten)
+        }
     }
 
     // ---- refusals --------------------------------------------------------

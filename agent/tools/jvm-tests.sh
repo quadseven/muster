@@ -212,6 +212,16 @@ for t in "$TST"/*Test.kt; do
   fi
 done
 
+# Pure test helper files (non-*Test.kt files with no android.* import), such as
+# shared X.509 certificate builders used across multiple test suites.
+HELPERS=()
+while IFS= read -r h; do
+  case "$(basename "$h")" in
+    *Test.kt) continue ;;
+  esac
+  HELPERS+=("$h")
+done < <(grep -L "^import android\." "$TST"/*.kt | sort)
+
 echo "running ${#TESTS[@]} test files"
 EXTRA=()
 if [ "${1:-}" = "--selftest" ]; then
@@ -224,7 +234,7 @@ fi
 "$JH/bin/java" -cp "$CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
   -nowarn -no-stdlib -no-reflect -jvm-target 17 \
   -cp "$KS:$JUNIT:$HAM:$JSON$BC" -d "$OUT/classes" \
-  "${PURE[@]}" "${TESTS[@]}" "${EXTRA[@]+"${EXTRA[@]}"}" > "$OUT/compile.log" 2>&1
+  "${PURE[@]}" "${TESTS[@]}" "${HELPERS[@]+"${HELPERS[@]}"}" "${EXTRA[@]+"${EXTRA[@]}"}" > "$OUT/compile.log" 2>&1
 rc=$?
 grep -v "^warning:" "$OUT/compile.log"
 
