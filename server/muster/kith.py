@@ -653,24 +653,35 @@ class MemoryRecords:
         ]
         return max(issued, default=None)
 
+    def _effective_revoked_at(self, key_id: str) -> dt.datetime | None:
+        device = self._devices[key_id]
+        return (
+            device.revoked_at
+            or self._revoked_before_wipe.get(key_id)
+            or device.wipe_pending_at
+        )
+
     def certificate_status(self, serial: str) -> CertificateStatus | None:
         for key_id, held in self._certificates.items():
             for certificate in held:
                 if certificate.serial == serial:
                     return CertificateStatus(
                         certificate=certificate,
-                        revoked_at=self._devices[key_id].revoked_at,
+                        revoked_at=self._effective_revoked_at(key_id),
                     )
         return None
 
     def unexpired_revocations(self, at: dt.datetime) -> list[CertificateStatus]:
-        statuses = [
-            CertificateStatus(certificate=certificate, revoked_at=device.revoked_at)
-            for key_id, device in self._devices.items()
-            if device.revoked_at is not None
-            for certificate in self._certificates.get(key_id, [])
-            if certificate.not_after > at
-        ]
+        statuses = []
+        for key_id in self._devices:
+            revoked_at = self._effective_revoked_at(key_id)
+            if revoked_at is None:
+                continue
+            for certificate in self._certificates.get(key_id, []):
+                if certificate.not_after > at:
+                    statuses.append(
+                        CertificateStatus(certificate=certificate, revoked_at=revoked_at)
+                    )
         return sorted(statuses, key=lambda status: status.certificate.serial)
 
     def awaiting_collection(self, request_id: str) -> Certificate | None:
@@ -1476,7 +1487,7 @@ class PostgresRecords:
             cursor.execute(
                 "SELECT c.serial, c.request_id, c.not_before, c.not_after,"
                 "       c.issued_at, c.certificate_pem, c.collected_at,"
-                "       d.revoked_at"
+                "       COALESCE(d.revoked_at, d.revoked_before_wipe_at, d.wipe_pending_at)"
                 "  FROM kith_certificate c"
                 "  JOIN kith_device d ON d.key_id = c.key_id"
                 " WHERE c.serial = %s",
@@ -1492,10 +1503,11 @@ class PostgresRecords:
             cursor.execute(
                 "SELECT c.serial, c.request_id, c.not_before, c.not_after,"
                 "       c.issued_at, c.certificate_pem, c.collected_at,"
-                "       d.revoked_at"
+                "       COALESCE(d.revoked_at, d.revoked_before_wipe_at, d.wipe_pending_at)"
                 "  FROM kith_certificate c"
                 "  JOIN kith_device d ON d.key_id = c.key_id"
-                " WHERE d.revoked_at IS NOT NULL AND c.not_after > %s"
+                " WHERE COALESCE(d.revoked_at, d.revoked_before_wipe_at, d.wipe_pending_at) IS NOT NULL"
+                "   AND c.not_after > %s"
                 " ORDER BY c.serial",
                 (at,),
             )

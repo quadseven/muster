@@ -366,6 +366,8 @@ def _proven_device(
     certificate_pem: str,
     check_in_interval_s: int | None = None,
     expired_detail: str | None = None,
+    *,
+    allow_wipe_pending: bool = False,
 ) -> _ProvenDevice:
     """Which device sent this, or an HTTPException saying why it is nobody.
 
@@ -490,18 +492,21 @@ def _proven_device(
     # reaches the CRL, which is built from these rows.
     if not recorded:
         _record_presented(state, proven, certificate)
-    if member is not None and standing.served(standing.Standing.of(member.device)).refused:
-        # COUNTED AND NAMED. A revoked device that keeps calling is either a
-        # machine nobody switched off or a machine somebody took, and the two
-        # look identical from here - so it is worth being able to see that it is
-        # still trying rather than only that it is being refused.
-        telemetry.event("revoked device refused", key_id=proven)
-        state.telemetry.count("proof.refused", tags=["verdict:revoked"])
-        raise HTTPException(
-            status_code=403,
-            detail=standing.REVOKED_DETAIL,
-            headers=uncached,
-        )
+    if member is not None:
+        given = standing.served(standing.Standing.of(member.device))
+        if given.refused or (given.wipe and not allow_wipe_pending):
+            # COUNTED AND NAMED. A revoked or wipe-pending device that keeps
+            # calling is either a machine nobody switched off or a machine
+            # somebody took, and the two look identical from here - so it is
+            # worth being able to see that it is still trying rather than only
+            # that it is being refused.
+            telemetry.event("revoked device refused", key_id=proven)
+            state.telemetry.count("proof.refused", tags=["verdict:revoked"])
+            raise HTTPException(
+                status_code=403,
+                detail=standing.REVOKED_DETAIL,
+                headers=uncached,
+            )
 
     # LAST SEEN, and this is the only place that can honestly set it. A proof is
     # the one moment muster knows a specific device was reachable and still
@@ -727,7 +732,12 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         # the sort of thing that holds until an intermediary decides otherwise.
         # `UncachedRoute` sets the header, on this answer and every refusal.
         device = _proven_device(
-            state, nonce, signature_b64, certificate_pem, check_in_interval_s
+            state,
+            nonce,
+            signature_b64,
+            certificate_pem,
+            check_in_interval_s,
+            allow_wipe_pending=True,
         )
         proven = device.key_id
         member = device.member
@@ -738,11 +748,10 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         # credentials. `_proven_device` already refused an unreachable store
         # with 503, so this route never falls back to a smaller shared scope.
         role = member.device.role if member is not None else ""
-        # WIPE-PENDING IS THE STATE THAT STILL GETS SERVED. `_proven_device`
-        # above refuses only `revoked_at`, so this member can be both
-        # authenticated and waiting to be erased. The wipe instruction must
-        # arrive BEFORE the refusal, which is exactly the ordering this flag
-        # carries into policy resolution.
+        # WIPE-PENDING IS THE STATE THAT STILL GETS SERVED HERE. `_proven_device`
+        # refuses wipe-pending devices by default, and this route opts in so
+        # the wipe instruction can arrive BEFORE the device acknowledges it and
+        # becomes revoked.
         # REBOOT-REQUESTED IS SERVED THE SAME WAY, for the same reason: it must
         # reach the device before anything could refuse it, and nothing does -
         # `reboot_requested_at` never interacts with `revoked_at` (muster#58).
@@ -787,8 +796,12 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
             # renewal, so nothing muster decided later could reach it before
             # that date. An agent that reads this overwrites its stored value;
             # one that does not ignores an unknown key, as it always has.
-            "renew_after": _isoformat_or_none(
-                _advertised_renew_after(state, proven, certificate_pem)
+            "renew_after": (
+                None
+                if given.wipe
+                else _isoformat_or_none(
+                    _advertised_renew_after(state, proven, certificate_pem)
+                )
             ),
         }
 
@@ -906,14 +919,16 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         """A wipe-pending device says it has received the instruction and is acting on it.
 
         THIS IS THE SECOND HALF OF THE ORDERING. The administrator set
-        `wipe_pending_at`, which `_proven_device` deliberately does NOT refuse,
-        so the wipe file could travel on /v1/device/config. This endpoint is
-        the device's acknowledgement: once it arrives, wipe-pending becomes
-        `revoked_at`, and from then on `_proven_device` refuses the key on
-        every route. A device that wiped without this transition would be able
-        to renew back into the kith as soon as it rebooted.
+        `wipe_pending_at`, which `_proven_device` refuses by default on every
+        other route; only `/v1/device/config` and this route opt in so the wipe
+        file can travel and be acknowledged. Once this arrives, wipe-pending
+        becomes `revoked_at`, and from then on `_proven_device` refuses the key
+        on every route. A device that wiped without this transition would be
+        able to renew back into the kith as soon as it rebooted.
         """
-        device = _proven_device(state, nonce, signature_b64, certificate_pem)
+        device = _proven_device(
+            state, nonce, signature_b64, certificate_pem, allow_wipe_pending=True
+        )
         _acknowledge(state, device, standing.ACK_WIPE)
         return {"key_id": device.key_id, "revoked": True}
 

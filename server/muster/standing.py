@@ -110,6 +110,9 @@ def permits(standing: Standing, verb: str) -> Transition | Refusal:
     if verb in DEVICE_VERBS and standing.revoked:
         # The device channel refuses a revoked key before any verb is read.
         return Refusal(verb, 403, REVOKED_DETAIL)
+    if verb == ACK_REBOOT and standing.wipe_pending:
+        # Only wipe delivery and acknowledgement stay open while an erase is queued.
+        return Refusal(verb, 403, REVOKED_DETAIL)
     if verb == ACK_WIPE and not standing.wipe_pending:
         return Refusal(verb, 409, NOT_WIPE_PENDING_DETAIL)
     if verb == ACK_REBOOT and not standing.reboot_requested:
