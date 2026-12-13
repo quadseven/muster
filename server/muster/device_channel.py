@@ -30,6 +30,7 @@ import contextlib
 from dataclasses import dataclass
 import datetime as dt
 import json
+import threading
 import time
 from typing import TYPE_CHECKING, Annotated, Callable
 
@@ -1285,72 +1286,74 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         # AN ARMED SHORT RENEWAL SKIPS IT: one administrator action, one
         # certificate, and refusing after `take` would spend the request.
         #
-        # NOT ATOMIC with the issuance below, so two renewals racing inside one
-        # request's time can both pass. The storm this bounds is sequential,
-        # one per check-in; the race is bounded by the device's own concurrency.
-        if armed is None:
-            with refusing(
-                state,
-                kith_store.Unreachable,
-                detail="the kith store is unreachable, so muster cannot tell "
-                       "when this device last renewed. Retry.",
-            ):
-                last = state.kith.latest_issued(proven, state.kith.now())
-            if last is not None and state.kith.now() - last < RENEWAL_SPACING:
-                again = last + RENEWAL_SPACING
-                state.telemetry.count(
-                    "device.renew.refused", tags=["reason:recently-issued"]
-                )
-                telemetry.event(
-                    "renewal refused as recently issued",
-                    key_id=proven, old_serial=f"{current.serial_number:X}",
-                    last_issued=last.isoformat(), trigger=said,
-                )
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"a certificate was issued to this device recently; "
-                           f"renew again from {again.isoformat()}",
-                )
+        # `_renewal_guard` serializes the spacing check, certificate signing,
+        # and issuance recording per device within this replica so concurrent
+        # renewals for one key cannot pass the check together while different
+        # devices continue to renew in parallel.
+        with _renewal_guard(state, proven):
+            if armed is None:
+                with refusing(
+                    state,
+                    kith_store.Unreachable,
+                    detail="the kith store is unreachable, so muster cannot tell "
+                           "when this device last renewed. Retry.",
+                ):
+                    last = state.kith.latest_issued(proven, state.kith.now())
+                if last is not None and state.kith.now() - last < RENEWAL_SPACING:
+                    again = last + RENEWAL_SPACING
+                    state.telemetry.count(
+                        "device.renew.refused", tags=["reason:recently-issued"]
+                    )
+                    telemetry.event(
+                        "renewal refused as recently issued",
+                        key_id=proven, old_serial=f"{current.serial_number:X}",
+                        last_issued=last.isoformat(), trigger=said,
+                    )
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"a certificate was issued to this device recently; "
+                               f"renew again from {again.isoformat()}",
+                    )
 
-        identity = _issue_renewal(
-            state, proven, csr.public_bytes(serialization.Encoding.DER),
-            device_name, armed,
-        )
+            identity = _issue_renewal(
+                state, proven, csr.public_bytes(serialization.Encoding.DER),
+                device_name, armed,
+            )
 
-        # HANDED BACK HERE, NOT LEFT TO BE COLLECTED. Enrollment issues into
-        # the kith and makes the device poll, because there a human has to
-        # vouch in between. Here the proof already happened in this request, so a
-        # collection step would only add a second round trip and a request id
-        # that has to travel.
-        now = state.kith.now()
-        state.kith.issued(
-            kith_store.Device(
-                key_id=proven,
-                fingerprint=fingerprint(_spki_der(csr.public_key())),
-                name=device_name,
-                first_seen=now,
-                last_seen=now,
-                # EMPTY, WHICH PRESERVES. `record_issuance` refuses to let an
-                # empty role overwrite a set one - written for exactly this, so a
-                # re-enrolment cannot silently strip a device. Reading the role
-                # out of the kith to write it back would turn every renewal into
-                # a store read that could fail, to achieve what leaving it blank
-                # already achieves.
-                role="",
-            ),
-            kith_store.Certificate(
-                serial=f"{identity.serial:X}",
-                request_id=f"renew-{identity.serial:X}",
-                not_before=identity.not_before,
-                not_after=identity.not_after,
-                issued_at=now,
-                certificate_pem=identity.certificate_pem.decode(),
-                # COLLECTED AT ONCE, because it was: the bytes are in this
-                # response. Leaving it NULL would make every renewed certificate
-                # look like one a device never picked up.
-                collected_at=now,
-            ),
-        )
+            # HANDED BACK HERE, NOT LEFT TO BE COLLECTED. Enrollment issues into
+            # the kith and makes the device poll, because there a human has to
+            # vouch in between. Here the proof already happened in this request, so a
+            # collection step would only add a second round trip and a request id
+            # that has to travel.
+            now = state.kith.now()
+            state.kith.issued(
+                kith_store.Device(
+                    key_id=proven,
+                    fingerprint=fingerprint(_spki_der(csr.public_key())),
+                    name=device_name,
+                    first_seen=now,
+                    last_seen=now,
+                    # EMPTY, WHICH PRESERVES. `record_issuance` refuses to let an
+                    # empty role overwrite a set one - written for exactly this, so a
+                    # re-enrolment cannot silently strip a device. Reading the role
+                    # out of the kith to write it back would turn every renewal into
+                    # a store read that could fail, to achieve what leaving it blank
+                    # already achieves.
+                    role="",
+                ),
+                kith_store.Certificate(
+                    serial=f"{identity.serial:X}",
+                    request_id=f"renew-{identity.serial:X}",
+                    not_before=identity.not_before,
+                    not_after=identity.not_after,
+                    issued_at=now,
+                    certificate_pem=identity.certificate_pem.decode(),
+                    # COLLECTED AT ONCE, because it was: the bytes are in this
+                    # response. Leaving it NULL would make every renewed certificate
+                    # look like one a device never picked up.
+                    collected_at=now,
+                ),
+            )
         # EVERYTHING muster#22's scheduled-renewal check needs, on one line:
         # which device, which certificate it gave up and which it got, what
         # started the request, and whether this was the one short issuance.
@@ -1386,6 +1389,37 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
 # (`short_renewal.MIN_HOURS`), so the renewal after a short one is never held
 # past that certificate's expiry.
 RENEWAL_SPACING = dt.timedelta(hours=1)
+
+
+@contextlib.contextmanager
+def _renewal_guard(state: State, key_id: str):
+    """Serialize renewal spacing, signing, and recording per device.
+
+    Acquires `state.renewal_lock` only long enough to fetch or create the
+    per-device lock and bump its waiter count; the device lock itself is held
+    outside `state.renewal_lock` so different devices renew concurrently. The
+    waiter count removes idle entries in `finally` so the registry cannot grow
+    without bound.
+    """
+    with state.renewal_lock:
+        entry = state.renewal_locks.get(key_id)
+        if entry is None:
+            device_lock = threading.Lock()
+            waiters = 0
+        else:
+            device_lock, waiters = entry
+        state.renewal_locks[key_id] = (device_lock, waiters + 1)
+    try:
+        with device_lock:
+            yield
+    finally:
+        with state.renewal_lock:
+            current_lock, waiters = state.renewal_locks[key_id]
+            left = waiters - 1
+            if left:
+                state.renewal_locks[key_id] = (current_lock, left)
+            else:
+                del state.renewal_locks[key_id]
 
 
 # What a device may say started its renewal. Anything else is logged as
