@@ -29,7 +29,7 @@ from cryptography.x509.oid import NameOID
 from fastapi.testclient import TestClient
 from starlette.routing import Host
 
-from muster import console
+from muster import console, telemetry
 from muster import kith as kith_store
 from muster.api import State, create_app
 from muster.device_channel import _take_diagnostic_slot
@@ -78,6 +78,7 @@ def state(clock):
             clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
         ),
         sign_in=_ADMIN_PROVIDER.sign_in(),
+        telemetry=telemetry.Telemetry(record=True),
     )
 
 
@@ -304,6 +305,7 @@ def _proving_replica(clock, records, authority):
             ca_chain=authority.certificate_chain,
             store=records,
         ),
+        telemetry=telemetry.Telemetry(record=True),
     )
     return state, TestClient(create_app(state))
 
@@ -2554,6 +2556,7 @@ def _kith_state(records=None, clock_=None):
         ),
         sign_in=_ADMIN_PROVIDER.sign_in(),
         kith=kith_store.Kith(records, clock=at),
+        telemetry=telemetry.Telemetry(record=True),
     )
     return state, records
 

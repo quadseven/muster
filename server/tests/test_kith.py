@@ -373,7 +373,7 @@ def test_a_failed_store_is_left_alone_for_the_cooldown(kith, records, clock):
 def test_the_cooldown_ends_and_the_store_is_tried_again(records, clock):
     from muster import telemetry
 
-    emitter = telemetry.Telemetry()
+    emitter = telemetry.Telemetry(record=True)
     kith = Kith(records, clock=clock, emitter=emitter)
     records.up = False
     kith.issued(a_device(), a_certificate("AAAA"))
@@ -401,7 +401,7 @@ def test_recovery_is_declared_on_a_success_and_never_on_the_clock(records, clock
     """
     from muster import telemetry
 
-    emitter = telemetry.Telemetry()
+    emitter = telemetry.Telemetry(record=True)
     kith = Kith(records, clock=clock, emitter=emitter)
     records.up = False
     kith.issued(a_device(), a_certificate("AAAA"))
@@ -429,7 +429,7 @@ def test_an_outage_with_nothing_owed_does_not_announce_recovery_each_retry(
     """
     from muster import telemetry
 
-    emitter = telemetry.Telemetry()
+    emitter = telemetry.Telemetry(record=True)
     kith = Kith(records, clock=clock, emitter=emitter)
     records.up = False
 
@@ -454,7 +454,7 @@ def test_the_backlog_is_bounded_and_says_when_it_drops_something(records, clock)
     """
     from muster import telemetry
 
-    emitter = telemetry.Telemetry()
+    emitter = telemetry.Telemetry(record=True)
     kith = Kith(records, clock=clock, emitter=emitter, backlog_max=3)
     records.up = False
 
@@ -560,7 +560,7 @@ def test_a_row_the_store_will_never_accept_is_dropped_rather_than_retried_foreve
     """
     from muster import telemetry
 
-    emitter = telemetry.Telemetry()
+    emitter = telemetry.Telemetry(record=True)
     kith = Kith(Rejecting("BAD"), clock=clock, emitter=emitter)
 
     kith.issued(a_device(key=b"device-one"), a_certificate("BAD", request_id="r1"))
@@ -1334,7 +1334,7 @@ def test_a_mistyped_dsn_defers_rather_than_discarding_every_device(clock):
     def refuse_to_parse(dsn, timeout):
         raise psycopg.ProgrammingError(f"invalid connection option in {dsn!r}")
 
-    emitter = telemetry.Telemetry()
+    emitter = telemetry.Telemetry(record=True)
     records = kith_store.PostgresRecords("nonsense://x", connect=refuse_to_parse)
     kith = Kith(records, clock=clock, emitter=emitter)
 
@@ -1431,7 +1431,7 @@ def test_a_read_the_store_refuses_does_not_open_the_breaker():
 
     from muster import telemetry
 
-    emitter = telemetry.Telemetry()
+    emitter = telemetry.Telemetry(record=True)
     kith = kith_store.Kith(records=Refusing(), clock=Clock(), emitter=emitter)
 
     with pytest.raises(kith_store.Unreachable) as refused:
