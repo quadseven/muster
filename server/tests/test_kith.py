@@ -21,6 +21,7 @@ from __future__ import annotations
 import datetime as dt
 import os
 import threading
+import time
 
 import pytest
 
@@ -2826,3 +2827,139 @@ def test_postgres_records_renewal_sql_uses_admin_renewal_table():
     sql, params = connection.log[-1]
     assert "DELETE FROM admin_renewal" in sql
     assert params == ("hash-1", "owner-a")
+
+
+class _TrackingCursor:
+    rowcount = 1
+
+    def __init__(self, connection: _TrackingConnection) -> None:
+        self._connection = connection
+        self._last_sql = ""
+
+    def __enter__(self) -> _TrackingCursor:
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+    def execute(self, sql: str, params=None) -> None:
+        self._last_sql = sql
+        self._connection.run_guarded()
+
+    def fetchone(self):
+        if "SELECT COUNT(*)" in self._last_sql:
+            return (0,)
+        return None
+
+    def fetchall(self):
+        return []
+
+
+class _TrackingConnection:
+    """Fake psycopg connection that raises OperationalError on concurrent use."""
+
+    def __init__(self, stats: dict[str, int], *, delay_s: float = 0.01) -> None:
+        self._guard = threading.Lock()
+        self._active = 0
+        self._stats = stats
+        self._delay_s = delay_s
+
+    def _enter_use(self) -> None:
+        import psycopg
+
+        with self._guard:
+            self._active += 1
+            if self._active > 1:
+                self._stats["collisions"] += 1
+                raise psycopg.OperationalError(
+                    "concurrent use of unsynchronized single psycopg connection"
+                )
+
+    def _exit_use(self) -> None:
+        with self._guard:
+            self._active -= 1
+
+    def run_guarded(self) -> None:
+        self._enter_use()
+        try:
+            time.sleep(self._delay_s)
+        finally:
+            self._exit_use()
+
+    def cursor(self) -> _TrackingCursor:
+        return _TrackingCursor(self)
+
+    def commit(self) -> None:
+        self.run_guarded()
+
+    def close(self) -> None:
+        with self._guard:
+            self._stats["closes"] += 1
+
+
+def test_postgres_records_serializes_concurrent_challenge_and_crl_requests():
+    """Concurrent POST /v1/auth/challenge and CRL fetches share one PostgresRecords
+    connection without collisions, 503 responses, extra sockets, or tripping Kith."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fastapi.testclient import TestClient
+
+    from muster.api import State, create_app
+    from muster.ca import Authority
+    from muster.enroll import Enrollment
+    from muster.proof import Proofs
+
+    stats = {"opens": 0, "closes": 0, "collisions": 0}
+    open_guard = threading.Lock()
+
+    def connect(_dsn: str, _timeout: int) -> _TrackingConnection:
+        with open_guard:
+            stats["opens"] += 1
+        return _TrackingConnection(stats)
+
+    records = kith_store.PostgresRecords("postgresql://x", connect=connect)
+    authority = Authority.create(
+        "muster test CA",
+        clock=lambda: START - dt.timedelta(days=1),
+        crl_url="http://crl.example.test/",
+        ocsp_url="http://ocsp.example.test/",
+    )
+    kith = Kith(records, clock=lambda: START)
+    app = create_app(
+        State(
+            enrollment=Enrollment(clock=lambda: START.timestamp(), store=records),
+            authority=authority,
+            proofs=Proofs(
+                clock=lambda: START.timestamp(),
+                ca_certificate=authority.certificate_chain[0],
+                ca_chain=authority.certificate_chain,
+                store=records,
+            ),
+            kith=kith,
+        )
+    )
+
+    barrier = threading.Barrier(12)
+
+    def call_challenge(client: TestClient) -> int:
+        barrier.wait(timeout=5.0)
+        return client.post("/v1/auth/challenge").status_code
+
+    def call_crl(client: TestClient) -> int:
+        barrier.wait(timeout=5.0)
+        return client.get("/", headers={"Host": "crl.example.test"}).status_code
+
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=12) as pool:
+        challenge_futures = [pool.submit(call_challenge, client) for _ in range(6)]
+        crl_futures = [pool.submit(call_crl, client) for _ in range(6)]
+        challenge_statuses = [f.result() for f in challenge_futures]
+        crl_statuses = [f.result() for f in crl_futures]
+        ready = client.get("/readyz")
+
+    assert stats["collisions"] == 0
+    assert stats["opens"] == 1
+    assert challenge_statuses == [201] * 6
+    assert crl_statuses == [200] * 6
+    assert ready.status_code == 200
+    assert ready.json()["kith"]["state"] == "ok"
+

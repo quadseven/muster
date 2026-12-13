@@ -4,8 +4,9 @@ muster is a device enrollment and identity plane. A device generates a private
 key it never sends anywhere, presents a certificate signing request with a
 short-lived pairing code, an administrator vouches for exactly one enrollment,
 and muster issues a short-lived client certificate. That certificate **is** the
-device's identity and its membership. It renews itself, and revocation is simply
-not renewing it.
+device's identity and its membership. It renews itself; passive lapse is what
+happens when a certificate expires without renewal, while explicit revocation
+is an administrator cutting a device off via `POST /v1/kith/{key_id}/revoke`.
 
 On top of that identity, muster pushes and pulls configuration: what a device is
 restricted from doing, which applications it shows, how those applications are
@@ -290,9 +291,11 @@ Two refusals matter most. A self-signed certificate is rejected, because signing
 correctly proves possession of *a* key, not that muster vouched for it. And a
 certificate that merely *claims* our issuer name is rejected, because an issuer
 name is a string an attacker puts in their own certificate and only the
-signature says otherwise. A lapsed certificate is refused at the point of use,
-because not renewing **is** the revocation mechanism and a mechanism enforced
-nowhere is not one.
+signature says otherwise. `_proven_device` refuses both lapsed and revoked
+certificates at the point of use, so a cut-off device cannot fetch policy or
+renew its way back; for relying parties outside muster,
+`server/muster/revocation.py` and `server/muster/routes_revocation.py` serve
+signed CRL and OCSP views of the same kith state.
 
 Every device-facing route that needs an identity goes through this one function.
 A second authentication scheme for the second thing a device asks for is a

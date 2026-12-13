@@ -44,7 +44,9 @@ ADMINISTRATOR_VERBS = (REBOOT, CALL_OFF_REBOOT, WIPE, CALL_OFF_WIPE, REVOKE, REA
 DEVICE_VERBS = (ACK_WIPE, ACK_REBOOT)
 VERBS = ADMINISTRATOR_VERBS + DEVICE_VERBS
 
-REVOKED_DETAIL = "this device has been revoked"
+REVOKED_DETAIL = (
+    "this device has been revoked; readmit it in the console or re-enroll it"
+)
 NOT_WIPE_PENDING_DETAIL = "this device is not waiting to be wiped"
 NOT_REBOOT_REQUESTED_DETAIL = "this device was not asked to reboot"
 REBOOT_REVOKED_DETAIL = "this device is revoked; readmit it before asking it to reboot"

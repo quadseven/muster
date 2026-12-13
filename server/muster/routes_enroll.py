@@ -100,6 +100,11 @@ _STORE_DOWN = (
     "the enrollment store is unreachable; retry - do not start a new enrollment"
 )
 
+_NO_SUCH_REQUEST = (
+    "enrollment request was not found or was already collected; "
+    "start a new enrollment if this device still needs a certificate"
+)
+
 
 def _store_down(state: "State") -> HTTPException:
     state.telemetry.count("enroll.store.unreachable")
@@ -496,7 +501,7 @@ def register(app: FastAPI, state: State, admin) -> None:
         # request, and asking the store anyway lets a NUL byte become a
         # refused statement on an open route.
         if not _REQUEST_ID.match(request_id):
-            raise HTTPException(status_code=404, detail="no such request")
+            raise HTTPException(status_code=404, detail=_NO_SUCH_REQUEST)
 
         try:
             waiting = state.enrollment.is_pending(request_id)
@@ -550,7 +555,7 @@ def register(app: FastAPI, state: State, admin) -> None:
             ) from unreachable
 
         if held is None:
-            raise HTTPException(status_code=404, detail="no such request")
+            raise HTTPException(status_code=404, detail=_NO_SUCH_REQUEST)
 
         state.kith.collected(request_id)
         state.telemetry.count("enroll.collect.from_store")

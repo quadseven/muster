@@ -604,7 +604,7 @@ def _not_signed_in_page(state: "State", detail: str) -> HTMLResponse:
     detail = html.escape(detail)
     nonce = secrets.token_urlsafe(16)
     body = (
-        "<!doctype html><meta charset=utf-8><title>Muster</title>"
+        '<!doctype html><html lang="en"><meta charset=utf-8><title>Muster</title>'
         f"<style nonce=\"{nonce}\">"
         "body{margin:0;background:#FAF7F2;color:#1D1F23;"
         "font:16px/1.6 Satoshi,ui-sans-serif,-apple-system,system-ui,sans-serif}"
@@ -613,7 +613,7 @@ def _not_signed_in_page(state: "State", detail: str) -> HTMLResponse:
         "a{color:#1D1F23}</style>"
         "<main><h1>Not signed in</h1>"
         f"<p>{detail}</p>"
-        '<p><a href="/">Back to Muster</a></p></main>'
+        '<p><a href="/">Back to Muster</a></p></main></html>'
     )
     response = _page(body, nonce)
     response.status_code = 403
