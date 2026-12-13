@@ -6,6 +6,17 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
+ * Thrown when a transport call is attempted with no muster server URL configured.
+ *
+ * Subclasses [IllegalArgumentException] so existing callers stay compatible,
+ * while [EnrollmentClient] can distinguish missing local configuration from a
+ * transient network outage instead of retrying indefinitely.
+ */
+class NotConfiguredException(
+    message: String = "no muster server configured on this device",
+) : IllegalArgumentException(message)
+
+/**
  * HttpURLConnection, which is enough and ships with the platform.
  *
  * No OkHttp, no Retrofit: this makes a handful of request shapes to one host,
@@ -66,8 +77,7 @@ class HttpTransport(
      * reason, and a 404 body is worth having in the log.
      */
     override fun postForBytes(path: String, body: String): AssetClient.Transport.BytesReply {
-        require(baseUrl.isNotBlank()) { "no muster server configured on this device" }
-        val connection = (URL(baseUrl.trimEnd('/') + path).openConnection() as HttpURLConnection)
+        val connection = (URL(requireBaseUrl() + path).openConnection() as HttpURLConnection)
         connection.requestMethod = "POST"
         connection.connectTimeout = connectTimeoutMs
         connection.readTimeout = readTimeoutMs
@@ -108,12 +118,16 @@ class HttpTransport(
         }
     }
 
+    private fun requireBaseUrl(): String {
+        if (baseUrl.isBlank()) {
+            throw NotConfiguredException("no muster server configured on this device")
+        }
+        return baseUrl.trimEnd('/')
+    }
+
     private fun request(path: String, method: String, body: String?):
         EnrollmentClient.Transport.Reply {
-        require(baseUrl.isNotBlank()) {
-            "no muster server configured on this device"
-        }
-        val connection = (URL(baseUrl.trimEnd('/') + path).openConnection() as HttpURLConnection)
+        val connection = (URL(requireBaseUrl() + path).openConnection() as HttpURLConnection)
         connection.requestMethod = method
         connection.connectTimeout = connectTimeoutMs
         connection.readTimeout = readTimeoutMs

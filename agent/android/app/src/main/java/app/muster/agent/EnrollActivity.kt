@@ -101,6 +101,9 @@ class EnrollActivity : Activity() {
                 polling = false
                 say(step.reason)
             }
+            is EnrollmentFlow.Step.Waiting -> {
+                say("Waiting for an administrator to approve this device.")
+            }
             is EnrollmentFlow.Step.Retry -> {
                 // Re-present the SAME code. An empty one here was a bug: it
                 // would burn an attempt against the server on a code the
@@ -120,8 +123,14 @@ class EnrollActivity : Activity() {
             val step = flow.collect(requestId)
             main.post {
                 when (step) {
-                    is EnrollmentFlow.Step.Retry ->
+                    is EnrollmentFlow.Step.Waiting -> {
+                        say("Waiting for an administrator to approve this device.")
                         main.postDelayed({ poll(requestId) }, step.afterSeconds * 1000)
+                    }
+                    is EnrollmentFlow.Step.Retry -> {
+                        say("${step.detail} - retrying in ${step.afterSeconds}s")
+                        main.postDelayed({ poll(requestId) }, step.afterSeconds * 1000)
+                    }
                     else -> handle(step)
                 }
             }
