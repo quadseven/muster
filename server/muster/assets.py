@@ -12,6 +12,7 @@ import hashlib
 import os
 import pathlib
 import re
+import stat
 import tempfile
 from dataclasses import dataclass
 
@@ -113,8 +114,8 @@ def _read_bytes(path: pathlib.Path) -> bytes:
     return path.read_bytes()
 
 
-def _locate(root: pathlib.Path, name: str) -> pathlib.Path:
-    """The file behind a name, contained in the store, or `Unknown`.
+def _locate(root: pathlib.Path, name: str) -> tuple[pathlib.Path, os.stat_result]:
+    """The file behind a name and its stat result, contained in the store, or `Unknown`.
 
     RESOLVED AND THEN CONTAINED, rather than "refuse every symlink".
 
@@ -135,7 +136,7 @@ def _locate(root: pathlib.Path, name: str) -> pathlib.Path:
     a link to /etc/muster/ca does not.
 
     ONE BOUNDED TOUCH, like the listing and the read. `resolve` and
-    `is_file` stat every component of the path on the share, so run on the
+    `stat` touch every component of the path on the share, so run on the
     request thread they would hang it on a wedged mount exactly as an
     unbounded read would - the thread this module exists to get back.
     """
@@ -146,18 +147,59 @@ def _locate(root: pathlib.Path, name: str) -> pathlib.Path:
         # RuntimeError is a symlink loop. Both are "no such asset" to the
         # caller, for the reason `Unknown` gives.
         raise Unknown(f"no asset named '{name}': {exc}") from exc
-    if not path.is_relative_to(real_root) or not path.is_file():
+    if not path.is_relative_to(real_root):
         raise Unknown(f"no asset named '{name}'")
-    return path
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        raise Unreadable(f"'{name}' could not be measured: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise Unknown(f"no asset named '{name}'")
+    return path, st
 
 
 def _list_names(root: pathlib.Path) -> list[str]:
     """Isolated for the same reason as `_read_bytes`."""
-    return sorted(
-        entry.name
-        for entry in root.iterdir()
-        if _NAME.match(entry.name) and entry.is_file()
-    )
+    with os.scandir(root) as entries:
+        return sorted(
+            entry.name
+            for entry in entries
+            if _NAME.match(entry.name) and entry.is_file(follow_symlinks=True)
+        )
+
+
+def _fetch_bytes(root: pathlib.Path, name: str) -> bytes:
+    """Locate, size-check, and read one asset inside a single storage touch."""
+    try:
+        path, st = _locate(root, name)
+    except Unknown:
+        # NOT `self.names()`, which folds a wedged share into an empty list
+        # for /readyz's sake. Here that would turn "the share stopped
+        # answering" into "check the PVC": a 503 either way, but the wrong
+        # metric, and the wrong place for an operator to go and look.
+        try:
+            held = _list_names(root)
+        except OSError:
+            held = []
+        if not held:
+            # See NoSource. An empty store is a deleted secret at least as often
+            # as it is a store nobody has filled, and only one of those two
+            # readings sends somebody to look at the right thing.
+            raise NoSource(
+                f"the asset store {root} holds nothing. An empty store is "
+                "not the same as a missing asset - check the muster-assets PVC."
+            ) from None
+        raise
+    if st.st_size > MAX_BYTES:
+        raise TooLarge(
+            f"'{name}' is {st.st_size} bytes and muster serves at most {MAX_BYTES}"
+        )
+    try:
+        return _read_bytes(path)
+    except OSError as exc:
+        raise Unreadable(
+            f"'{name}' is in the store and could not be read: {exc}"
+        ) from exc
 
 
 def _replace_file(root: pathlib.Path, name: str, content: bytes) -> None:
@@ -307,37 +349,11 @@ class Assets:
             # unwedge a mount.
             return []
 
-    def status(self) -> dict:
-        """Said out loud at boot and on /readyz.
-
-        `assets` IS THE FIELD THAT MATTERS, for the reason `policy.status`
-        reports a count rather than a boolean: an absent optional secret volume
-        still produces a readable, empty directory.
-        """
-        # ASKED ONCE, because on a wedged share each call costs the timeout and
-        # this runs on /readyz every ten seconds.
-        reachable = self.root is not None and self.reachable()
-        return {
-            "directory": self.configured or (str(self.root) if self.root else ""),
-            # `readable` NOW MEANS "muster can actually read it", not "a path was
-            # configured". On a Secret volume those were the same thing; on a
-            # share that can stop answering they are not, and the whole point of
-            # this field is to tell a live store from one that is gone.
-            "readable": reachable,
-            "assets": len(self.names()) if reachable else 0,
-        }
-
-    def reachable(self) -> bool:
-        """Does the storage answer at all, within the bound?
-
-        Separate from `names()` because "the share is gone" and "the share is
-        empty" are different answers and only one of them is an operator's
-        fault.
-        """
+    def _probe_names(self) -> list[str] | None:
         if self.root is None:
-            return False
+            return None
         try:
-            _bounded(_list_names, self.root)
+            return _bounded(_list_names, self.root)
         except (OSError, Unavailable) as gone:
             # SAID OUT LOUD, because this used to be swallowed in silence. A
             # stalled share then looked identical to a healthy one in the log:
@@ -350,8 +366,36 @@ class Assets:
                 detail=str(gone),
                 seconds=STORAGE_TIMEOUT_S,
             )
-            return False
-        return True
+            return None
+
+    def status(self) -> dict:
+        """Said out loud at boot and on /readyz.
+
+        `assets` IS THE FIELD THAT MATTERS, for the reason `policy.status`
+        reports a count rather than a boolean: an absent optional secret volume
+        still produces a readable, empty directory.
+        """
+        # ASKED ONCE, because on a wedged share each call costs the timeout and
+        # this runs on /readyz every ten seconds.
+        held = self._probe_names()
+        return {
+            "directory": self.configured or (str(self.root) if self.root else ""),
+            # `readable` NOW MEANS "muster can actually read it", not "a path was
+            # configured". On a Secret volume those were the same thing; on a
+            # share that can stop answering they are not, and the whole point of
+            # this field is to tell a live store from one that is gone.
+            "readable": held is not None,
+            "assets": len(held) if held is not None else 0,
+        }
+
+    def reachable(self) -> bool:
+        """Does the storage answer at all, within the bound?
+
+        Separate from `names()` because "the share is gone" and "the share is
+        empty" are different answers and only one of them is an operator's
+        fault.
+        """
+        return self._probe_names() is not None
 
     def fetch(self, name: str) -> Asset:
         """One asset, or a refusal that says which kind of nothing this is."""
@@ -360,38 +404,9 @@ class Assets:
                 "this muster has no asset store, so it cannot serve a file "
                 f"(MUSTER_ASSET_DIR={self.configured or 'unset'})"
             )
-        # NOT `self.names()`, which folds a wedged share into an empty list
-        # for /readyz's sake. Here that would turn "the share stopped
-        # answering" into "check the PVC": a 503 either way, but the wrong
-        # metric, and the wrong place for an operator to go and look.
-        try:
-            held = _bounded(_list_names, self.root)
-        except OSError:
-            held = []
-        if not held:
-            # See NoSource. An empty store is a deleted secret at least as often
-            # as it is a store nobody has filled, and only one of those two
-            # readings sends somebody to look at the right thing.
-            raise NoSource(
-                f"the asset store {self.root} holds nothing. An empty store is "
-                "not the same as a missing asset - check the muster-assets PVC."
-            )
         if not _NAME.match(name or ""):
             raise Unknown(f"'{name}' is not a name an asset can have")
-
-        path = _bounded(_locate, self.root, name)
-        try:
-            size = _bounded(lambda p: p.stat().st_size, path)
-        except OSError as exc:
-            raise Unreadable(f"'{name}' could not be measured: {exc}") from exc
-        if size > MAX_BYTES:
-            raise TooLarge(
-                f"'{name}' is {size} bytes and muster serves at most {MAX_BYTES}"
-            )
-        try:
-            content = _bounded(_read_bytes, path)
-        except OSError as exc:
-            raise Unreadable(f"'{name}' is in the store and could not be read: {exc}") from exc
+        content = _bounded(_fetch_bytes, self.root, name)
         return Asset(name=name, content=content, digest=hashlib.sha256(content).hexdigest())
 
     def put(self, name: str, content: bytes) -> Asset:
