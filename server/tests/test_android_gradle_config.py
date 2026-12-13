@@ -63,18 +63,23 @@ def test_app_build_gradle_declares_cross_language_test_output() -> None:
     assert 'outputs.dir(layout.buildDirectory.dir("cross-language"))' in text
 
 
+def _has_relative_file_input(text: str, path: str) -> bool:
+    lines = [line.strip() for line in text.splitlines()]
+    for idx, line in enumerate(lines):
+        if not (line.startswith("inputs.file(") and path in line):
+            continue
+        chain = [line]
+        for cont in lines[idx + 1 :]:
+            if not cont.startswith("."):
+                break
+            chain.append(cont)
+        if any(".withPathSensitivity(PathSensitivity.RELATIVE)" in part for part in chain):
+            return True
+    return False
+
+
 def test_app_build_gradle_declares_external_test_inputs() -> None:
     text = _app_build_gradle()
 
-    assert re.search(
-        r'inputs\.file\([^\n]*server/muster/assets\.py[^\n]*\)'
-        r'(?:\s*\.\w+\([^\n]*\))*'
-        r'\s*\.withPathSensitivity\(PathSensitivity\.RELATIVE\)',
-        text,
-    )
-    assert re.search(
-        r'inputs\.file\([^\n]*src/main/AndroidManifest\.xml[^\n]*\)'
-        r'(?:\s*\.\w+\([^\n]*\))*'
-        r'\s*\.withPathSensitivity\(PathSensitivity\.RELATIVE\)',
-        text,
-    )
+    assert _has_relative_file_input(text, "server/muster/assets.py")
+    assert _has_relative_file_input(text, "src/main/AndroidManifest.xml")
