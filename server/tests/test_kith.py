@@ -1203,6 +1203,135 @@ def test_the_challenge_sweep_is_one_delete_on_the_indexed_expiry():
     assert "((issued_at + ttl_s))" in kith_store.SCHEMA.read_text()
 
 
+def test_postgres_put_challenge_sweeps_and_enforces_cap_without_dropping_connection():
+    """When active challenges reach the cap, PostgresRecords sweeps expired
+    rows, checks the bounded count, refuses with ChallengesFull, skips INSERT,
+    and keeps the healthy connection open."""
+    from muster.proof import Challenge, ChallengesFull
+
+    full_conn = FakeConnection(rows=[(3,)])
+    full_records = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: full_conn, max_challenges=3
+    )
+    with pytest.raises(ChallengesFull):
+        full_records.put_challenge(Challenge(nonce="n-full", issued_at=1000.0, ttl_s=120.0))
+
+    assert any(
+        "DELETE FROM proof_challenge WHERE issued_at + ttl_s <= %s" in sql
+        and params == (1000.0,)
+        for sql, params in full_conn.log
+    )
+    assert any(
+        "SELECT COUNT(*)" in sql and "LIMIT %s" in sql and params == (1000.0, 3)
+        for sql, params in full_conn.log
+    )
+    assert not any("INSERT INTO proof_challenge" in sql for sql, _ in full_conn.log)
+    assert not full_conn.closed
+
+    ok_conn = FakeConnection(rows=[(2,)])
+    ok_records = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: ok_conn, max_challenges=3
+    )
+    ok_records.put_challenge(Challenge(nonce="n-ok", issued_at=1000.0, ttl_s=120.0))
+    assert any(
+        "INSERT INTO proof_challenge" in sql and params == ("n-ok", 1000.0, 120.0)
+        for sql, params in ok_conn.log
+    )
+
+
+def test_memory_challenge_cap_sweeps_expired_before_rejecting():
+    from muster.proof import Challenge, ChallengesFull
+
+    records = MemoryRecords(max_challenges=2)
+    records.put_challenge(Challenge(nonce="n-1", issued_at=100.0, ttl_s=60.0))
+    records.put_challenge(Challenge(nonce="n-2", issued_at=110.0, ttl_s=60.0))
+
+    with pytest.raises(ChallengesFull):
+        records.put_challenge(Challenge(nonce="n-3", issued_at=120.0, ttl_s=60.0))
+
+    # Taking one frees a slot.
+    taken = records.take_challenge("n-1")
+    assert taken is not None and taken.nonce == "n-1"
+    records.put_challenge(Challenge(nonce="n-3", issued_at=120.0, ttl_s=60.0))
+
+    with pytest.raises(ChallengesFull):
+        records.put_challenge(Challenge(nonce="n-4", issued_at=130.0, ttl_s=60.0))
+
+    # Once n-2 expires at t=170, inserting at t=170 sweeps it before checking cap.
+    records.put_challenge(Challenge(nonce="n-4", issued_at=170.0, ttl_s=60.0))
+    assert sorted(c.nonce for c in records.list_challenges()) == ["n-3", "n-4"]
+
+
+def test_memory_challenge_sweep_orders_mixed_ttls_and_handles_churn():
+    from muster.proof import Challenge
+
+    records = MemoryRecords(max_challenges=4)
+    records.put_challenge(Challenge(nonce="long", issued_at=100.0, ttl_s=100.0))
+    records.put_challenge(Challenge(nonce="short", issued_at=100.0, ttl_s=10.0))
+    records.put_challenge(Challenge(nonce="mid", issued_at=100.0, ttl_s=50.0))
+
+    assert records.sweep_challenges(105.0) == 0
+    assert records.sweep_challenges(110.0) == 1
+    assert sorted(c.nonce for c in records.list_challenges()) == ["long", "mid"]
+
+    assert records.sweep_challenges(150.0) == 1
+    assert [c.nonce for c in records.list_challenges()] == ["long"]
+
+    assert records.sweep_challenges(200.0) == 1
+    assert records.list_challenges() == []
+
+    # High churn of put + take well beyond 2 * max_challenges stays bounded and healthy.
+    for i in range(50):
+        nonce = f"churn-{i}"
+        records.put_challenge(Challenge(nonce=nonce, issued_at=300.0, ttl_s=120.0))
+        assert records.take_challenge(nonce) is not None
+    assert records.list_challenges() == []
+    assert records.sweep_challenges(500.0) == 0
+
+
+def test_memory_challenge_sweep_avoids_scanning_unexpired_entries():
+    import time
+
+    from muster.proof import Challenge
+
+    records = MemoryRecords(max_challenges=5000)
+    records.put_challenge(Challenge(nonce="soon", issued_at=1000.0, ttl_s=10.0))
+    for i in range(4999):
+        records.put_challenge(
+            Challenge(nonce=f"active-{i}", issued_at=1000.0, ttl_s=120.0)
+        )
+
+    # Sweeping when nothing is expired should be O(1), not O(N).
+    start = time.perf_counter()
+    for _ in range(1000):
+        assert records.sweep_challenges(1005.0) == 0
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.2, f"1000 no-op sweeps over 5000 challenges took {elapsed:.3f}s"
+
+    # Sweeping when only one entry is expired removes exactly that entry.
+    assert records.sweep_challenges(1010.0) == 1
+    assert len(records.list_challenges()) == 4999
+
+
+def test_records_reject_non_positive_challenge_cap():
+    with pytest.raises(ValueError, match="max_challenges"):
+        MemoryRecords(max_challenges=0)
+    with pytest.raises(ValueError, match="max_challenges"):
+        kith_store.PostgresRecords("postgresql://x", max_challenges=0)
+
+
+def test_records_from_env_honors_max_active_challenges(monkeypatch):
+    from muster.proof import Challenge, ChallengesFull
+
+    monkeypatch.delenv("MUSTER_DATABASE_URL", raising=False)
+    monkeypatch.setenv("MUSTER_MAX_ACTIVE_CHALLENGES", "2")
+    records = kith_store.records_from_env()
+    records.put_challenge(Challenge(nonce="a", issued_at=100.0, ttl_s=120.0))
+    records.put_challenge(Challenge(nonce="b", issued_at=100.0, ttl_s=120.0))
+    with pytest.raises(ChallengesFull):
+        records.put_challenge(Challenge(nonce="c", issued_at=100.0, ttl_s=120.0))
+
+
 def test_taking_a_pending_request_is_one_delete_returning():
     """Get-and-remove in one statement, so two administrators vouching for the
     same request cannot both take it: the second DELETE returns nothing and
@@ -1508,6 +1637,12 @@ def test_every_statement_is_something_postgresql_can_actually_parse():
     records.put_back_short_renewal("abc", armed.token)
     records.spend_short_renewal("abc", armed.token)
     records.disarm_short_renewal("abc")
+    from muster.proof import Challenge
+
+    records.put_challenge(Challenge(nonce="n-parse", issued_at=1000.0, ttl_s=120.0))
+    records.take_challenge("n-parse")
+    records.sweep_challenges(2000.0)
+    records.list_challenges()
 
     statements = [sql for sql, _ in connection.log]
     assert len(statements) >= 20, statements

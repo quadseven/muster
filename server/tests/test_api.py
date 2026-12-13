@@ -827,6 +827,53 @@ def test_unanswered_challenges_do_not_accumulate_forever(state, clock):
     )
 
 
+def test_challenge_endpoint_enforces_cap_and_recovers(clock):
+    """POST /v1/auth/challenge returns 429 with Retry-After and no-store when
+    active challenges hit the configured cap, emits a telemetry counter, and
+    recovers as soon as a nonce is consumed or expires."""
+    from muster.proof import NONCE_TTL_S
+
+    records = kith_store.MemoryRecords(max_challenges=3)
+    authority = Authority.create(
+        "muster test CA",
+        clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
+    )
+    state, client = _proving_replica(clock, records, authority)
+    key, certificate_pem = _device_holding(authority)
+
+    nonces = []
+    for _ in range(3):
+        resp = client.post("/v1/auth/challenge", json={})
+        assert resp.status_code == 201
+        nonces.append(resp.json()["nonce"])
+
+    refused = client.post("/v1/auth/challenge", json={})
+    assert refused.status_code == 429
+    assert refused.headers["retry-after"] == str(int(NONCE_TTL_S))
+    assert refused.headers["cache-control"] == "no-store"
+    assert any(
+        "proof.challenge.refused" in line and "reason:capacity" in line
+        for line in state.telemetry.sent
+    )
+    assert not any(
+        "proof.store.unreachable" in line for line in state.telemetry.sent
+    )
+
+    # Consuming one challenge frees capacity immediately.
+    verified = client.post(
+        "/v1/auth/verify", json=_signed_answer(key, certificate_pem, nonces[0])
+    )
+    assert verified.status_code == 200
+    assert client.post("/v1/auth/challenge", json={}).status_code == 201
+    assert client.post("/v1/auth/challenge", json={}).status_code == 429
+
+    # Advancing past TTL frees all expired challenges.
+    clock.advance(NONCE_TTL_S + 1)
+    recovered = client.post("/v1/auth/challenge", json={})
+    assert recovered.status_code == 201
+    assert len(state.proofs.challenges) == 1
+
+
 def test_a_signature_that_is_not_base64_is_400(state):
     client = _proof_client(state)
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
