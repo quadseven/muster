@@ -8,6 +8,7 @@ import org.bouncycastle.util.io.pem.PemReader
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -26,7 +27,9 @@ class RenewalFlowTest {
         }
     }
 
-    private class Transport : EnrollmentClient.Transport {
+    private inner class Transport(
+        private val bundle: TestCertificates.IssuedBundle,
+    ) : EnrollmentClient.Transport {
         var renewalBody: String? = null
         var calls = 0
 
@@ -38,21 +41,23 @@ class RenewalFlowTest {
                 )
             } else {
                 renewalBody = body
-                EnrollmentClient.Transport.Reply(
-                    201,
-                    JSONObject()
-                        .put("certificate_pem", "new certificate")
-                        .put("ca_pem", "authority")
-                        .put("not_after", "2026-12-01T00:00:00+00:00")
-                        .put("renew_after", "2026-10-01T00:00:00+00:00")
-                        .toString(),
-                )
+                issuedReply(bundle)
             }
         }
 
         override fun get(path: String): EnrollmentClient.Transport.Reply =
             throw AssertionError("renewal never GETs")
     }
+
+    private fun issuedReply(bundle: TestCertificates.IssuedBundle) = EnrollmentClient.Transport.Reply(
+        201,
+        JSONObject()
+            .put("certificate_pem", bundle.certificatePem)
+            .put("ca_pem", bundle.caPem)
+            .put("not_after", bundle.notAfter)
+            .put("renew_after", bundle.renewAfter)
+            .toString(),
+    )
 
     private class Identity : ConfigurationClient.Identity {
         override fun certificatePem(): String = "certificate"
@@ -77,7 +82,12 @@ class RenewalFlowTest {
     @Test
     fun aDevicePastRenewAfterStoresTheNewCertificateAndRenewAfter() {
         val keys = Keys()
-        val transport = Transport()
+        val bundle = TestCertificates.issueBundle(
+            publicKey = keys.pair.public,
+            notAfter = "2026-12-01T00:00:00+00:00",
+            renewAfter = "2026-10-01T00:00:00+00:00",
+        )
+        val transport = Transport(bundle)
         val store = Store()
         val flow = RenewalFlow(
             keys,
@@ -90,8 +100,8 @@ class RenewalFlowTest {
         assertTrue(move is RenewalFlow.Move.Renewed)
         assertEquals(
             listOf(
-                "new certificate",
-                "authority",
+                bundle.certificatePem,
+                bundle.caPem,
                 "2026-12-01T00:00:00+00:00",
                 "2026-10-01T00:00:00+00:00",
             ),
@@ -100,9 +110,25 @@ class RenewalFlowTest {
     }
 
     @Test
+    fun renewalAcceptsAMultiCaChainBundle() {
+        val keys = Keys()
+        val bundle = TestCertificates.issueChainedBundle(keys.pair.public)
+        val store = Store()
+        val flow = RenewalFlow(keys, RenewalClient(Transport(bundle), Identity()), store)
+
+        val move = flow.advance(IdentityLifecycle.Stance.ShouldRenew(60))
+
+        assertTrue(move is RenewalFlow.Move.Renewed)
+        assertEquals(
+            listOf(bundle.certificatePem, bundle.caPem, bundle.notAfter, bundle.renewAfter),
+            store.saved,
+        )
+    }
+
+    @Test
     fun renewalCertifiesTheExistingDeviceKey() {
         val keys = Keys()
-        val transport = Transport()
+        val transport = Transport(TestCertificates.issueBundle(keys.pair.public))
         val flow = RenewalFlow(keys, RenewalClient(transport, Identity()), Store())
 
         flow.advance(IdentityLifecycle.Stance.ShouldRenew(60))
@@ -118,9 +144,10 @@ class RenewalFlowTest {
 
     @Test
     fun aCurrentDeviceMakesNoRenewalRequest() {
-        val transport = Transport()
+        val keys = Keys()
+        val transport = Transport(TestCertificates.issueBundle(keys.pair.public))
         val store = Store()
-        val flow = RenewalFlow(Keys(), RenewalClient(transport, Identity()), store)
+        val flow = RenewalFlow(keys, RenewalClient(transport, Identity()), store)
 
         val move = flow.advance(IdentityLifecycle.Stance.Current)
 
@@ -136,14 +163,16 @@ class RenewalFlowTest {
         // back but a re-enrollment `present` refuses. muster checks expiry
         // against its own clock, so asking costs one refused request when the
         // certificate really has lapsed and recovers the device when it has not.
-        val transport = Transport()
+        val keys = Keys()
+        val bundle = TestCertificates.issueBundle(keys.pair.public)
+        val transport = Transport(bundle)
         val store = Store()
-        val flow = RenewalFlow(Keys(), RenewalClient(transport, Identity()), store)
+        val flow = RenewalFlow(keys, RenewalClient(transport, Identity()), store)
 
         val move = flow.advance(IdentityLifecycle.Stance.Lapsed(secondsSinceExpiry = 86_400))
 
         assertTrue(move is RenewalFlow.Move.Renewed)
-        assertEquals("new certificate", store.saved?.first())
+        assertEquals(bundle.certificatePem, store.saved?.first())
     }
 
     @Test
@@ -319,17 +348,12 @@ class RenewalFlowTest {
             expectedFragment = "keystore error",
             forbiddenSecret = secret,
         )
+        val storageKeys = Keys()
+        val storageBundle = TestCertificates.issueBundle(storageKeys.pair.public)
         assertFailedWithGuidance(
             runRenewal(
-                renewalReply = EnrollmentClient.Transport.Reply(
-                    201,
-                    JSONObject()
-                        .put("certificate_pem", "new certificate")
-                        .put("ca_pem", "authority")
-                        .put("not_after", "2026-12-01T00:00:00+00:00")
-                        .put("renew_after", "2026-10-01T00:00:00+00:00")
-                        .toString(),
-                ),
+                renewalReply = issuedReply(storageBundle),
+                keys = storageKeys,
                 store = object : EnrollmentFlow.IdentityStore {
                     override fun save(c: String, ca: String, na: String, ra: String) {
                         throw java.io.IOException(secret)
@@ -341,5 +365,36 @@ class RenewalFlowTest {
             expectedFragment = "check device storage",
             forbiddenSecret = secret,
         )
+    }
+
+    @Test
+    fun renewalRejectsInvalidCertificatesWithoutOverwritingTheExistingIdentity() {
+        val keys = Keys()
+        val valid = TestCertificates.issueBundle(keys.pair.public)
+        val secretPayload = "secret-raw-cert-payload"
+        val cases = listOf(
+            valid.copy(certificatePem = secretPayload) to IssuedIdentityValidator.INVALID_DEVICE_CERT,
+            TestCertificates.issueBundle(TestCertificates.generateKeyPair().public) to
+                IssuedIdentityValidator.PUBLIC_KEY_MISMATCH,
+            valid.copy(caPem = TestCertificates.createRootCa("Wrong CA").pem) to
+                IssuedIdentityValidator.INVALID_CA_SIGNATURE,
+            valid.copy(notAfter = "not-a-timestamp") to IssuedIdentityValidator.INVALID_TIMESTAMPS,
+            valid.copy(renewAfter = "not-a-timestamp") to IssuedIdentityValidator.INVALID_TIMESTAMPS,
+        )
+
+        cases.forEach { (bundle, expectedReason) ->
+            val store = Store()
+            val move = runRenewal(
+                renewalReply = issuedReply(bundle),
+                keys = keys,
+                store = store,
+            )
+            assertFailedWithGuidance(
+                move = move,
+                expectedFragment = expectedReason,
+                forbiddenSecret = secretPayload,
+            )
+            assertNull("invalid renewal must keep existing identity intact", store.saved)
+        }
     }
 }

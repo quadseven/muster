@@ -160,16 +160,7 @@ class EnrollmentFlow(
     }
 
     private fun mapCollected(outcome: EnrollmentClient.Collected): Step = when (outcome) {
-        is EnrollmentClient.Collected.Issued -> {
-            store.save(
-                outcome.certificatePem,
-                outcome.caPem,
-                outcome.notAfter,
-                outcome.renewAfter,
-            )
-            failures = 0
-            Step.Enrolled
-        }
+        is EnrollmentClient.Collected.Issued -> acceptIssued(outcome)
         is EnrollmentClient.Collected.Waiting ->
             Step.Waiting(POLL_INTERVAL_S)
         is EnrollmentClient.Collected.Gone ->
@@ -182,6 +173,35 @@ class EnrollmentFlow(
             retryWithBackoff(outcome.detail)
         is EnrollmentClient.Collected.Unexpected ->
             retryWithBackoff(formatUnexpected(outcome.status, outcome.reason))
+    }
+
+    private fun acceptIssued(outcome: EnrollmentClient.Collected.Issued): Step {
+        val material = try {
+            keys.ensure()
+        } catch (e: Exception) {
+            return retryWithBackoff(
+                "could not verify issued certificate against device key " +
+                    "(${ProvenExchange.describeFailure(e)})"
+            )
+        }
+        val validation = IssuedIdentityValidator.validate(
+            certificatePem = outcome.certificatePem,
+            caPem = outcome.caPem,
+            notAfter = outcome.notAfter,
+            renewAfter = outcome.renewAfter,
+            expectedPublicKey = material.publicKey,
+        )
+        if (validation is IssuedIdentityValidator.Result.Invalid) {
+            return retryWithBackoff("invalid issued certificate (${validation.reason})")
+        }
+        store.save(
+            outcome.certificatePem,
+            outcome.caPem,
+            outcome.notAfter,
+            outcome.renewAfter,
+        )
+        failures = 0
+        return Step.Enrolled
     }
 
     private fun retryWithBackoff(detail: String): Step.Retry {

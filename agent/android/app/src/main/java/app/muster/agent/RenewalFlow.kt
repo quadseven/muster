@@ -1,5 +1,7 @@
 package app.muster.agent
 
+import java.security.PublicKey
+
 /**
  * One renewal decision and, only when due, one exchange and one store write.
  *
@@ -74,11 +76,11 @@ class RenewalFlow(
                 "could not build a renewal request (${ProvenExchange.describeFailure(e)}); retry sync"
             )
         }
-        return finish(client.renew(csr))
+        return finish(client.renew(csr), material.publicKey)
     }
 
-    private fun finish(renewed: RenewalClient.Renewed): Move = when (renewed) {
-        is RenewalClient.Renewed.Identity -> saveIdentity(renewed)
+    private fun finish(renewed: RenewalClient.Renewed, expectedPublicKey: PublicKey): Move = when (renewed) {
+        is RenewalClient.Renewed.Identity -> saveIdentity(renewed, expectedPublicKey)
         is RenewalClient.Renewed.NotEnrolled ->
             Move.Failed("this device has no identity; enroll it with a pairing code")
         is RenewalClient.Renewed.Unrecognized ->
@@ -98,22 +100,37 @@ class RenewalFlow(
             )
     }
 
-    private fun saveIdentity(renewed: RenewalClient.Renewed.Identity): Move = try {
-        store.save(
-            renewed.certificatePem,
-            renewed.caPem,
-            renewed.notAfter,
-            renewed.renewAfter,
+    private fun saveIdentity(
+        renewed: RenewalClient.Renewed.Identity,
+        expectedPublicKey: PublicKey,
+    ): Move {
+        val validation = IssuedIdentityValidator.validate(
+            certificatePem = renewed.certificatePem,
+            caPem = renewed.caPem,
+            notAfter = renewed.notAfter,
+            renewAfter = renewed.renewAfter,
+            expectedPublicKey = expectedPublicKey,
         )
-        Move.Renewed
-    } catch (e: Exception) {
-        // The old certificate remains usable until its expiry. Say
-        // that the write failed instead of reporting a renewal the
-        // next check-in cannot observe.
-        Move.Failed(
-            "renewed certificate did not land (${ProvenExchange.describeFailure(e)}); " +
-                "check device storage and retry"
-        )
+        if (validation is IssuedIdentityValidator.Result.Invalid) {
+            return Move.Failed("muster returned an invalid renewed certificate (${validation.reason}); retry later")
+        }
+        return try {
+            store.save(
+                renewed.certificatePem,
+                renewed.caPem,
+                renewed.notAfter,
+                renewed.renewAfter,
+            )
+            Move.Renewed
+        } catch (e: Exception) {
+            // The old certificate remains usable until its expiry. Say
+            // that the write failed instead of reporting a renewal the
+            // next check-in cannot observe.
+            Move.Failed(
+                "renewed certificate did not land (${ProvenExchange.describeFailure(e)}); " +
+                    "check device storage and retry"
+            )
+        }
     }
 
     private fun describeRefusal(status: Int, detail: String): String = when (status) {

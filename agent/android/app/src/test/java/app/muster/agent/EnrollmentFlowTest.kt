@@ -5,7 +5,9 @@ import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -58,13 +60,13 @@ class EnrollmentFlowTest {
             JSONObject().put("request_id", requestId).put("fingerprint", fingerprint).toString(),
         )
 
-    private fun issued() = EnrollmentClient.Transport.Reply(
+    private fun issued(bundle: TestCertificates.IssuedBundle) = EnrollmentClient.Transport.Reply(
         200,
         JSONObject()
-            .put("certificate_pem", "CERT")
-            .put("ca_pem", "CA")
-            .put("not_after", "2026-11-16T00:00:00+00:00")
-            .put("renew_after", "2026-09-17T00:00:00+00:00")
+            .put("certificate_pem", bundle.certificatePem)
+            .put("ca_pem", bundle.caPem)
+            .put("not_after", bundle.notAfter)
+            .put("renew_after", bundle.renewAfter)
             .toString(),
     )
 
@@ -132,14 +134,84 @@ class EnrollmentFlowTest {
 
     @Test
     fun aVouchedDeviceStoresItsIdentity() {
-        val (subject, _, store) = flow(mutableListOf(accepted(), issued()))
+        val keys = CountingKeys()
+        val bundle = TestCertificates.issueBundle(keys.ensure().publicKey)
+        val (subject, _, store) = flow(mutableListOf(accepted(), issued(bundle)), keys = keys)
 
         val presented = subject.present("714908") as EnrollmentFlow.Step.AwaitingVouch
         assertEquals("req-1", presented.requestId)
         assertNotNull(presented.fingerprint)
 
         assertSame(EnrollmentFlow.Step.Enrolled, subject.collect(presented.requestId))
-        assertEquals(listOf("CERT", "CA", "2026-11-16T00:00:00+00:00", "2026-09-17T00:00:00+00:00"), store.saved)
+        assertEquals(
+            listOf(bundle.certificatePem, bundle.caPem, bundle.notAfter, bundle.renewAfter),
+            store.saved,
+        )
+    }
+
+    @Test
+    fun aVouchedDeviceAcceptsAMultiCaChainBundle() {
+        val keys = CountingKeys()
+        val bundle = TestCertificates.issueChainedBundle(keys.ensure().publicKey)
+        val (subject, _, store) = flow(mutableListOf(issued(bundle)), keys = keys)
+
+        assertSame(EnrollmentFlow.Step.Enrolled, subject.collect("req-1"))
+        assertEquals(
+            listOf(bundle.certificatePem, bundle.caPem, bundle.notAfter, bundle.renewAfter),
+            store.saved,
+        )
+    }
+
+    @Test
+    fun invalidIssuedCertificatesRetryWithBackoffWithoutSaving() {
+        val keys = CountingKeys()
+        val valid = TestCertificates.issueBundle(keys.ensure().publicKey)
+        val otherKeys = TestCertificates.generateKeyPair()
+        val mismatchedKey = TestCertificates.issueBundle(otherKeys.public)
+        val wrongCa = valid.copy(caPem = TestCertificates.createRootCa("Other CA").pem)
+        val cases = listOf(
+            valid.copy(certificatePem = "raw-secret-not-a-cert") to IssuedIdentityValidator.INVALID_DEVICE_CERT,
+            mismatchedKey to IssuedIdentityValidator.PUBLIC_KEY_MISMATCH,
+            wrongCa to IssuedIdentityValidator.INVALID_CA_SIGNATURE,
+            valid.copy(notAfter = "not-iso-8601") to IssuedIdentityValidator.INVALID_TIMESTAMPS,
+        )
+        val store = RecordingStore()
+        val replies = cases.map { issued(it.first) }.toMutableList()
+        val (subject, _, _) = flow(replies, keys = keys, store = store)
+
+        var previousBackoff = 0L
+        cases.forEach { (_, expectedReason) ->
+            val step = subject.collect("req-1") as EnrollmentFlow.Step.Retry
+            assertTrue("expected '$expectedReason' in '${step.detail}'", step.detail.contains(expectedReason))
+            assertFalse("raw cert text leaked: ${step.detail}", step.detail.contains("raw-secret-not-a-cert"))
+            assertTrue("backoff must grow across invalid replies", step.afterSeconds > previousBackoff)
+            previousBackoff = step.afterSeconds
+            assertNull("invalid certificate must never be saved", store.saved)
+        }
+    }
+
+    @Test
+    fun aKeystoreFailureDuringCollectRetriesWithoutSavingOrLeakingMessage() {
+        val secret = "secret-keystore-detail"
+        val valid = TestCertificates.issueBundle(TestCertificates.generateKeyPair().public)
+        val brokenKeys = object : EnrollmentFlow.DeviceKeys {
+            override fun ensure(): EnrollmentFlow.DeviceKeys.Material {
+                throw java.security.KeyStoreException(secret)
+            }
+        }
+        val store = RecordingStore()
+        val subject = EnrollmentFlow(
+            brokenKeys,
+            EnrollmentClient(ScriptedTransport(mutableListOf(issued(valid)))),
+            store,
+            "pixel-6a-new",
+        )
+
+        val step = subject.collect("req-1") as EnrollmentFlow.Step.Retry
+        assertEquals(IdentityLifecycle.backoffSeconds(1), step.afterSeconds)
+        assertTrue(step.detail.contains("keystore error"))
+        assertFalse(step.detail.contains(secret))
+        assertNull(store.saved)
     }
 
     // ---- what the operator is told ---------------------------------------
