@@ -2461,6 +2461,8 @@ def test_the_plain_qr_is_read_only_and_post_says_how_long_it_has_left(state, tmp
     plain = client.get("/v1/provision/qr.svg", cookies=ADMIN)
     assert plain.status_code == 200
     assert plain.headers.get("cache-control") == "no-store"
+    assert plain.headers.get("cross-origin-resource-policy") == "same-origin"
+    assert plain.headers.get("content-security-policy") == "frame-ancestors 'none'"
     assert "x-muster-pairing-expires-in" not in plain.headers
     assert state.enrollment.store.list_codes() == []
     assert plain.text == _qr_for(state, apk, "")
