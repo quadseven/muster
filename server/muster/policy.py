@@ -422,6 +422,36 @@ def _is_scope(scope: str) -> bool:
     return role != scope and bool(_ROLE.match(role))
 
 
+def _is_managed_policy_file(entry: pathlib.Path) -> bool:
+    """Whether one directory entry is a managed policy file muster would serve.
+
+    By FILE NAME, not by scope: a role file is policy too, and a directory
+    holding only role files must not read as empty - that is what tells a live
+    directory from a deleted secret.
+    """
+    if not entry.is_file():
+        return False
+    scope, sep, name = entry.name.partition(".")
+    # Only a file some scope can serve. A renamed `old.restrictions` is not
+    # policy: counting it made a directory whose only real file an operator
+    # renamed away read as a live source, and every device was served an
+    # authoritative empty answer, the withdrawal NoSource exists to stop.
+    if not sep or not _is_scope(scope) or name not in MANAGED_FILES:
+        return False
+    # Wipe and reboot are synthesized from the kith, never read from here.
+    # Counting a stray `kith.wipe` or `kith.reboot` as policy would make a
+    # directory holding only that dangerous typo look like a live source and
+    # serve an empty configuration to devices.
+    if name in (WIPE_FILE, REBOOT_FILE):
+        return False
+    # A wifi file counts only as a device's own. A stray `kith.wifi` or
+    # `role-*.wifi` is refused, so a directory holding only that must not read
+    # as a live source either.
+    if name == WIFI_FILE:
+        return bool(_KEY_ID.match(scope))
+    return True
+
+
 def _refuse_unusable_scope(key_id: str, role: str) -> None:
     """Both halves of a scope name, checked before either becomes a path.
 
@@ -638,41 +668,28 @@ class Policies:
             return 0
         try:
             return sum(
-                1
-                for entry in self.root.iterdir()
-                # By FILE NAME, not by scope: a role file is policy too, and a
-                # directory holding only role files must not read as empty -
-                # that count is what tells a live directory from a deleted
-                # secret.
-                if (
-                    entry.is_file()
-                    # Only a file some scope can serve (muster#230). A renamed
-                    # `old.restrictions` is not policy: counting it made a
-                    # directory whose only real file an operator renamed away
-                    # read as a live source, and every device was served an
-                    # authoritative empty answer, the withdrawal NoSource
-                    # exists to stop.
-                    and _is_scope(entry.name.split(".", 1)[0])
-                    and entry.name.split(".", 1)[-1] in MANAGED_FILES
-                    # Wipe and reboot are synthesized from the kith, never read
-                    # from here. Counting a stray `kith.wipe` or `kith.reboot`
-                    # as policy would make a directory holding only that
-                    # dangerous typo look like a live source and serve an
-                    # empty configuration to devices.
-                    and entry.name.split(".", 1)[-1] not in (WIPE_FILE, REBOOT_FILE)
-                    # A wifi file counts only as a device's own. A stray
-                    # `kith.wifi` is refused, so a directory holding only that
-                    # must not read as a live source either.
-                    and (
-                        entry.name.split(".", 1)[-1] != WIFI_FILE
-                        or _KEY_ID.match(entry.name.split(".", 1)[0])
-                    )
-                )
+                _is_managed_policy_file(entry) for entry in self.root.iterdir()
             )
         except OSError:
             # A directory that cannot be listed is not an empty one. Reported as
             # zero here and refused by `for_device`, which is the same answer.
             return 0
+
+    def _has_managed_files(self) -> bool:
+        """Whether the policy directory holds at least one managed file.
+
+        Short-circuits on the first managed entry instead of scanning the full
+        directory like `files_held()`, which `status()` still uses for the
+        exact count.
+        """
+        if self.root is None:
+            return False
+        try:
+            return any(
+                _is_managed_policy_file(entry) for entry in self.root.iterdir()
+            )
+        except OSError:
+            return False
 
     def status(self) -> dict:
         """Said out loud at boot and on /readyz.
@@ -734,7 +751,7 @@ class Policies:
                 "this muster has no policy directory, so it cannot say what a "
                 f"device should be (MUSTER_POLICY_DIR={self.configured or 'unset'})"
             )
-        if self.files_held() == 0:
+        if not self._has_managed_files():
             # THE SAME LINE `for_device` DRAWS, and the comment above already
             # gives the reason. Without this an empty directory answered `[]`,
             # so one roll entry could carry `drift: known false` and
@@ -911,7 +928,7 @@ class Policies:
                 "this muster has no policy directory, so it cannot say what a "
                 f"device should be (MUSTER_POLICY_DIR={self.configured or 'unset'})"
             )
-        if self.files_held() == 0:
+        if not self._has_managed_files():
             # See NoSource. An empty directory is a deleted secret at least as
             # often as it is a deliberate instruction, and only one of those two
             # readings is recoverable.
