@@ -707,6 +707,7 @@
   let poll = null;
   let devicePoll = null;
   let section = 'overview';
+  let lastPendingError = '';
   let lastDevicesError = '';
   const expandedDeviceDetails = new Set();
   let deviceRowCounter = 0;
@@ -835,6 +836,7 @@
 
   function stopPolling() {
     if (poll) { clearInterval(poll); poll = null; }
+    lastPendingError = '';
   }
 
   function startDevicePolling() {
@@ -853,19 +855,24 @@
   // ---- the ceremony -------------------------------------------------------
 
   $('mint').onclick = async () => {
-    const response = await api('/v1/enroll/codes', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: '{}',
-    });
-    if (!response.ok) {
-      showAlert('Could not generate a pairing code: ' + (await refusalDetail(response)));
-      return;
+    try {
+      const response = await api('/v1/enroll/codes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if (!response.ok) {
+        showAlert('Could not generate a pairing code: ' + (await refusalDetail(response)));
+        return;
+      }
+      clearAlert();
+      const data = await response.json();
+      $('code').textContent = data.code;
+      announceStatus('Pairing code generated: ' + data.code);
+    } catch (error) {
+      if (error && error.message === 'signed out') return;
+      showAlert('Could not generate a pairing code. Check your connection and try again.');
     }
-    clearAlert();
-    const data = await response.json();
-    $('code').textContent = data.code;
-    announceStatus('Pairing code generated: ' + data.code);
   };
 
   function setText(node, text) {
@@ -1058,14 +1065,34 @@
     syncActionButton(button, 'Vouch...', request.device_name);
   }
 
+  function reportPendingError(message) {
+    if (message !== lastPendingError) {
+      lastPendingError = message;
+      showListAlert($('pending'), message);
+    }
+  }
+
   async function refresh() {
     let pending;
     try {
       const response = await api('/v1/enroll/requests');
+      if (!response.ok) {
+        const detail = await refusalDetail(response);
+        const sep = detail.endsWith('.') ? ' ' : '. ';
+        reportPendingError(
+          'Could not load pending requests: ' + detail + sep + 'Retrying automatically.',
+        );
+        return;
+      }
       ({ pending } = await response.json());
     } catch (error) {
-      return;  // load() has already redrawn the page as signed out.
+      if (error && error.message === 'signed out') return;
+      reportPendingError(
+        'Could not reach Muster to load pending requests. Check your connection; retrying automatically.',
+      );
+      return;
     }
+    lastPendingError = '';
     reconcileList($('pending'), pending, {
       getKey: (request) => request.request_id,
       createRow: createPendingRow,
@@ -1534,22 +1561,28 @@
 
   $('approve').onclick = async () => {
     if (!pendingRequest) return;
-    const response = await api(
-      '/v1/enroll/requests/' + encodeURIComponent(pendingRequest.request_id) + '/vouch',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ fingerprint: pendingRequest.fingerprint }),
-      },
-    );
-    $('confirm').close();
-    if (!response.ok) {
-      showAlert('That vouch was refused: ' + (await refusalDetail(response)));
-    } else {
-      clearAlert();
+    try {
+      const response = await api(
+        '/v1/enroll/requests/' + encodeURIComponent(pendingRequest.request_id) + '/vouch',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fingerprint: pendingRequest.fingerprint }),
+        },
+      );
+      if (!response.ok) {
+        showAlert('That vouch was refused: ' + (await refusalDetail(response)));
+      } else {
+        clearAlert();
+      }
+      refresh();
+    } catch (error) {
+      if (error && error.message === 'signed out') return;
+      showAlert('Could not complete that vouch. Check your connection and try again.');
+    } finally {
+      $('confirm').close();
+      pendingRequest = null;
     }
-    pendingRequest = null;
-    refresh();
   };
 
   let deviceAction = null;
@@ -1664,19 +1697,25 @@
     const body = words.hasInput
       ? words.body($('device-action-input').value.trim())
       : words.body;
-    const response = await api(words.path(device), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    $('device-action').close();
-    if (!response.ok) {
-      showAlert('That action was refused: ' + (await refusalDetail(response)));
-    } else {
-      clearAlert();
+    try {
+      const response = await api(words.path(device), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) {
+        showAlert('That action was refused: ' + (await refusalDetail(response)));
+      } else {
+        clearAlert();
+      }
+      refreshDevices();
+    } catch (error) {
+      if (error && error.message === 'signed out') return;
+      showAlert('Could not complete that action. Check your connection and try again.');
+    } finally {
+      $('device-action').close();
+      deviceAction = null;
     }
-    deviceAction = null;
-    refreshDevices();
   };
 
   // ---- the provisioning QR ------------------------------------------------
@@ -1755,7 +1794,11 @@
       }
       drawQr(qr);
     } catch (error) {
-      refuseQr('No QR was drawn', 'The request did not complete: ' + error.message);
+      if (error && error.message === 'signed out') return;
+      refuseQr(
+        'No QR was drawn',
+        'Could not reach Muster to draw the QR. Check your connection and try again.',
+      );
     } finally {
       button.disabled = false;
     }
@@ -1913,16 +1956,41 @@
     $('qr-refused').hidden = true;
   }
 
+  function formatValidationDetail(items) {
+    const parts = [];
+    for (const item of items) {
+      if (typeof item === 'string' && item.trim()) {
+        parts.push(item.trim());
+        continue;
+      }
+      if (!item || typeof item.msg !== 'string' || !item.msg.trim()) continue;
+      const loc = Array.isArray(item.loc)
+        ? item.loc.filter((part) => part !== 'body').join('.')
+        : '';
+      parts.push(loc ? loc + ': ' + item.msg.trim() : item.msg.trim());
+    }
+    return parts.join('; ');
+  }
+
   async function refusalDetail(response) {
     // This server answers 503 with a sentence when no APK is published, which
     // is the common case here and is worth reading rather than a status code.
     try {
       const body = await response.json();
-      if (body && body.detail) return body.detail;
+      if (body && typeof body.detail === 'string' && body.detail.trim()) {
+        return body.detail.trim();
+      }
+      if (body && Array.isArray(body.detail)) {
+        const formatted = formatValidationDetail(body.detail);
+        if (formatted) return formatted;
+      }
     } catch (error) {
-      // Not JSON. The status is all there is.
+      // Not JSON. Fall back to the status code with a clear next step.
     }
-    return 'The server answered ' + response.status + '.';
+    return (
+      'The server answered ' + response.status
+      + '. Retry in a moment, or check the server logs if it persists.'
+    );
   }
 
   // ---- what this server publishes ----------------------------------------
@@ -1933,9 +2001,15 @@
     try {
       const response = await fetch('/agent.json', { cache: 'no-store' });
       if (!response.ok) {
-        // 503 is the honest answer this server gives when no APK is published.
-        target.textContent = 'None published on this server';
-        checksum.textContent = 'None';
+        if (response.status === 503) {
+          // 503 is the honest answer this server gives when no APK is published.
+          target.textContent = 'None published on this server';
+          checksum.textContent = 'None';
+          return;
+        }
+        const detail = await refusalDetail(response);
+        target.textContent = 'Unavailable: ' + detail;
+        checksum.textContent = 'Unavailable';
         return;
       }
       const agent = await response.json();
@@ -1943,8 +2017,8 @@
       target.textContent = megabytes + ' MB, sha256 ' + agent.sha256.slice(0, 16) + '...';
       checksum.textContent = agent.signature_checksum;
     } catch (error) {
-      target.textContent = 'Could not be read';
-      checksum.textContent = 'Could not be read';
+      target.textContent = 'Could not reach Muster. Check your connection and reopen Settings to retry.';
+      checksum.textContent = 'Unavailable';
     }
   }
 

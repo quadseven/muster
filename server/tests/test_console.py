@@ -1497,3 +1497,118 @@ def test_console_heading_styles_and_alert_dismiss_focus_match_promoted_levels():
     assert "' h2'" not in dismiss_fn
 
 
+# ---- error handling across actions, polls, QR, and agent status -----------
+
+
+def test_refusal_detail_formats_strings_validation_arrays_and_non_json():
+    """refusalDetail handles string detail, FastAPI 422 arrays, and non-JSON fallbacks."""
+    html = _console_html()
+    format_fn = html.split("function formatValidationDetail(", 1)[1].split(
+        "async function refusalDetail(", 1
+    )[0]
+    refusal_fn = html.split("async function refusalDetail(", 1)[1].split(
+        "async function describeAgent(", 1
+    )[0]
+
+    assert "Array.isArray(item.loc)" in format_fn
+    assert "part !== 'body'" in format_fn
+    assert "parts.join('; ')" in format_fn
+    assert "typeof body.detail === 'string'" in refusal_fn
+    assert "Array.isArray(body.detail)" in refusal_fn
+    assert "formatValidationDetail(body.detail)" in refusal_fn
+    assert "Retry in a moment, or check the server logs if it persists." in refusal_fn
+
+
+def test_modal_confirm_handlers_guard_errors_close_dialogs_and_suppress_signed_out():
+    """Approve and device-action handlers use try/catch/finally, inline banners, and 401 suppression."""
+    html = _console_html()
+    approve_fn = html.split("$('approve').onclick = async () => {", 1)[1].split(
+        "let deviceAction = null;", 1
+    )[0]
+    device_fn = html.split("$('device-action-confirm').onclick = async () => {", 1)[1].split(
+        "// ---- the provisioning QR", 1
+    )[0]
+
+    for fn_body, dialog_id, state_reset in (
+        (approve_fn, "$('confirm').close();", "pendingRequest = null;"),
+        (device_fn, "$('device-action').close();", "deviceAction = null;"),
+    ):
+        assert "try {" in fn_body
+        assert "} catch (error) {" in fn_body
+        assert "} finally {" in fn_body
+        assert "error && error.message === 'signed out'" in fn_body
+        assert "Check your connection and try again." in fn_body
+        assert "refusalDetail(response)" in fn_body
+        finally_block = fn_body.split("} finally {", 1)[1]
+        assert dialog_id in finally_block
+        assert state_reset in finally_block
+
+
+def test_mint_handler_preserves_code_on_error_and_suppresses_signed_out():
+    """Minting guards network and 503 failures inline without clearing #code."""
+    html = _console_html()
+    mint_fn = html.split("$('mint').onclick = async () => {", 1)[1].split(
+        "function setText(", 1
+    )[0]
+
+    assert "try {" in mint_fn
+    assert "if (!response.ok)" in mint_fn
+    assert "showAlert('Could not generate a pairing code: ' + (await refusalDetail(response)));" in mint_fn
+    assert "} catch (error) {" in mint_fn
+    assert "error && error.message === 'signed out'" in mint_fn
+    assert "Could not generate a pairing code. Check your connection and try again." in mint_fn
+    assert mint_fn.index("if (!response.ok)") < mint_fn.index("$('code').textContent = data.code;")
+
+
+def test_pending_poll_checks_response_ok_and_reports_errors_inline():
+    """refresh() handles 503 and network errors with a deduplicated role=alert retry notice."""
+    html = _console_html()
+    assert "let lastPendingError = '';" in html
+    stop_fn = html.split("function stopPolling()", 1)[1].split(
+        "function startDevicePolling()", 1
+    )[0]
+    assert "lastPendingError = '';" in stop_fn
+
+    report_fn = html.split("function reportPendingError(", 1)[1].split(
+        "async function refresh()", 1
+    )[0]
+    assert "if (message !== lastPendingError)" in report_fn
+    assert "showListAlert($('pending'), message);" in report_fn
+
+    refresh_fn = html.split("async function refresh()", 1)[1].split(
+        "async function refreshDevices()", 1
+    )[0]
+    assert "if (!response.ok)" in refresh_fn
+    assert "refusalDetail(response)" in refresh_fn
+    assert "Retrying automatically." in refresh_fn
+    assert "error && error.message === 'signed out'" in refresh_fn
+    assert "Could not reach Muster to load pending requests." in refresh_fn
+    assert "lastPendingError = '';" in refresh_fn
+
+
+def test_provisioning_qr_catch_ignores_signed_out_and_hides_raw_error_message():
+    """showProvisioningQr() suppresses 401 signed-out errors and gives plain retry guidance."""
+    html = _console_html()
+    qr_fn = html.split("async function showProvisioningQr()", 1)[1].split(
+        "function drawQr(", 1
+    )[0]
+    catch_block = qr_fn.split("} catch (error) {", 1)[1].split("} finally {", 1)[0]
+
+    assert "error && error.message === 'signed out'" in catch_block
+    assert "Could not reach Muster to draw the QR. Check your connection and try again." in catch_block
+    assert "'The request did not complete: ' + error.message" not in catch_block
+
+
+def test_describe_agent_distinguishes_503_from_500_and_network_errors():
+    """describeAgent() shows absent-APK text only on 503, refusalDetail on 500, and retry guidance on network failure."""
+    html = _console_html()
+    agent_fn = html.split("async function describeAgent()", 1)[1].split("load();", 1)[0]
+
+    assert "if (response.status === 503)" in agent_fn
+    assert "target.textContent = 'None published on this server';" in agent_fn
+    assert "const detail = await refusalDetail(response);" in agent_fn
+    assert "target.textContent = 'Unavailable: ' + detail;" in agent_fn
+    assert "Check your connection and reopen Settings to retry." in agent_fn
+
+
+
