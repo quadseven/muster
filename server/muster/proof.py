@@ -203,6 +203,28 @@ def _default_store() -> ChallengeStore:
     return MemoryRecords()
 
 
+def _has_device_profile(cert: x509.Certificate) -> bool:
+    """True when `cert` carries the X.509 device profile and P-256 key issued by Authority."""
+    try:
+        constraints = cert.extensions.get_extension_for_class(
+            x509.BasicConstraints
+        ).value
+        usage = cert.extensions.get_extension_for_class(x509.KeyUsage).value
+        eku = cert.extensions.get_extension_for_class(
+            x509.ExtendedKeyUsage
+        ).value
+    except (x509.ExtensionNotFound, x509.DuplicateExtension):
+        return False
+    if constraints.ca or not usage.digital_signature:
+        return False
+    if x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH not in eku:
+        return False
+    public_key = cert.public_key()
+    return isinstance(public_key, ec.EllipticCurvePublicKey) and isinstance(
+        public_key.curve, ec.SECP256R1
+    )
+
+
 @dataclass
 class Proofs:
     """Issues challenges and checks the answers.
@@ -282,6 +304,35 @@ class Proofs:
             return nonce.encode()
         return None
 
+    def _validate_configured_chain(self, now: dt.datetime) -> None:
+        # Proofs is mutable for compatibility with its in-memory test and
+        # service setup. Revalidate its configured path at the trust
+        # boundary so replacing a parent after construction cannot make an
+        # issuer certificate trusted by name alone.
+        if not self.ca_chain or self.ca_chain[0] != self.ca_certificate:
+            raise ProofConfigurationError(
+                "proof CA chain is invalid; check the server CA configuration"
+            )
+        try:
+            validate_ca_chain(self.ca_chain, now=now)
+        except ValueError as exc:
+            raise ProofConfigurationError(
+                "proof CA chain is invalid; check the server CA configuration"
+            ) from exc
+
+    def _is_issued_device_cert(self, cert: x509.Certificate) -> bool:
+        # Issued by US, checked with the library's own routine rather than a
+        # hand-rolled issuer-plus-signature comparison. Comparing issuer names
+        # alone proves nothing - a name is a string an attacker can put in their
+        # own self-signed certificate - and hand-verifying the signature means
+        # getting the hash algorithm out of the certificate, which is Optional
+        # and would be a TypeError on the one input designed to be hostile.
+        try:
+            cert.verify_directly_issued_by(self.ca_chain[0])
+        except (InvalidSignature, ValueError, TypeError):
+            return False
+        return _has_device_profile(cert)
+
     def verify(
         self,
         nonce: str,
@@ -317,34 +368,13 @@ class Proofs:
         except Exception:  # noqa: BLE001 - unparseable PEM is malformed input
             return Verdict.CERT_UNREADABLE
 
-        # Proofs is mutable for compatibility with its in-memory test and
-        # service setup. Revalidate its configured path at the trust
-        # boundary so replacing a parent after construction cannot make an
-        # issuer certificate trusted by name alone.
-        if not self.ca_chain or self.ca_chain[0] != self.ca_certificate:
-            raise ProofConfigurationError(
-                "proof CA chain is invalid; check the server CA configuration"
-            )
-        try:
-            validate_ca_chain(self.ca_chain)
-        except ValueError as exc:
-            raise ProofConfigurationError(
-                "proof CA chain is invalid; check the server CA configuration"
-            ) from exc
+        now = dt.datetime.fromtimestamp(self._now(), dt.timezone.utc)
+        self._validate_configured_chain(now)
 
-        # Issued by US, checked with the library's own routine rather than a
-        # hand-rolled issuer-plus-signature comparison. Comparing issuer names
-        # alone proves nothing - a name is a string an attacker can put in their
-        # own self-signed certificate - and hand-verifying the signature means
-        # getting the hash algorithm out of the certificate, which is Optional
-        # and would be a TypeError on the one input designed to be hostile.
-        try:
-            cert.verify_directly_issued_by(self.ca_chain[0])
-        except (InvalidSignature, ValueError, TypeError):
+        if not self._is_issued_device_cert(cert):
             return Verdict.CERT_NOT_OURS
 
-        now = dt.datetime.fromtimestamp(self._now(), dt.timezone.utc)
-        if now >= cert.not_valid_after_utc:
+        if now < cert.not_valid_before_utc or now >= cert.not_valid_after_utc:
             # LAPSED is how revocation works here (CONTEXT.md), so this is not
             # an edge case - it is the mechanism, and it has to be enforced at
             # the point of use or it is not enforced at all.

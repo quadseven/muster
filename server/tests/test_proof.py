@@ -12,7 +12,7 @@ import datetime as dt
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 from cryptography.x509.oid import NameOID
 
 from muster.ca import Authority
@@ -463,3 +463,222 @@ def test_max_active_challenges_from_env():
     for bad in ("0", "-10", "abc", "12.5"):
         with pytest.raises(RuntimeError, match="MUSTER_MAX_ACTIVE_CHALLENGES"):
             max_active_challenges_from_env({"MUSTER_MAX_ACTIVE_CHALLENGES": bad})
+
+
+# ---- certificate profile, key type, and validity window ------------------
+
+
+def _ca_pair(now: dt.datetime):
+    """Build a P-256 CA key and certificate directly for signing custom test certs."""
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "profile test CA")])
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=1))
+        .not_valid_after(now + dt.timedelta(days=3650))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=1), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=False, content_commitment=False,
+                key_encipherment=False, data_encipherment=False,
+                key_agreement=False, key_cert_sign=True, crl_sign=True,
+                encipher_only=False, decipher_only=False,
+            ),
+            critical=True,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    return ca_key, ca_cert
+
+
+def _device_extensions() -> list[tuple[x509.ExtensionType, bool]]:
+    return [
+        (x509.BasicConstraints(ca=False, path_length=None), True),
+        (
+            x509.KeyUsage(
+                digital_signature=True, content_commitment=False,
+                key_encipherment=False, data_encipherment=False,
+                key_agreement=False, key_cert_sign=False, crl_sign=False,
+                encipher_only=False, decipher_only=False,
+            ),
+            True,
+        ),
+        (x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH]), True),
+    ]
+
+
+def _sign_custom_cert(
+    ca_key,
+    ca_cert: x509.Certificate,
+    public_key,
+    *,
+    not_before: dt.datetime,
+    not_after: dt.datetime,
+    extensions: list[tuple[x509.ExtensionType, bool]],
+) -> bytes:
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "device")]))
+        .issuer_name(ca_cert.subject)
+        .public_key(public_key)
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(not_before)
+        .not_valid_after(not_after)
+    )
+    for ext, critical in extensions:
+        builder = builder.add_extension(ext, critical=critical)
+    return builder.sign(ca_key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM)
+
+
+def test_ca_certificate_is_refused_as_device_proof(clock):
+    now = dt.datetime.fromtimestamp(clock(), dt.timezone.utc)
+    ca_key, ca_cert = _ca_pair(now)
+    proofs = Proofs(clock=clock, ca_certificate=ca_cert)
+
+    sub_ca_key = ec.generate_private_key(ec.SECP256R1())
+    sub_ca_pem = _sign_custom_cert(
+        ca_key,
+        ca_cert,
+        sub_ca_key.public_key(),
+        not_before=now - dt.timedelta(hours=1),
+        not_after=now + dt.timedelta(days=30),
+        extensions=[
+            (x509.BasicConstraints(ca=True, path_length=0), True),
+            (
+                x509.KeyUsage(
+                    digital_signature=True, content_commitment=False,
+                    key_encipherment=False, data_encipherment=False,
+                    key_agreement=False, key_cert_sign=True, crl_sign=True,
+                    encipher_only=False, decipher_only=False,
+                ),
+                True,
+            ),
+            (x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH]), True),
+        ],
+    )
+    challenge = proofs.challenge()
+    assert _verify(proofs, challenge.nonce, _sign(sub_ca_key, challenge.nonce), sub_ca_pem) is Verdict.CERT_NOT_OURS
+
+
+def test_server_auth_only_cert_without_digital_signature_is_refused(clock):
+    now = dt.datetime.fromtimestamp(clock(), dt.timezone.utc)
+    ca_key, ca_cert = _ca_pair(now)
+    proofs = Proofs(clock=clock, ca_certificate=ca_cert)
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    cert_pem = _sign_custom_cert(
+        ca_key,
+        ca_cert,
+        key.public_key(),
+        not_before=now - dt.timedelta(hours=1),
+        not_after=now + dt.timedelta(days=30),
+        extensions=[
+            (x509.BasicConstraints(ca=False, path_length=None), True),
+            (
+                x509.KeyUsage(
+                    digital_signature=False, content_commitment=False,
+                    key_encipherment=True, data_encipherment=False,
+                    key_agreement=False, key_cert_sign=False, crl_sign=False,
+                    encipher_only=False, decipher_only=False,
+                ),
+                True,
+            ),
+            (x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), True),
+        ],
+    )
+    challenge = proofs.challenge()
+    assert _verify(proofs, challenge.nonce, _sign(key, challenge.nonce), cert_pem) is Verdict.CERT_NOT_OURS
+
+
+@pytest.mark.parametrize("omitted_index", [0, 1, 2])
+def test_cert_missing_required_extension_is_refused(clock, omitted_index):
+    now = dt.datetime.fromtimestamp(clock(), dt.timezone.utc)
+    ca_key, ca_cert = _ca_pair(now)
+    proofs = Proofs(clock=clock, ca_certificate=ca_cert)
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    extensions = [ext for i, ext in enumerate(_device_extensions()) if i != omitted_index]
+    cert_pem = _sign_custom_cert(
+        ca_key,
+        ca_cert,
+        key.public_key(),
+        not_before=now - dt.timedelta(hours=1),
+        not_after=now + dt.timedelta(days=30),
+        extensions=extensions,
+    )
+    challenge = proofs.challenge()
+    assert _verify(proofs, challenge.nonce, _sign(key, challenge.nonce), cert_pem) is Verdict.CERT_NOT_OURS
+
+
+def test_non_p256_ec_cert_is_refused(clock):
+    now = dt.datetime.fromtimestamp(clock(), dt.timezone.utc)
+    ca_key, ca_cert = _ca_pair(now)
+    proofs = Proofs(clock=clock, ca_certificate=ca_cert)
+
+    weak_key = ec.generate_private_key(ec.SECP192R1())
+    cert_pem = _sign_custom_cert(
+        ca_key,
+        ca_cert,
+        weak_key.public_key(),
+        not_before=now - dt.timedelta(hours=1),
+        not_after=now + dt.timedelta(days=30),
+        extensions=_device_extensions(),
+    )
+    challenge = proofs.challenge()
+    assert _verify(proofs, challenge.nonce, _sign(weak_key, challenge.nonce), cert_pem) is Verdict.CERT_NOT_OURS
+
+
+def test_rsa_and_ed25519_certs_return_cert_not_ours_without_type_error(clock):
+    now = dt.datetime.fromtimestamp(clock(), dt.timezone.utc)
+    ca_key, ca_cert = _ca_pair(now)
+    proofs = Proofs(clock=clock, ca_certificate=ca_cert)
+
+    rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    rsa_pem = _sign_custom_cert(
+        ca_key,
+        ca_cert,
+        rsa_key.public_key(),
+        not_before=now - dt.timedelta(hours=1),
+        not_after=now + dt.timedelta(days=30),
+        extensions=_device_extensions(),
+    )
+    rsa_challenge = proofs.challenge()
+    rsa_msg = signing_message(rsa_challenge.nonce, _DEFAULT_METHOD, _DEFAULT_PATH, _EMPTY_DIGEST)
+    rsa_sig = rsa_key.sign(rsa_msg, padding.PKCS1v15(), hashes.SHA256())
+    assert _verify(proofs, rsa_challenge.nonce, rsa_sig, rsa_pem) is Verdict.CERT_NOT_OURS
+
+    ed_key = ed25519.Ed25519PrivateKey.generate()
+    ed_pem = _sign_custom_cert(
+        ca_key,
+        ca_cert,
+        ed_key.public_key(),
+        not_before=now - dt.timedelta(hours=1),
+        not_after=now + dt.timedelta(days=30),
+        extensions=_device_extensions(),
+    )
+    ed_challenge = proofs.challenge()
+    ed_msg = signing_message(ed_challenge.nonce, _DEFAULT_METHOD, _DEFAULT_PATH, _EMPTY_DIGEST)
+    ed_sig = ed_key.sign(ed_msg)
+    assert _verify(proofs, ed_challenge.nonce, ed_sig, ed_pem) is Verdict.CERT_NOT_OURS
+
+
+def test_future_dated_certificate_is_refused_as_expired(clock):
+    now = dt.datetime.fromtimestamp(clock(), dt.timezone.utc)
+    ca_key, ca_cert = _ca_pair(now)
+    proofs = Proofs(clock=clock, ca_certificate=ca_cert)
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    future_pem = _sign_custom_cert(
+        ca_key,
+        ca_cert,
+        key.public_key(),
+        not_before=now + dt.timedelta(hours=1),
+        not_after=now + dt.timedelta(days=90),
+        extensions=_device_extensions(),
+    )
+    challenge = proofs.challenge()
+    assert _verify(proofs, challenge.nonce, _sign(key, challenge.nonce), future_pem) is Verdict.CERT_EXPIRED

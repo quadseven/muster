@@ -55,7 +55,7 @@ ADMIN = {console.SESSION_COOKIE: _ADMIN_PROVIDER.id_token()}
 
 class Clock:
     def __init__(self) -> None:
-        self.t = 1000.0
+        self.t = dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc).timestamp()
 
     def __call__(self) -> float:
         return self.t
@@ -5586,6 +5586,7 @@ def test_an_older_certificate_recorded_late_does_not_become_the_current_one(stat
     client = _proof_client(state)
     key, older, key_id = _enrolled(state, record=False)
     signing[0] += dt.timedelta(days=7)
+    state.enrollment.clock.advance(7 * 86_400)
     newer = _reissued(state.authority, key)
     _prove(client, key, newer.certificate_pem)
 
