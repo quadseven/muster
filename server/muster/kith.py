@@ -1566,9 +1566,13 @@ class PostgresRecords:
 
     def put_challenge(self, challenge: Challenge) -> None:
         def work(cursor):
-            # Sweep expired challenges first so expired rows never block new
-            # inserts, then enforce the cap with a bounded count scan that
-            # avoids taking a table lock or scanning an unbounded table.
+            # Serialize concurrent put_challenge transactions across replicas
+            # under READ COMMITTED without taking a table lock or blocking
+            # take_challenge, then sweep expired rows and enforce the cap with
+            # a bounded count scan.
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('muster.proof_challenge'))"
+            )
             cursor.execute(
                 "DELETE FROM proof_challenge WHERE issued_at + ttl_s <= %s",
                 (challenge.issued_at,),

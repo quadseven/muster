@@ -827,37 +827,48 @@ def test_unanswered_challenges_do_not_accumulate_forever(state, clock):
     )
 
 
-def test_challenge_endpoint_enforces_cap_and_recovers(clock):
-    """POST /v1/auth/challenge returns 429 with Retry-After and no-store when
-    active challenges hit the configured cap, emits a telemetry counter, and
-    recovers as soon as a nonce is consumed or expires."""
-    from muster.proof import NONCE_TTL_S
-
-    records = kith_store.MemoryRecords(max_challenges=3)
+def _capped_challenge_replica(clock, max_challenges=3):
+    records = kith_store.MemoryRecords(max_challenges=max_challenges)
     authority = Authority.create(
         "muster test CA",
         clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
     )
     state, client = _proving_replica(clock, records, authority)
-    key, certificate_pem = _device_holding(authority)
+    return state, client, authority
 
-    nonces = []
+
+def test_challenge_endpoint_enforces_cap_with_429_and_telemetry(clock):
+    """POST /v1/auth/challenge returns 429 with Retry-After and no-store when
+    active challenges hit the configured cap and emits capacity telemetry."""
+    from muster.proof import NONCE_TTL_S
+
+    state, client, _authority = _capped_challenge_replica(clock, max_challenges=3)
+
     for _ in range(3):
-        resp = client.post("/v1/auth/challenge", json={})
-        assert resp.status_code == 201
-        nonces.append(resp.json()["nonce"])
+        assert client.post("/v1/auth/challenge", json={}).status_code == 201
 
     refused = client.post("/v1/auth/challenge", json={})
     assert refused.status_code == 429
     assert refused.headers["retry-after"] == str(int(NONCE_TTL_S))
     assert refused.headers["cache-control"] == "no-store"
-    assert any(
-        "proof.challenge.refused" in line and "reason:capacity" in line
-        for line in state.telemetry.sent
-    )
-    assert not any(
-        "proof.store.unreachable" in line for line in state.telemetry.sent
-    )
+    sent = "\n".join(state.telemetry.sent)
+    assert "proof.challenge.refused" in sent
+    assert "reason:capacity" in sent
+    assert "proof.store.unreachable" not in sent
+
+
+def test_challenge_endpoint_recovers_after_consumption_and_expiry(clock):
+    """POST /v1/auth/challenge recovers from 429 as soon as an active nonce is
+    consumed by /v1/auth/verify or expires past NONCE_TTL_S."""
+    from muster.proof import NONCE_TTL_S
+
+    state, client, authority = _capped_challenge_replica(clock, max_challenges=3)
+    key, certificate_pem = _device_holding(authority)
+
+    nonces = [
+        client.post("/v1/auth/challenge", json={}).json()["nonce"] for _ in range(3)
+    ]
+    assert client.post("/v1/auth/challenge", json={}).status_code == 429
 
     # Consuming one challenge frees capacity immediately.
     verified = client.post(

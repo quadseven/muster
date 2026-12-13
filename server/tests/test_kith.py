@@ -1204,9 +1204,10 @@ def test_the_challenge_sweep_is_one_delete_on_the_indexed_expiry():
 
 
 def test_postgres_put_challenge_sweeps_and_enforces_cap_without_dropping_connection():
-    """When active challenges reach the cap, PostgresRecords sweeps expired
-    rows, checks the bounded count, refuses with ChallengesFull, skips INSERT,
-    and keeps the healthy connection open."""
+    """When active challenges reach the cap, PostgresRecords acquires a
+    transaction-scoped advisory lock, sweeps expired rows, checks the bounded
+    count, refuses with ChallengesFull, skips INSERT, and keeps the healthy
+    connection open."""
     from muster.proof import Challenge, ChallengesFull
 
     full_conn = FakeConnection(rows=[(3,)])
@@ -1216,15 +1217,23 @@ def test_postgres_put_challenge_sweeps_and_enforces_cap_without_dropping_connect
     with pytest.raises(ChallengesFull):
         full_records.put_challenge(Challenge(nonce="n-full", issued_at=1000.0, ttl_s=120.0))
 
-    assert any(
-        "DELETE FROM proof_challenge WHERE issued_at + ttl_s <= %s" in sql
+    lock_idx = next(
+        i
+        for i, (sql, _params) in enumerate(full_conn.log)
+        if "pg_advisory_xact_lock(hashtext('muster.proof_challenge'))" in sql
+    )
+    sweep_idx = next(
+        i
+        for i, (sql, params) in enumerate(full_conn.log)
+        if "DELETE FROM proof_challenge WHERE issued_at + ttl_s <= %s" in sql
         and params == (1000.0,)
-        for sql, params in full_conn.log
     )
-    assert any(
-        "SELECT COUNT(*)" in sql and "LIMIT %s" in sql and params == (1000.0, 3)
-        for sql, params in full_conn.log
+    count_idx = next(
+        i
+        for i, (sql, params) in enumerate(full_conn.log)
+        if "SELECT COUNT(*)" in sql and "LIMIT %s" in sql and params == (1000.0, 3)
     )
+    assert lock_idx < sweep_idx < count_idx
     assert not any("INSERT INTO proof_challenge" in sql for sql, _ in full_conn.log)
     assert not full_conn.closed
 
@@ -1233,6 +1242,10 @@ def test_postgres_put_challenge_sweeps_and_enforces_cap_without_dropping_connect
         "postgresql://x", connect=lambda dsn, timeout: ok_conn, max_challenges=3
     )
     ok_records.put_challenge(Challenge(nonce="n-ok", issued_at=1000.0, ttl_s=120.0))
+    assert any(
+        "pg_advisory_xact_lock(hashtext('muster.proof_challenge'))" in sql
+        for sql, _ in ok_conn.log
+    )
     assert any(
         "INSERT INTO proof_challenge" in sql and params == ("n-ok", 1000.0, 120.0)
         for sql, params in ok_conn.log
