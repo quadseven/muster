@@ -230,40 +230,47 @@ def test_every_verdict_is_one_verify_can_return():
 
 
 def test_concurrent_challenges_and_sweeps_do_not_collide(ca):
-    """muster#270. FastAPI runs the proof routes on a thread pool, and the
-    challenge route sweeps and then issues on every request, so two of them
-    overlap whenever two devices check in together. `sweep` walked the dict
-    while another thread inserted into it, and the walk raised
-    `dictionary changed size during iteration`: a 500 to a device asking for a
-    nonce. Many outstanding challenges make each walk long, which is the case
-    a stranger calling the open route in a loop creates."""
+    """FastAPI runs the proof routes on a thread pool, and the challenge route
+    sweeps and then issues on every request, so two of them overlap whenever
+    two devices check in together. Concurrent issues, sweeps, and capacity
+    refusals must never corrupt the store or raise unexpected errors."""
     import threading
     import time
+
+    from muster.kith import MemoryRecords
+    from muster.proof import ChallengesFull
 
     proofs = Proofs(
         clock=time.monotonic,
         ca_certificate=x509.load_pem_x509_certificate(ca.certificate_pem),
+        store=MemoryRecords(max_challenges=200),
     )
-    for _ in range(20_000):
-        proofs.challenge()
+    for _ in range(100):
+        proofs.challenge(ttl_s=0.01)
 
     errors: list[BaseException] = []
     stop = threading.Event()
 
-    def keep_going(step):
+    def keep_issuing():
         while not stop.is_set():
             try:
-                step()
+                proofs.challenge(ttl_s=0.01)
+            except ChallengesFull:
+                pass
             except BaseException as exc:  # noqa: BLE001 - the failure under test
                 errors.append(exc)
                 stop.set()
 
-    # Four requests issuing while one sweeps, which is `POST
-    # /v1/auth/challenge` (sweep, then issue) with the steps of overlapping
-    # requests landing on each other.
-    threads = [threading.Thread(target=keep_going, args=(proofs.challenge,))
-               for _ in range(4)]
-    threads.append(threading.Thread(target=keep_going, args=(proofs.sweep,)))
+    def keep_sweeping():
+        while not stop.is_set():
+            try:
+                proofs.sweep()
+            except BaseException as exc:  # noqa: BLE001 - the failure under test
+                errors.append(exc)
+                stop.set()
+
+    threads = [threading.Thread(target=keep_issuing) for _ in range(4)]
+    threads.append(threading.Thread(target=keep_sweeping))
     for thread in threads:
         thread.start()
     stop.wait(0.5)
@@ -337,3 +344,48 @@ def test_a_store_that_cannot_answer_is_never_a_verdict(ca):
             step()
     with pytest.raises(ChallengesUnreachable):
         proofs.verify("nonce", b"signature", ca.certificate_pem)
+
+
+def test_challenge_cap_enforced_and_recovers_after_consumption_or_expiry(clock, ca):
+    """Active challenges are capped, and capacity recovers when a challenge is
+    consumed or expires without requiring a separate manual sweep."""
+    from muster.kith import MemoryRecords
+    from muster.proof import ChallengesFull, NONCE_TTL_S
+
+    proofs = Proofs(
+        clock=clock,
+        ca_certificate=x509.load_pem_x509_certificate(ca.certificate_pem),
+        store=MemoryRecords(max_challenges=3),
+    )
+    key, cert_pem = _enrolled(ca)
+
+    first = proofs.challenge()
+    proofs.challenge()
+    proofs.challenge()
+
+    with pytest.raises(ChallengesFull):
+        proofs.challenge()
+
+    # Consuming one nonce frees a slot immediately.
+    assert proofs.verify(first.nonce, _sign(key, first.nonce), cert_pem) is Verdict.OK
+    proofs.challenge()
+    with pytest.raises(ChallengesFull):
+        proofs.challenge()
+
+    # Expiring active nonces frees capacity on the next challenge() call.
+    clock.advance(NONCE_TTL_S + 1.0)
+    fresh = proofs.challenge()
+    assert fresh.nonce in proofs.challenges
+    assert len(proofs.challenges) == 1
+
+
+def test_max_active_challenges_from_env():
+    from muster.proof import MAX_ACTIVE_CHALLENGES, max_active_challenges_from_env
+
+    assert max_active_challenges_from_env({}) == MAX_ACTIVE_CHALLENGES
+    assert max_active_challenges_from_env({"MUSTER_MAX_ACTIVE_CHALLENGES": "  "}) == MAX_ACTIVE_CHALLENGES
+    assert max_active_challenges_from_env({"MUSTER_MAX_ACTIVE_CHALLENGES": " 256 "}) == 256
+
+    for bad in ("0", "-10", "abc", "12.5"):
+        with pytest.raises(RuntimeError, match="MUSTER_MAX_ACTIVE_CHALLENGES"):
+            max_active_challenges_from_env({"MUSTER_MAX_ACTIVE_CHALLENGES": bad})

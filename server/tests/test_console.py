@@ -826,14 +826,15 @@ def test_the_bar_is_two_rows_on_a_phone():
 
 def test_each_device_row_says_when_it_last_checked_in():
     """The first question an operator asks of a device list. `last_seen` has
-    been in the kith payload all along; the row now shows it, with the exact
-    time on hover, and marks the fifteen-minute cycle without calling any
-    device offline (docs/brand.md)."""
+    been in the kith payload all along; the row shows relative time inline and
+    exposes the exact time in the keyboard-operable Details disclosure, marking
+    the check-in cycle without calling any device offline (docs/brand.md)."""
     html = _console_html()
     assert "'Checked in ' + sinceText(device.last_seen)" in html
-    assert "checked.title = exactTime(device.last_seen)" in html
+    assert "entries.push(['Last check-in', exactTime(device.last_seen)]);" in html
+    assert "checked.title =" not in html
     assert "const seconds = device.check_in_interval_s;" in html, (
-        "the window must come from what the device reported (muster#77)"
+        "the window must come from what the device reported"
     )
     assert "CHECK_IN_WINDOW_MIN" not in html, "a page-wide constant is back"
 
@@ -911,8 +912,10 @@ def test_row_action_buttons_use_device_scoped_accessible_names():
     assert "actionButton('Arm short renewal', name, 'action'" in html
     verb_fn = html.split("function verbButton(", 1)[1].split("function deviceStatus(", 1)[0]
     assert verb_fn.count("actionButton(") == 2
-    assert "button.disabled = true;" in verb_fn
-    assert "button.title = idleTitle;" in verb_fn
+    assert "button.setAttribute('aria-disabled', 'true');" in verb_fn
+    assert "button.setAttribute('aria-describedby', reasonEl.id);" in verb_fn
+    assert "button.disabled = true;" not in verb_fn
+    assert "button.title =" not in verb_fn
 
 
 # ---- keyed in-place reconciliation for polled lists -----------------------
@@ -937,7 +940,7 @@ def test_polled_lists_reconcile_keyed_rows_in_place():
 
 
 def test_in_place_row_updates_keep_button_names_state_and_payloads_current():
-    """Reused buttons read the latest row payload and keep aria-label, title, and disabled synced."""
+    """Reused buttons read the latest row payload and keep aria-label, aria-disabled, and aria-describedby synced."""
     html = _console_html()
     assert "function syncActionButton(button, label, targetName)" in html
     assert "function syncVerbButton(button, row, offered)" in html
@@ -947,9 +950,10 @@ def test_in_place_row_updates_keep_button_names_state_and_payloads_current():
     assert "const verb = event.currentTarget._verb;" in html
     sync_verb_fn = html.split("function syncVerbButton(", 1)[1].split("function verbButton(", 1)[0]
     assert "syncActionButton(button," in sync_verb_fn
-    assert "button.disabled = true;" in sync_verb_fn
-    assert "button.disabled = false;" in sync_verb_fn
-    assert "button.removeAttribute('title');" in sync_verb_fn
+    assert "button.setAttribute('aria-disabled', 'true');" in sync_verb_fn
+    assert "button.setAttribute('aria-describedby', button._reasonEl.id);" in sync_verb_fn
+    assert "button.removeAttribute('aria-disabled');" in sync_verb_fn
+    assert "button.removeAttribute('aria-describedby');" in sync_verb_fn
 
 
 def test_focus_fallback_handles_removed_rows_and_disabled_controls():
@@ -961,6 +965,80 @@ def test_focus_fallback_handles_removed_rows_and_disabled_controls():
     fallback_fn = html.split("function focusFallback(", 1)[1].split("function reconcileList(", 1)[0]
     assert "focus({ preventScroll: true })" in fallback_fn
     assert "target.tabIndex = -1;" in fallback_fn
+
+
+# ---- live regions, inline alert banner, and accessible metadata -----------
+
+
+def test_console_has_shared_status_announcer_and_inline_alert_banner():
+    """Status updates use a polite live region and refusals use a dismissible alert banner without window.alert()."""
+    html = _console_html()
+    assert (
+        '<div id="status-announcer" class="sr-only" role="status" '
+        'aria-live="polite" aria-atomic="true"></div>'
+    ) in html
+    assert (
+        '<div class="panel alert-banner" id="alert-banner" '
+        'role="alert" aria-live="assertive" hidden>'
+    ) in html
+    assert 'id="alert-banner-dismiss"' in html
+    assert "function announceStatus(text)" in html
+    assert "function showAlert(text)" in html
+    assert "function clearAlert()" in html
+    assert "announceStatus('Pairing code generated: ' + data.code);" in html
+    assert "showAlert('That vouch was refused: '" in html
+    assert "showAlert('That action was refused: '" in html
+    assert not re.search(r"\b(?:window\.)?alert\(", html)
+    show_fn = html.split("function show(name)", 1)[1].split("$('nav').onclick", 1)[0]
+    assert "clearAlert();" in show_fn
+
+
+def test_qr_countdown_stays_silent_and_alerts_once_on_expiry():
+    """Per-second countdown ticks stay out of live regions; draw and expiry transitions announce once."""
+    html = _console_html()
+    pairing_fn = html.split("function describePairing(", 1)[1].split("function fact(", 1)[0]
+    assert "announceStatus(" in pairing_fn
+    assert "showAlert('Provisioning QR pairing code expired." in pairing_fn
+    assert "aria-live" not in pairing_fn
+
+
+def test_device_fetch_errors_announce_once_per_distinct_error():
+    """Device list fetch failures render in a role=alert element and deduplicate across 2-second polls."""
+    html = _console_html()
+    assert "let lastDevicesError = '';" in html
+    devices_fn = html.split("async function refreshDevices()", 1)[1].split("function fleetNewestPatch(", 1)[0]
+    assert "if (error.message !== lastDevicesError)" in devices_fn
+    assert "showListAlert($('devices'), error.message);" in devices_fn
+    assert "lastDevicesError = '';" in devices_fn
+    alert_fn = html.split("function showListAlert(target, text)", 1)[1].split("function firstEnabledControl(", 1)[0]
+    assert "alertNode.setAttribute('role', 'alert');" in alert_fn
+
+
+def test_device_rows_expose_metadata_in_native_details_without_hover_titles():
+    """All device metadata lives in a keyboard-operable <details> disclosure whose open state survives polling."""
+    html = _console_html()
+    assert "const expandedDeviceDetails = new Set();" in html
+    assert "detailsEl.addEventListener('toggle'" in html
+    assert "const shouldBeOpen = expandedDeviceDetails.has(String(device.key_id));" in html
+    details_fn = html.split("function syncDeviceDetails(", 1)[1].split("function updateDeviceRow(", 1)[0]
+    for label in (
+        "Check-in status",
+        "Device-reported name",
+        "Last check-in",
+        "Build ID",
+        "Certificates",
+        "Enrolled",
+    ):
+        assert f"'{label}'" in details_fn
+    # No hover-only metadata title assignments remain anywhere in the script.
+    script = html.split("<script ", 1)[1]
+    assert ".title =" not in script
+    assert ".title !==" not in script
+    assert "getAttribute('title')" not in script
+    assert "removeAttribute('title')" not in script
+    # Unavailable verb buttons guard activation against aria-disabled.
+    verb_fn = html.split("function verbButton(", 1)[1].split("function deviceStatus(", 1)[0]
+    assert "event.currentTarget.getAttribute('aria-disabled') === 'true'" in verb_fn
 
 
 # ---- cross-origin requests (muster#227) -----------------------------------
@@ -1026,3 +1104,226 @@ def test_reading_is_never_refused_for_its_origin(client, provider):
     sign_in_with(client, provider)
     read = client.get("/v1/enroll/requests", headers={"Sec-Fetch-Site": "cross-site"})
     assert read.status_code == 200
+
+
+# ---- non-text contrast for interactive controls (WCAG 1.4.11 / 2.4.7) -----
+
+
+def _extract_console_style() -> str:
+    html = _console_html()
+    match = re.search(
+        r'<style\s+nonce="__CSP_NONCE__">(.*?)</style>',
+        html,
+        flags=re.S,
+    )
+    assert match is not None, "expected single nonced <style> block in console.html"
+    return re.sub(r"/\*.*?\*/", "", match.group(1), flags=re.S)
+
+
+def _parse_css_rules(css: str) -> list[tuple[list[str], dict[str, str]]]:
+    """Parse top-level CSS rules into (selectors, declarations) pairs."""
+    rules: list[tuple[list[str], dict[str, str]]] = []
+    i = 0
+    n = len(css)
+    while i < n:
+        while i < n and css[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        brace = css.find("{", i)
+        if brace == -1:
+            break
+        prelude = css[i:brace].strip()
+        depth = 1
+        j = brace + 1
+        while j < n and depth > 0:
+            if css[j] == "{":
+                depth += 1
+            elif css[j] == "}":
+                depth -= 1
+            j += 1
+        body = css[brace + 1 : j - 1]
+        i = j
+        if prelude.startswith("@"):
+            continue
+        selectors = [
+            " ".join(sel.split()) for sel in prelude.split(",") if sel.strip()
+        ]
+        decls: dict[str, str] = {}
+        for part in body.split(";"):
+            if ":" not in part:
+                continue
+            prop, val = part.split(":", 1)
+            decls[prop.strip()] = " ".join(val.split())
+        rules.append((selectors, decls))
+    return rules
+
+
+def _resolve_var(value: str, tokens: dict[str, str], seen: set[str] | None = None) -> str:
+    """Resolve CSS var(--token) references recursively to a concrete value."""
+    seen = seen or set()
+    match = re.fullmatch(r"var\(\s*(--[a-zA-Z0-9-]+)\s*\)", value.strip())
+    if not match:
+        return value.strip()
+    name = match.group(1)
+    assert name not in seen, f"cyclic CSS custom property: {name}"
+    assert name in tokens, f"undefined CSS custom property: {name}"
+    return _resolve_var(tokens[name], tokens, seen | {name})
+
+
+def _extract_color(decl_value: str, tokens: dict[str, str]) -> str:
+    """Extract and resolve a hex color from a CSS color or shorthand declaration."""
+    for token in decl_value.split():
+        resolved = _resolve_var(token, tokens)
+        if re.fullmatch(r"#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}", resolved):
+            return resolved.upper()
+    raise AssertionError(f"no resolvable hex color in {decl_value!r}")
+
+
+def _relative_luminance(hex_color: str) -> float:
+    h = hex_color.lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    channels = []
+    for idx in (0, 2, 4):
+        srgb = int(h[idx : idx + 2], 16) / 255.0
+        if srgb <= 0.04045:
+            channels.append(srgb / 12.92)
+        else:
+            channels.append(((srgb + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def _contrast_ratio(color_a: str, color_b: str) -> float:
+    l1 = _relative_luminance(color_a)
+    l2 = _relative_luminance(color_b)
+    lighter, darker = max(l1, l2), min(l1, l2)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def _declarations_for(
+    rules: list[tuple[list[str], dict[str, str]]], selector: str
+) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    for selectors, decls in rules:
+        if selector in selectors:
+            merged.update(decls)
+    return merged
+
+
+def test_interactive_tokens_alias_brand_palette_without_new_hex_colors():
+    """Semantic interactive tokens in :root must alias existing Charcoal/Stone brand tokens."""
+    css = _extract_console_style()
+    rules = _parse_css_rules(css)
+    root = _declarations_for(rules, ":root")
+
+    brand_hexes = {
+        "--charcoal": "#1D1F23",
+        "--amber": "#FFB703",
+        "--warm-white": "#FAF7F2",
+        "--mist": "#E9ECEF",
+        "--stone": "#6B7280",
+        "--panel": "#FFFFFF",
+    }
+    for name, expected_hex in brand_hexes.items():
+        assert root.get(name, "").upper() == expected_hex
+
+    # Zero new hex colors in :root: every hex value declared in :root belongs to brand_hexes.
+    hex_tokens = {
+        k: v.upper()
+        for k, v in root.items()
+        if k.startswith("--") and re.fullmatch(r"#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}", v)
+    }
+    assert hex_tokens == brand_hexes
+
+    assert root.get("--control-border") == "var(--stone)"
+    assert root.get("--control-border-hover") == "var(--charcoal)"
+    assert root.get("--focus-ring") == "var(--charcoal)"
+
+
+def _console_css_and_tokens() -> tuple[
+    list[tuple[list[str], dict[str, str]]], dict[str, str]
+]:
+    rules = _parse_css_rules(_extract_console_style())
+    tokens = {
+        k: v for k, v in _declarations_for(rules, ":root").items() if k.startswith("--")
+    }
+    return rules, tokens
+
+
+def _assert_min_contrast(
+    foreground: str, backgrounds: tuple[str, ...], minimum: float = 3.0
+) -> None:
+    for bg in backgrounds:
+        assert _contrast_ratio(foreground, bg) >= minimum
+
+
+def test_interactive_control_borders_meet_wcag_non_text_contrast():
+    """Form input and secondary action borders (resting and hover) must achieve >= 3.0:1."""
+    rules, tokens = _console_css_and_tokens()
+    surfaces = (
+        _resolve_var("var(--panel)", tokens).upper(),
+        _resolve_var("var(--warm-white)", tokens).upper(),
+    )
+
+    for selector, prop in (
+        (".field-input", "border"),
+        (".field-input:hover", "border-color"),
+        (".action", "border"),
+        (".action:hover", "border-color"),
+    ):
+        decls = _declarations_for(rules, selector)
+        color = _extract_color(decls.get(prop, decls.get("border", "")), tokens)
+        _assert_min_contrast(color, surfaces)
+
+    # Disabled aria-disabled actions must not darken to hover border or revert to --mist.
+    action_disabled_hover = _declarations_for(
+        rules, '.action[aria-disabled="true"]:hover'
+    )
+    assert action_disabled_hover.get("border-color") == "var(--control-border)"
+
+
+def test_interactive_controls_share_high_contrast_focus_visible_outline():
+    """Interactive controls must share a 2px :focus-visible outline meeting >= 3.0:1 contrast."""
+    rules, tokens = _console_css_and_tokens()
+    surfaces = (
+        _resolve_var("var(--panel)", tokens).upper(),
+        _resolve_var("var(--warm-white)", tokens).upper(),
+    )
+
+    assert not _declarations_for(rules, ".field-input:focus"), (
+        "legacy .field-input:focus rule should be replaced by shared :focus-visible"
+    )
+    for selector in (
+        ".field-input:focus-visible",
+        ".action:focus-visible",
+        "nav button:focus-visible",
+        "details summary:focus-visible",
+    ):
+        decls = _declarations_for(rules, selector)
+        outline = decls.get("outline", "")
+        assert "2px" in outline, f"{selector} must declare a 2px outline"
+        ring_color = _extract_color(outline, tokens)
+        _assert_min_contrast(ring_color, surfaces)
+        assert decls.get("outline-offset") == "2px", (
+            f"{selector} must declare outline-offset: 2px"
+        )
+
+
+def test_active_nav_indicator_meets_wcag_non_text_contrast():
+    """Active nav indicator must pair a 2px bottom bar and a 1.5px ring on the amber dot."""
+    rules, tokens = _console_css_and_tokens()
+    panel_bg = _resolve_var("var(--panel)", tokens).upper()
+    amber = _resolve_var("var(--amber)", tokens).upper()
+
+    active_nav = _declarations_for(rules, 'nav button[aria-current="page"]')
+    bottom_bar = active_nav.get("border-bottom", "")
+    assert "2px" in bottom_bar, "active nav tab must carry a 2px bottom indicator bar"
+    _assert_min_contrast(_extract_color(bottom_bar, tokens), (panel_bg,))
+
+    active_dot = _declarations_for(rules, 'nav button[aria-current="page"]::before')
+    assert _extract_color(active_dot.get("background", ""), tokens) == amber
+    dot_border = active_dot.get("border", "")
+    assert "1.5px" in dot_border, "active nav dot must carry a 1.5px ring"
+    _assert_min_contrast(_extract_color(dot_border, tokens), (amber, panel_bg))
+
