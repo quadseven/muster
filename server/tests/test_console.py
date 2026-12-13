@@ -1327,3 +1327,76 @@ def test_active_nav_indicator_meets_wcag_non_text_contrast():
     assert "1.5px" in dot_border, "active nav dot must carry a 1.5px ring"
     _assert_min_contrast(_extract_color(dot_border, tokens), (amber, panel_bg))
 
+
+# ---- page language and heading hierarchy (WCAG 3.1.1 / 1.3.1) -------------
+
+
+def _heading_levels(fragment: str) -> list[int]:
+    return [int(level) for level in re.findall(r"<h([1-6])\b", fragment, flags=re.I)]
+
+
+def test_console_and_refusal_pages_declare_english_language(client, provider):
+    """Both the console document and 403 refusal responses declare <html lang="en">."""
+    home = client.get("/")
+    assert home.status_code == 200
+    assert '<html lang="en">' in home.text
+    assert "</html>" in home.text
+
+    started = client.get("/auth/signin", follow_redirects=False)
+    _, flow = provider.redeem(started.headers["location"])
+    refused = client.get(
+        f"/auth/callback?error=access_denied&state={urllib.parse.quote(flow)}",
+        follow_redirects=False,
+    )
+    assert refused.status_code == 403
+    assert '<html lang="en">' in refused.text
+    assert "</html>" in refused.text
+
+
+def test_authenticated_sections_have_h1_and_no_skipped_heading_levels(client):
+    """Every authenticated section starts with <h1> and never skips a heading level."""
+    body = client.get("/").text
+    sections = re.findall(
+        r'<section\s+id="(section-[^"]+)"[^>]*>(.*?)</section>',
+        body,
+        flags=re.S,
+    )
+    section_ids = [section_id for section_id, _ in sections]
+    assert section_ids == [
+        "section-overview",
+        "section-provision",
+        "section-devices",
+        "section-policies",
+        "section-settings",
+    ]
+    for section_id, fragment in sections:
+        levels = _heading_levels(fragment)
+        assert levels and levels[0] == 1, f"{section_id} must start with <h1>"
+        assert levels.count(1) == 1, f"{section_id} must have a single <h1>"
+        assert all(
+            nxt <= cur + 1 for cur, nxt in zip(levels, levels[1:], strict=False)
+        ), f"{section_id} skips heading levels: {levels}"
+
+    assert '<h2 id="confirm-question">' in body
+    assert '<h2 id="device-action-question">' in body
+    assert not re.search(r"<h3\b", body, flags=re.I)
+
+
+def test_console_heading_styles_and_alert_dismiss_focus_match_promoted_levels():
+    """Visual typography tokens and alert-banner dismiss focus match the promoted headings."""
+    rules, _ = _console_css_and_tokens()
+    assert _declarations_for(rules, "h1").get("font-size") == "var(--h1)"
+    assert _declarations_for(rules, ".lede h1").get("font-size") == "var(--h2)"
+    assert _declarations_for(rules, ".panel h2").get("font-size") == "var(--h3)"
+    assert _declarations_for(rules, "dialog h2").get("font-size") == "var(--h3)"
+    assert _declarations_for(rules, ".panel > h2 + p").get("margin-top") == ".35rem"
+    assert not _declarations_for(rules, ".panel > h3 + p")
+
+    html = _console_html()
+    dismiss_fn = html.split("$('alert-banner-dismiss').onclick", 1)[1].split(
+        "async function api(", 1
+    )[0]
+    assert "document.querySelector('#section-' + section + ' h1')" in dismiss_fn
+    assert "' h2'" not in dismiss_fn
+
+
