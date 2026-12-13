@@ -1,6 +1,8 @@
 package app.muster.agent
 
+import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 
 /**
  * The proven exchange: challenge, sign, post, and what the answer means.
@@ -88,14 +90,17 @@ class ProvenExchange(
             is Challenged.Nonce -> challenged.value
             is Challenged.Failed -> return challenged.why
         }
+        val payloadSha256 = sha256Hex(canonicalJson(fields))
+        val signingMessage = "muster-proof-v2\nPOST\n$path\n$nonce\n$payloadSha256"
         val signature = try {
-            identity.signBase64(nonce)
+            identity.signBase64(signingMessage)
         } catch (e: Exception) {
             return Outcome.CannotSign("$SIGNING_FAILED: ${detail(e)}")
         }
         fields.put("nonce", nonce)
             .put("signature_b64", signature)
             .put("certificate_pem", certificate)
+            .put("proof_version", PROOF_VERSION)
         val reply = try {
             send(path, fields.toString())
         } catch (e: Exception) {
@@ -124,11 +129,19 @@ class ProvenExchange(
                 Outcome.Refused(reply.status, reply.body.take(REFUSAL_DETAIL_CHARS))
             )
         }
-        return try {
-            Challenged.Nonce(JSONObject(reply.body).getString("nonce"))
+        val nonce = try {
+            JSONObject(reply.body).getString("nonce")
         } catch (e: Exception) {
-            Challenged.Failed(Outcome.Refused(reply.status, "$UNREADABLE_CHALLENGE: ${detail(e)}"))
+            return Challenged.Failed(
+                Outcome.Refused(reply.status, "$UNREADABLE_CHALLENGE: ${detail(e)}")
+            )
         }
+        if (!VALID_NONCE.matches(nonce)) {
+            return Challenged.Failed(
+                Outcome.Refused(reply.status, "$UNREADABLE_CHALLENGE: malformed nonce")
+            )
+        }
+        return Challenged.Nonce(nonce)
     }
 
     private fun detail(e: Exception): String = e.javaClass.simpleName
@@ -136,6 +149,9 @@ class ProvenExchange(
     companion object {
         const val CHALLENGE_PATH = "/v1/auth/challenge"
         const val CHALLENGE_ISSUED = 201
+        const val PROOF_VERSION = 2
+
+        private val VALID_NONCE = Regex("^[A-Za-z0-9_-]{1,128}\\z")
 
         /**
          * How much of a refusal body is worth keeping for the log. Bounded,
@@ -146,6 +162,68 @@ class ProvenExchange(
         const val IDENTITY_UNAVAILABLE = "identity unavailable"
         const val SIGNING_FAILED = "could not sign muster's nonce"
         const val UNREADABLE_CHALLENGE = "unreadable challenge"
+
+        internal fun canonicalJson(value: Any?): String = when (value) {
+            null, JSONObject.NULL -> "null"
+            is Boolean -> if (value) "true" else "false"
+            is Number -> {
+                if (value is Double && (value.isNaN() || value.isInfinite())) {
+                    throw IllegalArgumentException("non-finite JSON number")
+                }
+                if (value is Float && (value.isNaN() || value.isInfinite())) {
+                    throw IllegalArgumentException("non-finite JSON number")
+                }
+                value.toString()
+            }
+            is String -> canonicalString(value)
+            is JSONArray -> buildString {
+                append('[')
+                for (i in 0 until value.length()) {
+                    if (i > 0) append(',')
+                    append(canonicalJson(value.get(i)))
+                }
+                append(']')
+            }
+            is JSONObject -> buildString {
+                append('{')
+                val sortedKeys = value.keys().asSequence().toList().sorted()
+                sortedKeys.forEachIndexed { index, key ->
+                    if (index > 0) append(',')
+                    append(canonicalString(key))
+                    append(':')
+                    append(canonicalJson(value.get(key)))
+                }
+                append('}')
+            }
+            else -> canonicalString(value.toString())
+        }
+
+        private fun canonicalString(text: String): String = buildString(text.length + 2) {
+            append('"')
+            for (ch in text) {
+                when (ch) {
+                    '"' -> append("\\\"")
+                    '\\' -> append("\\\\")
+                    '\b' -> append("\\b")
+                    '\u000C' -> append("\\f")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    else -> if (ch < ' ') {
+                        append("\\u%04x".format(ch.code))
+                    } else {
+                        append(ch)
+                    }
+                }
+            }
+            append('"')
+        }
+
+        internal fun sha256Hex(text: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(text.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
     }
 }
 

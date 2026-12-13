@@ -27,6 +27,7 @@ from muster import standing, telemetry
 from muster.api import State, create_app
 from muster.ca import Authority
 from muster.enroll import Enrollment
+from muster.proof import payload_digest, signing_message
 from tests.test_api import (
     _ADMIN_PROVIDER,
     DEVICE_PROVEN,
@@ -55,13 +56,17 @@ def state():
 
 
 def _signed(client, key, identity, path, **extra):
-    """One proven POST to a device route: challenge, sign, send."""
+    """One proven POST to a device route: challenge, sign v2 bound message, send."""
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    signature = key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
+    digest = payload_digest(extra)
+    signature = key.sign(
+        signing_message(nonce, "POST", path, digest), ec.ECDSA(hashes.SHA256())
+    )
     return client.post(path, json={
         "nonce": nonce,
         "signature_b64": base64.b64encode(signature).decode(),
         "certificate_pem": identity.certificate_pem.decode(),
+        "proof_version": 2,
         **extra,
     })
 
@@ -444,3 +449,106 @@ def test_renewal_recovers_unrecorded_certificate_with_fallback_member_read(
 
     assert response.status_code == 201, response.text
     assert member_calls == 2
+
+
+def test_proof_signed_for_verify_cannot_be_replayed_to_config_or_asset(state, tmp_path):
+    """A v2 proof signed for /v1/auth/verify is refused on /v1/device/config and /v1/device/asset."""
+    from muster import assets as asset_store
+    from muster import policy
+
+    state.policies = policy.Policies(root=_policy_root(tmp_path))
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    (assets_dir / "wallpaper.png").write_bytes(b"png-bytes")
+    state.assets = asset_store.Assets(root=assets_dir)
+    client = _proof_client(state)
+    key, identity, _ = _enrolled(state, record=True)
+
+    for target_path, extra in (
+        ("/v1/device/config", {}),
+        ("/v1/device/asset", {"name": "wallpaper.png"}),
+    ):
+        nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
+        digest = payload_digest(extra)
+        signature = key.sign(
+            signing_message(nonce, "POST", "/v1/auth/verify", digest),
+            ec.ECDSA(hashes.SHA256()),
+        )
+        response = client.post(
+            target_path,
+            json={
+                "nonce": nonce,
+                "signature_b64": base64.b64encode(signature).decode(),
+                "certificate_pem": identity.certificate_pem.decode(),
+                "proof_version": 2,
+                **extra,
+            },
+        )
+        assert response.status_code == 401, response.text
+        assert response.headers["Cache-Control"] == "no-store"
+        assert _count(state, "proof.refused:1|c|#verdict:bad-signature")
+
+
+def test_tampered_asset_name_is_refused_as_bad_signature(state, tmp_path):
+    """Altering an unsigned payload field invalidates the v2 proof signature."""
+    from muster import assets as asset_store
+
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    (assets_dir / "wallpaper.png").write_bytes(b"png-bytes")
+    (assets_dir / "other.apk").write_bytes(b"apk-bytes")
+    state.assets = asset_store.Assets(root=assets_dir)
+    client = _proof_client(state)
+    key, identity, _ = _enrolled(state, record=True)
+
+    nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
+    signed_digest = payload_digest({"name": "wallpaper.png"})
+    signature = key.sign(
+        signing_message(nonce, "POST", "/v1/device/asset", signed_digest),
+        ec.ECDSA(hashes.SHA256()),
+    )
+    response = client.post(
+        "/v1/device/asset",
+        json={
+            "nonce": nonce,
+            "signature_b64": base64.b64encode(signature).decode(),
+            "certificate_pem": identity.certificate_pem.decode(),
+            "proof_version": 2,
+            "name": "other.apk",
+        },
+    )
+
+    assert response.status_code == 401, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    assert _count(state, "proof.refused:1|c|#verdict:bad-signature")
+
+
+def test_legacy_unbound_proof_requires_rollout_flag(state):
+    """A v1 bare-nonce proof is rejected by default and counted when allowed."""
+    client = _proof_client(state)
+    key, identity, _ = _enrolled(state, record=True)
+
+    def send_legacy():
+        nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
+        sig = key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
+        return client.post(
+            "/v1/auth/verify",
+            json={
+                "nonce": nonce,
+                "signature_b64": base64.b64encode(sig).decode(),
+                "certificate_pem": identity.certificate_pem.decode(),
+            },
+        )
+
+    refused = send_legacy()
+    assert refused.status_code == 401, refused.text
+    assert refused.headers["Cache-Control"] == "no-store"
+    assert _count(state, "proof.refused:1|c|#verdict:bad-signature")
+    assert not _count(state, "proof.legacy_unbound:1|c")
+
+    state.proofs.allow_legacy_unbound = True
+    allowed = send_legacy()
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json() == {"verdict": "ok"}
+    assert _count(state, "proof.legacy_unbound:1|c")
+

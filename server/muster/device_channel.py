@@ -29,6 +29,7 @@ import base64
 import contextlib
 from dataclasses import dataclass
 import datetime as dt
+import json
 import time
 from typing import TYPE_CHECKING, Annotated, Callable
 
@@ -49,6 +50,7 @@ from muster.proof import (
     NONCE_TTL_S,
     ProofConfigurationError,
     Verdict,
+    payload_digest,
 )
 from muster.validation import validation_refusal
 
@@ -72,6 +74,30 @@ def register(app: FastAPI, state: State) -> None:
     _register_asset_route(app, state)
 
 
+def _extract_proof_binding(raw_body: bytes) -> tuple[str | None, int | None]:
+    """Parse raw JSON object bytes into (payload_sha256, proof_version)."""
+    if not raw_body:
+        return None, None
+    try:
+        parsed = json.loads(raw_body)
+    except (ValueError, UnicodeDecodeError):
+        return None, None
+    if not isinstance(parsed, dict):
+        return None, None
+    raw_version = parsed.get("proof_version")
+    if type(raw_version) is int:
+        proof_version: int | None = raw_version
+    elif raw_version is None:
+        proof_version = None
+    else:
+        proof_version = -1
+    try:
+        digest = payload_digest(parsed)
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return None, proof_version
+    return digest, proof_version
+
+
 class UncachedRoute(APIRoute):
     """A device route: never cached, whether it answers or refuses.
 
@@ -87,6 +113,10 @@ class UncachedRoute(APIRoute):
         handler = super().get_route_handler()
 
         async def uncached(request: Request) -> Response:
+            raw_body = await request.body()
+            digest, proof_version = _extract_proof_binding(raw_body)
+            request.state.payload_sha256 = digest
+            request.state.proof_version = proof_version
             try:
                 response = await handler(request)
             except HTTPException as refused:
@@ -397,6 +427,7 @@ class _ProvenDevice:
 
 def _proven_device(
     state: State,
+    request: Request,
     nonce: str,
     signature_b64: str,
     certificate_pem: str,
@@ -461,6 +492,8 @@ def _proven_device(
     # 503 WHEN THE CHALLENGE STORE CANNOT ANSWER (muster#274), not a verdict.
     # The nonce may be perfectly good and waiting in a store this replica
     # cannot reach; a 400 would blame the device for the server's outage.
+    payload_sha256 = getattr(request.state, "payload_sha256", None)
+    proof_version = getattr(request.state, "proof_version", None)
     with (
         refusing(
             state,
@@ -478,7 +511,15 @@ def _proven_device(
             event="proof refused due to invalid CA chain configuration",
         ),
     ):
-        verdict = state.proofs.verify(nonce, signature, certificate)
+        verdict = state.proofs.verify(
+            nonce,
+            signature,
+            certificate,
+            method=request.method,
+            path=request.url.path,
+            payload_sha256=payload_sha256,
+            proof_version=proof_version,
+        )
     if verdict is not Verdict.OK:
         # Every failing verdict is its own operational story: a replayed nonce
         # is an attack, an expired certificate is a device that stopped
@@ -491,6 +532,8 @@ def _proven_device(
             headers=uncached,
         )
 
+    if proof_version is None and state.proofs.allow_legacy_unbound:
+        state.telemetry.count("proof.legacy_unbound")
     state.telemetry.count("proof.verified", tags=["verdict:ok"])
     state.telemetry.check_in()
     proven = _key_id_of(certificate)
@@ -651,6 +694,7 @@ def _register_proof_routes(app: FastAPI, state: State) -> None:
 
     @_post(app, "/v1/auth/verify")
     def verify_proof(
+        request: Request,
         nonce: str = Body(..., embed=True),
         signature_b64: str = Body(..., embed=True),
         certificate_pem: str = Body(..., embed=True),
@@ -665,7 +709,7 @@ def _register_proof_routes(app: FastAPI, state: State) -> None:
         too: this is how a device asks "do you still know me?" without asking
         for anything, which is what a status screen and a health check want.
         """
-        _proven_device(state, nonce, signature_b64, certificate_pem)
+        _proven_device(state, request, nonce, signature_b64, certificate_pem)
         return {"verdict": Verdict.OK.value}
 
 
@@ -767,6 +811,7 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
 
     @_post(app, "/v1/device/config")
     def device_config(
+        request: Request,
         nonce: str = Body(..., embed=True),
         signature_b64: str = Body(..., embed=True),
         certificate_pem: str = Body(..., embed=True),
@@ -799,6 +844,7 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         # `UncachedRoute` sets the header, on this answer and every refusal.
         device = _proven_device(
             state,
+            request,
             nonce,
             signature_b64,
             certificate_pem,
@@ -873,13 +919,16 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
 
     @_post(app, "/v1/device/diagnostics", status_code=202)
     def device_diagnostics(
+        request: Request,
         nonce: str = Body(..., embed=True),
         signature_b64: str = Body(..., embed=True),
         certificate_pem: str = Body(..., embed=True),
         diagnostics: list[str] = Body(..., embed=True, max_length=DIAGNOSTIC_MAX_LINES),
     ):
         """Accept a small device report after proving its enrolled identity."""
-        proven = _proven_device(state, nonce, signature_b64, certificate_pem).key_id
+        proven = _proven_device(
+            state, request, nonce, signature_b64, certificate_pem
+        ).key_id
         byte_count = sum(len(line.encode("utf-8")) for line in diagnostics)
         if any(len(line) > telemetry.DIAGNOSTIC_LINE_CHARS for line in diagnostics):
             raise HTTPException(status_code=413, detail="diagnostic line is too large")
@@ -903,6 +952,7 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
 
     @_post(app, "/v1/device/report", status_code=202)
     def device_report(
+        request: Request,
         nonce: str = Body(..., embed=True),
         signature_b64: str = Body(..., embed=True),
         certificate_pem: str = Body(..., embed=True),
@@ -929,7 +979,9 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         does not act on it: a report cannot change policy, and a device that
         lies about a version only misleads the reader of its own row.
         """
-        proven = _proven_device(state, nonce, signature_b64, certificate_pem).key_id
+        proven = _proven_device(
+            state, request, nonce, signature_b64, certificate_pem
+        ).key_id
         if not _take_diagnostic_slot(state, proven, state.report_last_sent):
             state.telemetry.count("device.report.refused", tags=["reason:rate-limit"])
             raise HTTPException(
@@ -978,6 +1030,7 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
 
     @_post(app, "/v1/device/wipe", status_code=200)
     def device_wipe(
+        request: Request,
         nonce: str = Body(..., embed=True),
         signature_b64: str = Body(..., embed=True),
         certificate_pem: str = Body(..., embed=True),
@@ -993,13 +1046,14 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         able to renew back into the kith as soon as it rebooted.
         """
         device = _proven_device(
-            state, nonce, signature_b64, certificate_pem, allow_wipe_pending=True
+            state, request, nonce, signature_b64, certificate_pem, allow_wipe_pending=True
         )
         _acknowledge(state, device, standing.ACK_WIPE)
         return {"key_id": device.key_id, "revoked": True}
 
     @_post(app, "/v1/device/reboot")
     def device_reboot(
+        request: Request,
         nonce: str = Body(..., embed=True),
         signature_b64: str = Body(..., embed=True),
         certificate_pem: str = Body(..., embed=True),
@@ -1013,13 +1067,14 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         to transition into the way wipe moves into `revoked_at`, because a
         rebooted device is expected back, not gone.
         """
-        device = _proven_device(state, nonce, signature_b64, certificate_pem)
+        device = _proven_device(state, request, nonce, signature_b64, certificate_pem)
         _acknowledge(state, device, standing.ACK_REBOOT)
         return {"key_id": device.key_id, "reboot_acknowledged": True}
 
     @_post(app, "/v1/device/renew", status_code=201, include_in_schema=False)
     @_post(app, "/v1/enroll/renew", status_code=201)
     def device_renew(
+        request: Request,
         nonce: str = Body(..., embed=True),
         signature_b64: str = Body(..., embed=True),
         certificate_pem: str = Body(..., embed=True),
@@ -1087,6 +1142,7 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
 
         device = _proven_device(
             state,
+            request,
             nonce,
             signature_b64,
             certificate_pem,
@@ -1473,6 +1529,7 @@ def _register_asset_route(app: FastAPI, state: State) -> None:
 
     @_post(app, "/v1/device/asset")
     def device_asset(
+        request: Request,
         nonce: str = Body(..., embed=True),
         signature_b64: str = Body(..., embed=True),
         certificate_pem: str = Body(..., embed=True),
@@ -1516,7 +1573,9 @@ def _register_asset_route(app: FastAPI, state: State) -> None:
         # nobody is holding; a cached 200 is the stale-APK failure again, and
         # this endpoint serves a file with an extension, which is exactly what
         # Cloudflare caches on. `UncachedRoute` sets the header on all of them.
-        proven = _proven_device(state, nonce, signature_b64, certificate_pem).key_id
+        proven = _proven_device(
+            state, request, nonce, signature_b64, certificate_pem
+        ).key_id
         # 503 AND NOT 404 for no source, and the difference is where somebody
         # goes to look. "The operator has not uploaded it" is a policy edit;
         # "the secret did not mount" is a deployment. An optional secret volume

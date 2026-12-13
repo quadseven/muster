@@ -26,6 +26,8 @@ THE THREE THINGS THAT MAKE IT A PROOF RATHER THAN A RITUAL:
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 import os
 import re
 import secrets
@@ -53,6 +55,29 @@ NONCE_BYTES = 32
 # burst grow process memory or the database table without limit within the
 # nonce TTL window.
 MAX_ACTIVE_CHALLENGES = 1024
+
+# Keys that carry the proof envelope itself rather than the request payload.
+# Stripped before computing the canonical payload digest so the client and
+# server hash the exact same domain fields.
+PROOF_ENV_KEYS = frozenset({"nonce", "signature_b64", "certificate_pem", "proof_version"})
+
+
+def payload_digest(body: dict[str, object]) -> str:
+    """Lowercase hex SHA-256 of the canonical JSON payload minus proof keys."""
+    stripped = {k: v for k, v in body.items() if k not in PROOF_ENV_KEYS}
+    canonical = json.dumps(
+        stripped, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def signing_message(
+    nonce: str, method: str, path: str, payload_sha256: str
+) -> bytes:
+    """The v2 bound proof message signed by a device key."""
+    return (
+        f"muster-proof-v2\n{method.upper()}\n{path}\n{nonce}\n{payload_sha256}"
+    ).encode("utf-8")
 
 
 def max_active_challenges_from_env(env: dict[str, str] | None = None) -> int:
@@ -200,6 +225,7 @@ class Proofs:
     # serialize access with their own internal locks so concurrent callers
     # never share an unsynchronized structure or database connection.
     store: ChallengeStore = field(default_factory=_default_store)
+    allow_legacy_unbound: bool = False
 
     def __post_init__(self) -> None:
         if not self.ca_chain:
@@ -239,8 +265,32 @@ class Proofs:
         self._call(self.store.put_challenge, entry)
         return entry
 
+    def _signed_message(
+        self,
+        nonce: str,
+        method: str | None,
+        path: str | None,
+        payload_sha256: str | None,
+        proof_version: int | None,
+    ) -> bytes | None:
+        """Select the expected signed bytes for the proof version, or None if invalid."""
+        if type(proof_version) is int and proof_version == 2:
+            if not method or not path or not payload_sha256:
+                return None
+            return signing_message(nonce, method, path, payload_sha256)
+        if proof_version is None and self.allow_legacy_unbound:
+            return nonce.encode()
+        return None
+
     def verify(
-        self, nonce: str, signature: bytes, certificate_pem: bytes
+        self,
+        nonce: str,
+        signature: bytes,
+        certificate_pem: bytes,
+        method: str | None = None,
+        path: str | None = None,
+        payload_sha256: str | None = None,
+        proof_version: int | None = None,
     ) -> Verdict:
         """Did the holder of this certificate's key sign this nonce?
 
@@ -300,9 +350,15 @@ class Proofs:
             # the point of use or it is not enforced at all.
             return Verdict.CERT_EXPIRED
 
+        message = self._signed_message(
+            nonce, method, path, payload_sha256, proof_version
+        )
+        if message is None:
+            return Verdict.BAD_SIGNATURE
+
         try:
             cert.public_key().verify(
-                signature, nonce.encode(), ec.ECDSA(hashes.SHA256())
+                signature, message, ec.ECDSA(hashes.SHA256())
             )
         except InvalidSignature:
             return Verdict.BAD_SIGNATURE

@@ -303,7 +303,12 @@ class ConfigurationClientTest {
         val transport = FakeTransport(config = Reply(200, served(emptyMap())))
         ConfigurationClient(transport, identity).fetch()
 
-        assertEquals("n0nce", identity.signed)
+        // SHA-256 of {"check_in_interval_s":900} (UTF-8)
+        val expectedDigest = "b9cc5233b6d30c8d77a71b932b418439cf9cc3466ea046552de1cc121b8849d3"
+        assertEquals(
+            "muster-proof-v2\nPOST\n${ConfigurationClient.CONFIG_PATH}\nn0nce\n$expectedDigest",
+            identity.signed,
+        )
         assertEquals(
             listOf(ConfigurationClient.CHALLENGE_PATH, ConfigurationClient.CONFIG_PATH),
             transport.paths,
@@ -425,7 +430,7 @@ class ConfigurationClientTest {
 
         val sent = JSONObject(transport.bodies.last())
         assertEquals(
-            setOf("nonce", "signature_b64", "certificate_pem", "check_in_interval_s"),
+            setOf("nonce", "signature_b64", "certificate_pem", "proof_version", "check_in_interval_s"),
             sent.keys().asSequence().toSet(),
         )
         assertEquals("{}", transport.bodies.first())
