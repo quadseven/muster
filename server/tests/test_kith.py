@@ -2852,16 +2852,77 @@ def test_recording_one_certificate_twice_is_one_row_in_a_real_store():
             connection.execute("DELETE FROM kith_device WHERE key_id = %s", (device.key_id,))
 
 
-@pytest.mark.skipif(not _LIVE_DSN, reason="MUSTER_TEST_DATABASE_URL is not set")
-def test_roll_member_and_latest_issued_match_memory_and_use_covering_index():
+def _plan_nodes(node):
+    yield node
+    for child in node.get("Plans", ()):
+        yield from _plan_nodes(child)
+
+
+def _is_certificate_sort(node):
+    if node.get("Node Type") != "Sort":
+        return False
+    return any(
+        child.get("Relation Name") == "kith_certificate"
+        for child in _plan_nodes(node)
+    )
+
+
+def _assert_covering_index_plan(conn, query, params):
     import json
-    import psycopg
     from psycopg import sql as pg_sql
 
-    def _plan_nodes(node):
-        yield node
-        for child in node.get("Plans", ()):
-            yield from _plan_nodes(child)
+    explain_stmt = pg_sql.SQL("EXPLAIN (ANALYZE, FORMAT JSON) ") + pg_sql.SQL(query)
+    raw = conn.execute(explain_stmt, params).fetchone()[0]
+    plan = (json.loads(raw) if isinstance(raw, str) else raw)[0]["Plan"]
+    nodes = list(_plan_nodes(plan))
+    cert_sorts = [n for n in nodes if _is_certificate_sort(n)]
+    assert cert_sorts == [], plan
+    index_only = [
+        n for n in nodes
+        if n.get("Node Type") == "Index Only Scan"
+        and n.get("Index Name") == "kith_certificate_key_id_issued_at_serial_idx"
+    ]
+    assert index_only, plan
+
+
+def _assert_covering_index_plans(dsn, tied_key_id, at):
+    import psycopg
+
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("VACUUM ANALYZE kith_device, kith_certificate")
+
+    with psycopg.connect(dsn) as conn:
+        conn.execute("SET LOCAL enable_seqscan = off")
+        for query, params in (
+            (kith_store.PostgresRecords._ROLL + " ORDER BY d.first_seen", None),
+            (
+                kith_store.PostgresRecords._ROLL + " WHERE d.key_id = %s",
+                (tied_key_id,),
+            ),
+            (
+                "SELECT max(issued_at) FROM kith_certificate"
+                " WHERE key_id = %s AND issued_at <= %s",
+                (tied_key_id, at),
+            ),
+        ):
+            _assert_covering_index_plan(conn, query, params)
+
+
+def _assert_live_parity(records, memory, device_keys, t1, t2):
+    for key in device_keys:
+        assert records.member(key) == memory.member(key)
+        assert records.history(key) == memory.history(key)
+        assert records.latest_issued(key, t2) == memory.latest_issued(key, t2)
+        assert records.latest_issued(key, t1) == memory.latest_issued(key, t1)
+
+    expected_keys = set(device_keys)
+    pg_roll = [m for m in records.roll() if m.device.key_id in expected_keys]
+    assert pg_roll == memory.roll()
+
+
+@pytest.mark.skipif(not _LIVE_DSN, reason="MUSTER_TEST_DATABASE_URL is not set")
+def test_roll_member_and_latest_issued_match_memory_and_use_covering_index():
+    import psycopg
 
     t0 = START
     t1 = START + dt.timedelta(hours=1)
@@ -2929,54 +2990,10 @@ def test_roll_member_and_latest_issued_match_memory_and_use_covering_index():
         assert zero_member.current_serial is None
         assert zero_member.not_after is None
 
-        for key in (dev_multi.key_id, dev_tied.key_id):
-            assert records.member(key) == memory.member(key)
-            assert records.history(key) == memory.history(key)
-            assert records.latest_issued(key, t2) == memory.latest_issued(key, t2)
-            assert records.latest_issued(key, t1) == memory.latest_issued(key, t1)
-
-        pg_roll = [
-            m for m in records.roll()
-            if m.device.key_id in {dev_multi.key_id, dev_tied.key_id}
-        ]
-        assert pg_roll == memory.roll()
-
-        with psycopg.connect(_LIVE_DSN, autocommit=True) as conn:
-            conn.execute("VACUUM ANALYZE kith_device, kith_certificate")
-
-        with psycopg.connect(_LIVE_DSN) as conn:
-            conn.execute("SET LOCAL enable_seqscan = off")
-            for query, params in (
-                (kith_store.PostgresRecords._ROLL + " ORDER BY d.first_seen", None),
-                (
-                    kith_store.PostgresRecords._ROLL + " WHERE d.key_id = %s",
-                    (dev_tied.key_id,),
-                ),
-                (
-                    "SELECT max(issued_at) FROM kith_certificate"
-                    " WHERE key_id = %s AND issued_at <= %s",
-                    (dev_tied.key_id, t2),
-                ),
-            ):
-                explain_stmt = pg_sql.SQL("EXPLAIN (ANALYZE, FORMAT JSON) ") + pg_sql.SQL(query)
-                raw = conn.execute(explain_stmt, params).fetchone()[0]
-                plan = (json.loads(raw) if isinstance(raw, str) else raw)[0]["Plan"]
-                nodes = list(_plan_nodes(plan))
-                cert_sorts = [
-                    n for n in nodes
-                    if n.get("Node Type") == "Sort"
-                    and any(
-                        c.get("Relation Name") == "kith_certificate"
-                        for c in _plan_nodes(n)
-                    )
-                ]
-                assert cert_sorts == [], plan
-                index_only = [
-                    n for n in nodes
-                    if n.get("Node Type") == "Index Only Scan"
-                    and n.get("Index Name") == "kith_certificate_key_id_issued_at_serial_idx"
-                ]
-                assert index_only, plan
+        _assert_live_parity(
+            records, memory, (dev_multi.key_id, dev_tied.key_id), t1, t2
+        )
+        _assert_covering_index_plans(_LIVE_DSN, dev_tied.key_id, t2)
     finally:
         with psycopg.connect(_LIVE_DSN) as conn:
             for key in keys:
