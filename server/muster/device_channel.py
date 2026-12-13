@@ -405,7 +405,9 @@ def _record_presented(state: State, proven: str, certificate_pem: bytes) -> None
             not_before=certificate.not_valid_before_utc,
             not_after=certificate.not_valid_after_utc,
             issued_at=signed_at,
-            certificate_pem=certificate_pem.decode(),
+            certificate_pem=certificate.public_bytes(serialization.Encoding.PEM).decode(
+                "ascii"
+            ),
             # The device is holding it, so it has been collected. NULL would
             # leave it open to collection by its made-up request id.
             collected_at=state.kith.now(),
