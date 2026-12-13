@@ -248,6 +248,9 @@ class Proofs:
     # never share an unsynchronized structure or database connection.
     store: ChallengeStore = field(default_factory=_default_store)
     allow_legacy_unbound: bool = False
+    _validated_ca_key: tuple[x509.Certificate, tuple[x509.Certificate, ...]] | None = (
+        field(default=None, init=False, repr=False, compare=False)
+    )
 
     def __post_init__(self) -> None:
         if not self.ca_chain:
@@ -255,6 +258,8 @@ class Proofs:
         if self.ca_chain[0] != self.ca_certificate:
             raise ValueError("proof CA chain must start with the device issuer")
         validate_ca_chain(self.ca_chain)
+        if isinstance(self.ca_chain, tuple):
+            self._validated_ca_key = (self.ca_certificate, self.ca_chain)
 
     def _now(self) -> float:
         return self.clock()  # type: ignore[operator]
@@ -304,23 +309,43 @@ class Proofs:
             return nonce.encode()
         return None
 
-    def _validate_configured_chain(self, now: dt.datetime) -> None:
+    def _validate_configured_chain(
+        self, now: dt.datetime
+    ) -> tuple[x509.Certificate, ...]:
         # Proofs is mutable for compatibility with its in-memory test and
-        # service setup. Revalidate its configured path at the trust
-        # boundary so replacing a parent after construction cannot make an
+        # service setup. Snapshot and revalidate its configured path whenever
+        # ca_certificate or ca_chain changes (or ca_chain is not an immutable
+        # tuple), so replacing a parent after construction cannot make an
         # issuer certificate trusted by name alone.
-        if not self.ca_chain or self.ca_chain[0] != self.ca_certificate:
+        ca_certificate = self.ca_certificate
+        ca_chain = self.ca_chain
+        if not ca_chain or ca_chain[0] != ca_certificate:
             raise ProofConfigurationError(
                 "proof CA chain is invalid; check the server CA configuration"
             )
+        is_tuple = isinstance(ca_chain, tuple)
+        if is_tuple and (ca_certificate, ca_chain) == self._validated_ca_key:
+            for ca_cert in ca_chain:
+                if not (
+                    ca_cert.not_valid_before_utc <= now < ca_cert.not_valid_after_utc
+                ):
+                    raise ProofConfigurationError(
+                        "proof CA chain is invalid; check the server CA configuration"
+                    )
+            return ca_chain
         try:
-            validate_ca_chain(self.ca_chain, now=now)
-        except ValueError as exc:
+            validate_ca_chain(ca_chain, now=now)
+        except (InvalidSignature, ValueError, TypeError) as exc:
             raise ProofConfigurationError(
                 "proof CA chain is invalid; check the server CA configuration"
             ) from exc
+        if is_tuple:
+            self._validated_ca_key = (ca_certificate, ca_chain)
+        return ca_chain
 
-    def _is_issued_device_cert(self, cert: x509.Certificate) -> bool:
+    def _is_issued_device_cert(
+        self, cert: x509.Certificate, issuer: x509.Certificate
+    ) -> bool:
         # Issued by US, checked with the library's own routine rather than a
         # hand-rolled issuer-plus-signature comparison. Comparing issuer names
         # alone proves nothing - a name is a string an attacker can put in their
@@ -328,7 +353,7 @@ class Proofs:
         # getting the hash algorithm out of the certificate, which is Optional
         # and would be a TypeError on the one input designed to be hostile.
         try:
-            cert.verify_directly_issued_by(self.ca_chain[0])
+            cert.verify_directly_issued_by(issuer)
         except (InvalidSignature, ValueError, TypeError):
             return False
         return _has_device_profile(cert)
@@ -337,7 +362,7 @@ class Proofs:
         self,
         nonce: str,
         signature: bytes,
-        certificate_pem: bytes,
+        certificate_pem: bytes | x509.Certificate,
         method: str | None = None,
         path: str | None = None,
         payload_sha256: str | None = None,
@@ -363,15 +388,18 @@ class Proofs:
         if entry.expired_at(self._now()):
             return Verdict.NONCE_EXPIRED
 
-        try:
-            cert = x509.load_pem_x509_certificate(certificate_pem)
-        except Exception:  # noqa: BLE001 - unparseable PEM is malformed input
-            return Verdict.CERT_UNREADABLE
+        if isinstance(certificate_pem, x509.Certificate):
+            cert = certificate_pem
+        else:
+            try:
+                cert = x509.load_pem_x509_certificate(certificate_pem)
+            except Exception:  # noqa: BLE001 - unparseable PEM is malformed input
+                return Verdict.CERT_UNREADABLE
 
         now = dt.datetime.fromtimestamp(self._now(), dt.timezone.utc)
-        self._validate_configured_chain(now)
+        ca_chain = self._validate_configured_chain(now)
 
-        if not self._is_issued_device_cert(cert):
+        if not self._is_issued_device_cert(cert, ca_chain[0]):
             return Verdict.CERT_NOT_OURS
 
         if now < cert.not_valid_before_utc or now >= cert.not_valid_after_utc:
