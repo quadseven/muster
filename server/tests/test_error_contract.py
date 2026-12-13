@@ -81,6 +81,26 @@ def test_scrub_error_text_redacts_credentials_and_never_log_patterns(raw, leaked
     assert "[REDACTED" in scrubbed
 
 
+@pytest.mark.parametrize(
+    ("hostile", "expected"),
+    [
+        # Source: telemetry.sanitize_diagnostic maps each non-printable char to one space.
+        ("a\x1b[31m\nb\x00c", "a [31m b c"),
+        # Source: sendable() escapes a lone surrogate so the body stays valid UTF-8.
+        ("x \ud800 y", "x \\ud800 y"),
+    ],
+)
+def test_scrub_error_text_neutralises_control_characters_and_surrogates(hostile, expected):
+    """Hostile input is stripped of control characters and made UTF-8 safe."""
+    assert scrub_error_text(hostile) == expected
+    scrub_error_text(hostile).encode("utf-8")
+
+
+def test_scrub_error_value_strips_control_characters_and_drops_secret_keys():
+    # Source: same printable-only rule as above; `pairing_code` is in telemetry._NEVER_LOG.
+    assert scrub_error_value({"pairing_code": "1", "k": "a\x00b"}) == {"k": "a b"}
+
+
 def test_scrub_error_value_drops_never_log_keys_and_preserves_safe_fields():
     raw = {
         "loc": ["body", "device_name"],
