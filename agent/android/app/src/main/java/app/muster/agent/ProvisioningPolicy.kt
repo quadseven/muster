@@ -78,6 +78,15 @@ object ProvisioningPolicy {
         data class Refuse(val why: String) : Mode
     }
 
+    sealed interface PairingCode {
+        /** No pairing code was present in the extras (null or blank). */
+        object Absent : PairingCode
+        /** A usable pairing code, trimmed of surrounding whitespace. */
+        data class Valid(val value: String) : PairingCode
+        /** A non-blank value was present, but rejected for a fixed reason. */
+        data class Malformed(val reason: String) : PairingCode
+    }
+
     /**
      * Which provisioning mode to ask for, given what the platform offered.
      *
@@ -133,7 +142,7 @@ object ProvisioningPolicy {
     }
 
     /**
-     * The pairing code out of the admin extras, or null if there is not a usable one.
+     * Classify the pairing code out of the admin extras.
      *
      * Validated rather than trusted, for the same reason `serverUrl` is: this
      * value is written to a file a wiped phone reads at boot and then POSTed
@@ -150,11 +159,24 @@ object ProvisioningPolicy {
      * Trimmed first, deliberately. `PersistableBundle` values arrive exactly as
      * the QR encoded them and a stray leading space is not something anybody
      * could see in a QR to correct.
+     *
+     * Distinguishes an absent code (a QR minted to be printed, enrolled by hand)
+     * from a malformed one so provisioning logs can warn on the latter without
+     * ever printing the raw value.
      */
-    fun pairingCode(raw: String?): String? {
+    fun parsePairingCode(raw: String?): PairingCode {
         val code = raw?.trim().orEmpty()
-        if (code.isEmpty() || code.length > MAX_PAIRING_CODE) return null
-        if (code.any { it.code <= 0x20 || it.code >= 0x7F }) return null
-        return code
+        if (code.isEmpty()) return PairingCode.Absent
+        if (code.length > MAX_PAIRING_CODE) {
+            return PairingCode.Malformed("exceeds $MAX_PAIRING_CODE characters")
+        }
+        if (code.any { it.code <= 0x20 || it.code >= 0x7F }) {
+            return PairingCode.Malformed("contains whitespace or non-printable characters")
+        }
+        return PairingCode.Valid(code)
     }
+
+    /** The pairing code out of the admin extras, or null if absent or malformed. */
+    fun pairingCode(raw: String?): String? =
+        (parsePairingCode(raw) as? PairingCode.Valid)?.value
 }

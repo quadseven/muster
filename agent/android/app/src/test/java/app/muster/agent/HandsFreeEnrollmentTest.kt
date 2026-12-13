@@ -5,6 +5,7 @@ import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -64,15 +65,18 @@ class HandsFreeEnrollmentTest {
 
     private class Scripted(
         private val replies: MutableList<EnrollmentClient.Transport.Reply>,
+        private val throwing: Exception? = null,
     ) : EnrollmentClient.Transport {
         val posted = mutableListOf<String>()
         val fetched = mutableListOf<String>()
         override fun post(path: String, body: String): EnrollmentClient.Transport.Reply {
             posted.add(body)
+            throwing?.let { throw it }
             return replies.removeAt(0)
         }
         override fun get(path: String): EnrollmentClient.Transport.Reply {
             fetched.add(path)
+            throwing?.let { throw it }
             return replies.removeAt(0)
         }
     }
@@ -109,8 +113,9 @@ class HandsFreeEnrollmentTest {
         handover: Handover,
         identity: Identity = Identity(),
         keys: Keys = Keys(),
+        throwing: Exception? = null,
     ): Triple<HandsFreeEnrollment, Scripted, Built> {
-        val transport = Scripted(replies)
+        val transport = Scripted(replies, throwing)
         val built = Built {
             EnrollmentFlow(keys, EnrollmentClient(transport), identity, "pixel-6a")
         }
@@ -243,6 +248,47 @@ class HandsFreeEnrollmentTest {
 
         assertTrue(hands.advance() is HandsFreeEnrollment.Move.Retry)
         assertEquals("still-good", handover.pairingCode())
+        assertEquals(0, handover.forgotten)
+    }
+
+    @Test
+    fun aTransportExceptionDuringPresentReportsClassNameOnly() {
+        val handover = Handover(code = "scanned-secret-code")
+        val (hands, _transport, _built) = subject(
+            mutableListOf(),
+            handover,
+            throwing = java.net.SocketTimeoutException("POST failed for scanned-secret-code"),
+        )
+
+        val move = hands.advance()
+
+        assertTrue(move is HandsFreeEnrollment.Move.Retry)
+        val concern = move.concerns().single()
+        assertTrue(concern.contains("SocketTimeoutException"))
+        assertFalse(concern.contains("scanned-secret-code"))
+        assertEquals("scanned-secret-code", handover.pairingCode())
+        assertEquals(0, handover.forgotten)
+    }
+
+    @Test
+    fun aTransportExceptionDuringCollectRedactsRequestIdFromConcerns() {
+        val secretRequestId = "req-secret-96bit-bearer-token"
+        val handover = Handover(code = "scanned", request = secretRequestId)
+        val (hands, _transport, _built) = subject(
+            mutableListOf(),
+            handover,
+            throwing = java.io.IOException(
+                "GET https://enroll.muster.example/v1/enroll/requests/$secretRequestId/identity failed"
+            ),
+        )
+
+        val move = hands.advance()
+
+        assertTrue(move is HandsFreeEnrollment.Move.Retry)
+        val concern = move.concerns().single()
+        assertTrue(concern.contains("IOException"))
+        assertFalse(concern.contains(secretRequestId))
+        assertEquals(secretRequestId, handover.requestId())
         assertEquals(0, handover.forgotten)
     }
 

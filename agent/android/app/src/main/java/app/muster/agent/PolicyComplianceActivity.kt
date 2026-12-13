@@ -121,8 +121,9 @@ class PolicyComplianceActivity : Activity() {
             val outcome = try {
                 enroll()
             } catch (t: Throwable) {
-                Log.e(TAG, "hands-free enrollment failed", t)
-                "failed: ${t.message}"
+                val kind = t.javaClass.simpleName.ifEmpty { "Throwable" }
+                Log.e(TAG, "hands-free enrollment failed ($kind)")
+                "failed: $kind"
             }
             main.post { handOver(outcome) }
         }
@@ -142,20 +143,34 @@ class PolicyComplianceActivity : Activity() {
             DevicePolicyManager.EXTRA_PROVISIONING_ADMIN_EXTRAS_BUNDLE
         )
 
-        val code = ProvisioningPolicy.pairingCode(
-            extras?.getString(ProvisioningPolicy.PAIRING_CODE_KEY)
-        )
-        if (code == null) {
-            // INFO and not a warning: a QR minted to be printed carries no code
-            // on purpose, and a line that reads like a fault would send somebody
-            // hunting a problem that is a deliberate choice.
-            Log.i(TAG, "no pairing code in the provisioning extras; this device enrolls by hand")
-        } else {
-            // NEVER THE CODE ITSELF, here or anywhere. logcat on a device being
-            // provisioned in a room is a screen in that room, and the server
-            // side drops the same field for the same reason (telemetry.py).
-            write(FileHandover.PAIRING_CODE, code)
-            Log.i(TAG, "pairing code adopted from provisioning (${code.length} characters)")
+        when (
+            val code = ProvisioningPolicy.parsePairingCode(
+                extras?.getString(ProvisioningPolicy.PAIRING_CODE_KEY)
+            )
+        ) {
+            ProvisioningPolicy.PairingCode.Absent -> {
+                // INFO and not a warning: a QR minted to be printed carries no code
+                // on purpose, and a line that reads like a fault would send somebody
+                // hunting a problem that is a deliberate choice.
+                Log.i(TAG, "no pairing code in the provisioning extras; this device enrolls by hand")
+            }
+            is ProvisioningPolicy.PairingCode.Malformed -> {
+                // WARN without the value itself: a malformed code in the QR is a
+                // provisioning fault worth surfacing, not a printed code-less QR,
+                // while still never logging the raw extras string.
+                Log.w(
+                    TAG,
+                    "ignoring malformed ${ProvisioningPolicy.PAIRING_CODE_KEY} in the " +
+                        "provisioning extras (${code.reason}); this device enrolls by hand",
+                )
+            }
+            is ProvisioningPolicy.PairingCode.Valid -> {
+                // NEVER THE CODE ITSELF, here or anywhere. logcat on a device being
+                // provisioned in a room is a screen in that room, and the server
+                // side drops the same field for the same reason (telemetry.py).
+                write(FileHandover.PAIRING_CODE, code.value)
+                Log.i(TAG, "pairing code adopted from provisioning (${code.value.length} characters)")
+            }
         }
 
         val url = ProvisioningPolicy.serverUrl(extras?.getString(ProvisioningPolicy.SERVER_URL_KEY))

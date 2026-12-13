@@ -93,7 +93,7 @@ class EnrollmentClient(private val transport: Transport) {
         } catch (_: NotConfiguredException) {
             return Presented.NotConfigured
         } catch (e: Exception) {
-            return Presented.Unreachable(e.message ?: e.javaClass.simpleName)
+            return Presented.Unreachable(detail(e))
         }
 
         return mapPresentReply(reply)
@@ -122,7 +122,7 @@ class EnrollmentClient(private val transport: Transport) {
         } catch (_: NotConfiguredException) {
             return Collected.NotConfigured
         } catch (e: Exception) {
-            return Collected.Unreachable(e.message ?: e.javaClass.simpleName)
+            return Collected.Unreachable(detail(e))
         }
 
         return mapCollectReply(reply)
@@ -157,6 +157,9 @@ class EnrollmentClient(private val transport: Transport) {
     } catch (e: org.json.JSONException) {
         null
     }
+
+    private fun detail(e: Exception): String =
+        e.javaClass.simpleName.ifEmpty { "Exception" }
 
     companion object {
         /** The fixed reason a modelled status with an unreadable body reports. */
