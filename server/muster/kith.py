@@ -68,6 +68,7 @@ out-of-memory kill, which would take issuance down by the back door.
 from __future__ import annotations
 
 import datetime as dt
+import heapq
 import hmac
 import json
 import os
@@ -79,7 +80,12 @@ from typing import Callable, Protocol
 
 from muster import standing, telemetry
 from muster.enroll import MAX_ATTEMPTS, PairingCode, Pending, Shape
-from muster.proof import Challenge
+from muster.proof import (
+    Challenge,
+    ChallengesFull,
+    MAX_ACTIVE_CHALLENGES,
+    max_active_challenges_from_env,
+)
 from muster.short_renewal import Armed
 
 # How long to stop touching a store that just failed. Without this, every
@@ -396,7 +402,9 @@ class MemoryRecords:
     `/v1/kith` both report which one is in use.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_challenges: int = MAX_ACTIVE_CHALLENGES) -> None:
+        if max_challenges < 1:
+            raise ValueError("max_challenges must be at least 1")
         self._devices: dict[str, Device] = {}
         # What `revoked_before_wipe_at` is to the Postgres row. Not on `Device`:
         # no read returns it, so a field there would only ever be true here.
@@ -414,11 +422,14 @@ class MemoryRecords:
         self._renewals: dict[str, tuple[str, float, float | None, str | None]] = {}
         # RLock, not Lock: `claim_code` holds it across a `find_code` lookup.
         self._ceremony_lock = threading.RLock()
-        # Outstanding proof challenges (muster#274), by nonce, in the same
-        # store so a nonce issued by one replica can be answered on another.
-        # Under the ceremony lock: taking one is get-and-remove, and the
-        # challenge route sweeps while other requests issue (muster#270).
+        # Outstanding proof challenges, by nonce, behind their own lock so
+        # unauthenticated challenge bursts do not contend with enrollment or
+        # renewal operations. Expiries are tracked in a min-heap so sweeps pop
+        # only expired entries instead of scanning all active challenges.
+        self._max_challenges = max_challenges
+        self._challenge_lock = threading.Lock()
         self._challenges: dict[str, Challenge] = {}
+        self._challenge_expiries: list[tuple[float, str]] = []
         # Armed short renewals (muster#292), by key_id: the request and whether
         # a renewal has taken it. Under the ceremony lock, so take is one step.
         self._short_renewals: dict[str, tuple[Armed, bool]] = {}
@@ -701,29 +712,54 @@ class MemoryRecords:
     # Like the ceremony below, nothing here is deferred: a challenge only one
     # replica knows is a nonce every other replica refuses.
 
+    def _sweep_challenges_locked(self, now: float) -> int:
+        removed = 0
+        while self._challenge_expiries and self._challenge_expiries[0][0] <= now:
+            expires_at, nonce = heapq.heappop(self._challenge_expiries)
+            held = self._challenges.get(nonce)
+            if held is not None and held.issued_at + held.ttl_s == expires_at:
+                del self._challenges[nonce]
+                removed += 1
+        return removed
+
+    def _compact_challenge_expiries_locked(self) -> None:
+        if len(self._challenge_expiries) > self._max_challenges * 2:
+            self._challenge_expiries = [
+                (expires_at, nonce)
+                for expires_at, nonce in self._challenge_expiries
+                if (held := self._challenges.get(nonce)) is not None
+                and held.issued_at + held.ttl_s == expires_at
+            ]
+            heapq.heapify(self._challenge_expiries)
+
     def put_challenge(self, challenge: Challenge) -> None:
-        with self._ceremony_lock:
+        with self._challenge_lock:
+            if (
+                challenge.nonce not in self._challenges
+                and len(self._challenges) >= self._max_challenges
+            ):
+                self._sweep_challenges_locked(challenge.issued_at)
+                if len(self._challenges) >= self._max_challenges:
+                    raise ChallengesFull("too many active proof challenges; retry")
             self._challenges[challenge.nonce] = challenge
+            heapq.heappush(
+                self._challenge_expiries,
+                (challenge.issued_at + challenge.ttl_s, challenge.nonce),
+            )
+            self._compact_challenge_expiries_locked()
 
     def take_challenge(self, nonce: str) -> Challenge | None:
         """Get and remove in one step, so one nonce answered on two replicas
         at once is handed to exactly one of them."""
-        with self._ceremony_lock:
+        with self._challenge_lock:
             return self._challenges.pop(nonce, None)
 
     def sweep_challenges(self, now: float) -> int:
-        with self._ceremony_lock:
-            dead = [
-                nonce
-                for nonce, held in self._challenges.items()
-                if held.expired_at(now)
-            ]
-            for nonce in dead:
-                del self._challenges[nonce]
-            return len(dead)
+        with self._challenge_lock:
+            return self._sweep_challenges_locked(now)
 
     def list_challenges(self) -> list[Challenge]:
-        with self._ceremony_lock:
+        with self._challenge_lock:
             return list(self._challenges.values())
 
     # ---- armed short renewals, in the same store (muster#292) -------------
@@ -990,7 +1026,10 @@ class PostgresRecords:
         *,
         connect: Callable[[str, int], object] = _connect_psycopg,
         timeout_s: int = CONNECT_TIMEOUT_S,
+        max_challenges: int = MAX_ACTIVE_CHALLENGES,
     ) -> None:
+        if max_challenges < 1:
+            raise ValueError("max_challenges must be at least 1")
         # .strip(), for the same reason api.py strips the admin token: a secret
         # created with `--from-file` fed by `print()` carries a trailing newline,
         # and a DSN with a newline in it fails to parse in a way that names
@@ -998,6 +1037,7 @@ class PostgresRecords:
         self._dsn = dsn.strip()
         self._connect = connect
         self._timeout_s = timeout_s
+        self._max_challenges = max_challenges
         self._connection = None
 
     def describe(self) -> str:
@@ -1538,13 +1578,37 @@ class PostgresRecords:
 
     def put_challenge(self, challenge: Challenge) -> None:
         def work(cursor):
+            # Serialize concurrent put_challenge transactions across replicas
+            # under READ COMMITTED without taking a table lock or blocking
+            # take_challenge, then sweep expired rows and enforce the cap with
+            # a bounded count scan.
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('muster.proof_challenge'))"
+            )
+            cursor.execute(
+                "DELETE FROM proof_challenge WHERE issued_at + ttl_s <= %s",
+                (challenge.issued_at,),
+            )
+            cursor.execute(
+                "SELECT COUNT(*) FROM ("
+                "  SELECT 1 FROM proof_challenge"
+                "  WHERE issued_at + ttl_s > %s"
+                "  LIMIT %s"
+                ") AS active",
+                (challenge.issued_at, self._max_challenges),
+            )
+            row = cursor.fetchone()
+            if row is not None and row[0] >= self._max_challenges:
+                return False
             cursor.execute(
                 "INSERT INTO proof_challenge (nonce, issued_at, ttl_s)"
                 " VALUES (%s, %s, %s)",
                 (challenge.nonce, challenge.issued_at, challenge.ttl_s),
             )
+            return True
 
-        self._run(work)
+        if not self._run(work):
+            raise ChallengesFull("too many active proof challenges; retry")
 
     def take_challenge(self, nonce: str) -> Challenge | None:
         def work(cursor):
@@ -2622,7 +2686,12 @@ def records_from_env(*, require_shared: bool = False) -> Records:
                 "valid PostgreSQL connection string."
             ) from None
 
-    records: Records = PostgresRecords(dsn) if dsn else MemoryRecords()
+    max_challenges = max_active_challenges_from_env()
+    records: Records = (
+        PostgresRecords(dsn, max_challenges=max_challenges)
+        if dsn
+        else MemoryRecords(max_challenges=max_challenges)
+    )
     if not dsn:
         telemetry.event(
             "MUSTER_DATABASE_URL is not set: the kith is in memory only and will "

@@ -26,6 +26,7 @@ THE THREE THINGS THAT MAKE IT A PROOF RATHER THAN A RITUAL:
 from __future__ import annotations
 
 import datetime as dt
+import os
 import re
 import secrets
 from dataclasses import dataclass, field
@@ -46,6 +47,31 @@ NONCE_TTL_S = 120.0
 # 256 bits. The nonce is not a secret - it goes out in the clear - but it must
 # be unguessable, or an attacker precomputes signatures for likely values.
 NONCE_BYTES = 32
+
+# Upper bound on active unexpired challenges held in the store at once. Because
+# POST /v1/auth/challenge is unauthenticated by design, an open cap lets a
+# burst grow process memory or the database table without limit within the
+# nonce TTL window.
+MAX_ACTIVE_CHALLENGES = 1024
+
+
+def max_active_challenges_from_env(env: dict[str, str] | None = None) -> int:
+    """Read the active challenge cap from MUSTER_MAX_ACTIVE_CHALLENGES."""
+    source = os.environ if env is None else env
+    raw = source.get("MUSTER_MAX_ACTIVE_CHALLENGES", "").strip()
+    if not raw:
+        return MAX_ACTIVE_CHALLENGES
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError(
+            f"MUSTER_MAX_ACTIVE_CHALLENGES must be a positive integer, got {raw!r}."
+        ) from None
+    if value < 1:
+        raise RuntimeError(
+            f"MUSTER_MAX_ACTIVE_CHALLENGES must be a positive integer, got {raw!r}."
+        )
+    return value
 
 # Every nonce `challenge` issues is `secrets.token_urlsafe`, so this alphabet is
 # the whole of what one can contain (muster#290). Anything else was never issued
@@ -85,6 +111,15 @@ class ChallengesUnreachable(Exception):
     so the device's next request fails with a verdict that blames the device.
     The routes answer this with a 503 and an instruction to retry, the same
     rule the kith and the ceremony follow: reads raise, never lie.
+    """
+
+
+class ChallengesFull(Exception):
+    """The challenge store has reached its active unexpired challenge cap.
+
+    Distinct from `ChallengesUnreachable`: the store is healthy, but refusing
+    new nonces until existing ones expire or are consumed. The challenge route
+    maps this to HTTP 429 with a Retry-After header.
     """
 
 
@@ -174,7 +209,7 @@ class Proofs:
         """
         try:
             return fn(*args)
-        except ChallengesUnreachable:
+        except (ChallengesUnreachable, ChallengesFull):
             raise
         except Exception as exc:
             raise ChallengesUnreachable(
