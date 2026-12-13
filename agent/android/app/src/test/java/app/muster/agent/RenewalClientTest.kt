@@ -66,7 +66,8 @@ class RenewalClientTest {
         val result = RenewalClient(transport, identity).renew("a csr")
 
         assertTrue(result is RenewalClient.Renewed.Identity)
-        val expectedDigest = ProvenExchange.sha256Hex("{\"csr_pem\":\"a csr\"}")
+        // SHA-256 of {"csr_pem":"a csr"} (UTF-8)
+        val expectedDigest = "83b495eb8bb0f2903bfd7a283f0716d16824257e84ce4b0323ba7194dff46d06"
         assertEquals(
             "muster-proof-v2\nPOST\n/v1/enroll/renew\nserver-nonce\n$expectedDigest",
             identity.signed,

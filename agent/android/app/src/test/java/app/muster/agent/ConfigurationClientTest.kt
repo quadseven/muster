@@ -303,9 +303,8 @@ class ConfigurationClientTest {
         val transport = FakeTransport(config = Reply(200, served(emptyMap())))
         ConfigurationClient(transport, identity).fetch()
 
-        val expectedDigest = ProvenExchange.sha256Hex(
-            "{\"check_in_interval_s\":${CheckInSchedulePolicy.INTERVAL_MS / 1000}}"
-        )
+        // SHA-256 of {"check_in_interval_s":900} (UTF-8)
+        val expectedDigest = "b9cc5233b6d30c8d77a71b932b418439cf9cc3466ea046552de1cc121b8849d3"
         assertEquals(
             "muster-proof-v2\nPOST\n${ConfigurationClient.CONFIG_PATH}\nn0nce\n$expectedDigest",
             identity.signed,

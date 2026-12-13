@@ -64,7 +64,8 @@ class ProvenPostTest {
         val transport = FakeTransport(answer = reply(200, "{\"ok\":true}"))
         val identity = FakeIdentity()
         val payload = JSONObject().put("name", "wallpaper")
-        val expectedDigest = ProvenExchange.sha256Hex("{\"name\":\"wallpaper\"}")
+        // SHA-256 of {"name":"wallpaper"} (UTF-8)
+        val expectedDigest = "09a4c171af8b6052f4568f0c3418d8d5333fbf1aeedaaf4ceee51e21041db9c9"
 
         val outcome = ProvenExchange(transport, identity).post(path, payload)
 
