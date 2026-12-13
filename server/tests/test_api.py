@@ -7516,6 +7516,113 @@ def test_the_spacing_bound_fails_closed_when_the_kith_cannot_answer(state, monke
     assert response.status_code == 503, response.text
 
 
+def _pause_first_issuance(state, monkeypatch):
+    """Wrap `state.authority.issue` so the first call pauses until released."""
+    import threading
+
+    in_issue = threading.Event()
+    release_issue = threading.Event()
+    real_issue = state.authority.issue
+    first_entered = threading.Lock()
+    paused_first = False
+
+    def issue_pausing_first(*args, **kwargs):
+        nonlocal paused_first
+        should_pause = False
+        with first_entered:
+            if not paused_first:
+                paused_first = True
+                should_pause = True
+        if should_pause:
+            in_issue.set()
+            assert release_issue.wait(timeout=5)
+        return real_issue(*args, **kwargs)
+
+    monkeypatch.setattr(state.authority, "issue", issue_pausing_first)
+    return in_issue, release_issue
+
+
+def _wait_for_renewal_waiters(state, key_id_, target, timeout=2.0):
+    """Wait until `target` renewal requests are registered for `key_id_`."""
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with state.renewal_lock:
+            entry = state.renewal_locks.get(key_id_)
+            waiters = entry[1] if entry is not None else 0
+        if waiters >= target:
+            return
+        time.sleep(0.01)
+
+
+def _run_concurrent_renewals(
+    state, client, key, identity, key_id_, in_issue, release_issue, total=5
+):
+    """Send one renewal that pauses in signing, then `total - 1` concurrent ones."""
+    import threading
+
+    responses = []
+    responses_lock = threading.Lock()
+
+    def send_renewal():
+        thread_client = TestClient(client.app)
+        response = _renew(thread_client, key, identity)
+        with responses_lock:
+            responses.append(response)
+
+    first = threading.Thread(target=send_renewal)
+    first.start()
+    assert in_issue.wait(timeout=5)
+
+    others = [threading.Thread(target=send_renewal) for _ in range(total - 1)]
+    for thread in others:
+        thread.start()
+
+    _wait_for_renewal_waiters(state, key_id_, target=total)
+    release_issue.set()
+
+    all_threads = [first, *others]
+    for thread in all_threads:
+        thread.join(timeout=5)
+    assert all(not thread.is_alive() for thread in all_threads)
+    return responses
+
+
+def test_concurrent_renewals_inside_the_spacing_bound_mint_one_certificate(
+    state, monkeypatch
+):
+    """Concurrent renewals for one device inside the spacing bound must mint
+    a single certificate, refusing the rest with 409 and cleaning up the
+    per-device lock registry afterward."""
+    client = _proof_client(state)
+    key, identity, key_id_ = _enrolled(state, record=True)
+    _past_renew_after(state, monkeypatch, identity)
+    before = len(state.kith.history(key_id_))
+
+    in_issue, release_issue = _pause_first_issuance(state, monkeypatch)
+    responses = _run_concurrent_renewals(
+        state, client, key, identity, key_id_, in_issue, release_issue, total=5
+    )
+
+    statuses = [r.status_code for r in responses]
+    created = [r for r in responses if r.status_code == 201]
+    refused = [r for r in responses if r.status_code == 409]
+    assert len(created) == 1, statuses
+    assert len(refused) == 4, statuses
+    assert all("recently" in r.json()["detail"] for r in refused), [
+        r.text for r in refused
+    ]
+    assert len(state.kith.history(key_id_)) == before + 1
+    assert (
+        state.telemetry.sent.count(
+            "custom.muster.device.renew.refused:1|c|#reason:recently-issued"
+        )
+        == 4
+    ), state.telemetry.sent
+    assert state.renewal_locks == {}
+
+
 def test_the_roll_offers_the_verbs_standing_allows(state, tmp_path):
     """The console draws its buttons from `offered` (muster#217), so the roll
     and the single-device view must carry `standing.offered` for each device,

@@ -176,6 +176,12 @@ class State:
     # cannot clear the mark the first one is still relying on.
     issuing: dict[str, int] = field(default_factory=dict)
     issuing_lock: threading.Lock = field(default_factory=threading.Lock)
+    # Per-device serialization for `/v1/enroll/renew` and `/v1/device/renew`.
+    # Keyed by `key_id` with a waiter count so idle entries are removed on
+    # exit; `renewal_lock` protects only the registry and counts, never the
+    # signing or store calls, so different devices renew concurrently.
+    renewal_lock: threading.Lock = field(default_factory=threading.Lock)
+    renewal_locks: dict[str, tuple[threading.Lock, int]] = field(default_factory=dict)
     # The record of the kith. Defaults to an in-memory one for the same reason
     # telemetry defaults to a disabled emitter: every call site can then write
     # to it unconditionally, and there is no `if state.kith:` to forget on the
