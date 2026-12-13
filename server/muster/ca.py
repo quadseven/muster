@@ -102,27 +102,43 @@ class Identity:
         return self.not_before + life * RENEW_AFTER_FRACTION
 
 
-def validate_ca_chain(certificates: tuple[x509.Certificate, ...]) -> None:
+def _validate_ca_certificate(
+    certificate: x509.Certificate,
+    index: int,
+    now: dt.datetime | None,
+) -> None:
+    try:
+        constraints = certificate.extensions.get_extension_for_class(
+            x509.BasicConstraints
+        ).value
+        usage = certificate.extensions.get_extension_for_class(x509.KeyUsage).value
+    except x509.ExtensionNotFound as exc:
+        raise ValueError("certificate chain CA is missing required constraints") from exc
+    if not constraints.ca or not usage.key_cert_sign:
+        raise ValueError("certificate chain contains a certificate that cannot issue CAs")
+    if constraints.path_length is not None and constraints.path_length < index:
+        raise ValueError("certificate chain exceeds a CA path length constraint")
+    if now is not None and not (
+        certificate.not_valid_before_utc <= now < certificate.not_valid_after_utc
+    ):
+        raise ValueError("certificate chain contains an expired or not-yet-valid CA")
+
+
+def validate_ca_chain(
+    certificates: tuple[x509.Certificate, ...],
+    now: dt.datetime | None = None,
+) -> None:
     """Refuse an incomplete, unordered, or invalid CA path.
 
     The bundle is ordered from the device issuer to its trust root. A single
-    self-signed CA remains valid for existing installations.
+    self-signed CA remains valid for existing installations. When `now` is
+    provided, every CA certificate in the path must also be valid at `now`.
     """
     if not certificates:
         raise ValueError("certificate chain must contain at least one CA certificate")
 
     for index, certificate in enumerate(certificates):
-        try:
-            constraints = certificate.extensions.get_extension_for_class(
-                x509.BasicConstraints
-            ).value
-            usage = certificate.extensions.get_extension_for_class(x509.KeyUsage).value
-        except x509.ExtensionNotFound as exc:
-            raise ValueError("certificate chain CA is missing required constraints") from exc
-        if not constraints.ca or not usage.key_cert_sign:
-            raise ValueError("certificate chain contains a certificate that cannot issue CAs")
-        if constraints.path_length is not None and constraints.path_length < index:
-            raise ValueError("certificate chain exceeds a CA path length constraint")
+        _validate_ca_certificate(certificate, index, now)
 
     try:
         for child, parent in pairwise(certificates):

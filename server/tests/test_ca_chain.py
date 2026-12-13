@@ -8,7 +8,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from muster.ca import Authority
+from muster.ca import Authority, validate_ca_chain
 from muster.proof import ProofConfigurationError, Proofs, Verdict, payload_digest, signing_message
 
 
@@ -20,8 +20,14 @@ class Clock:
         return NOW.timestamp()
 
 
-def _make_ca(name: str, issuer: x509.Certificate | None = None,
-             issuer_key=None, path_length: int = 0):
+def _make_ca(
+    name: str,
+    issuer: x509.Certificate | None = None,
+    issuer_key=None,
+    path_length: int = 0,
+    not_valid_before: dt.datetime | None = None,
+    not_valid_after: dt.datetime | None = None,
+):
     key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
     issuer_name = issuer.subject if issuer else subject
@@ -32,8 +38,8 @@ def _make_ca(name: str, issuer: x509.Certificate | None = None,
         .issuer_name(issuer_name)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(NOW - dt.timedelta(days=1))
-        .not_valid_after(NOW + dt.timedelta(days=3650))
+        .not_valid_before(not_valid_before or (NOW - dt.timedelta(days=1)))
+        .not_valid_after(not_valid_after or (NOW + dt.timedelta(days=3650)))
         .add_extension(x509.BasicConstraints(ca=True, path_length=path_length), critical=True)
         .add_extension(
             x509.KeyUsage(
@@ -55,7 +61,10 @@ def _hierarchy(root_name: str):
         "muster intermediate", root, root_key, path_length=0
     )
     return Authority(
-        intermediate_key, intermediate, certificate_chain=(intermediate, root)
+        intermediate_key,
+        intermediate,
+        clock=lambda: NOW,
+        certificate_chain=(intermediate, root),
     ), intermediate, root
 
 
@@ -103,7 +112,7 @@ def test_authority_loads_and_publishes_the_intermediate_chain(tmp_path):
         + root.public_bytes(serialization.Encoding.PEM)
     )
 
-    loaded = Authority.load(key_path, cert_path)
+    loaded = Authority.load(key_path, cert_path, clock=lambda: NOW)
 
     assert loaded.certificate_chain == (intermediate, root)
     assert loaded.certificate_pem == cert_path.read_bytes()
@@ -212,5 +221,54 @@ def test_proofs_refuse_a_leaf_when_its_intermediate_parent_is_untrusted():
     key, leaf_pem = _issue(authority)
     challenge = proofs.challenge()
 
+    with pytest.raises(ProofConfigurationError, match="CA configuration"):
+        _verify(proofs, challenge.nonce, _sign(key, challenge.nonce), leaf_pem)
+
+
+@pytest.mark.parametrize(
+    ("root_window", "intermediate_window"),
+    [
+        ((NOW - dt.timedelta(days=10), NOW - dt.timedelta(seconds=1)), None),
+        ((NOW + dt.timedelta(seconds=1), NOW + dt.timedelta(days=10)), None),
+        (None, (NOW - dt.timedelta(days=10), NOW - dt.timedelta(seconds=1))),
+        (None, (NOW + dt.timedelta(seconds=1), NOW + dt.timedelta(days=10))),
+    ],
+)
+def test_validate_ca_chain_and_proofs_reject_expired_or_not_yet_valid_ca(
+    root_window, intermediate_window
+):
+    root_before, root_after = root_window or (None, None)
+    int_before, int_after = intermediate_window or (None, None)
+    root_key, root = _make_ca(
+        "root CA",
+        path_length=1,
+        not_valid_before=root_before,
+        not_valid_after=root_after,
+    )
+    intermediate_key, intermediate = _make_ca(
+        "muster intermediate",
+        root,
+        root_key,
+        path_length=0,
+        not_valid_before=int_before,
+        not_valid_after=int_after,
+    )
+    chain = (intermediate, root)
+
+    # Construction-time structural validation (now=None) still succeeds.
+    validate_ca_chain(chain)
+    authority = Authority(
+        intermediate_key,
+        intermediate,
+        clock=lambda: NOW,
+        certificate_chain=chain,
+    )
+    proofs = Proofs(clock=Clock(), ca_certificate=intermediate, ca_chain=chain)
+
+    with pytest.raises(ValueError, match="expired or not-yet-valid"):
+        validate_ca_chain(chain, now=NOW)
+
+    key, leaf_pem = _issue(authority)
+    challenge = proofs.challenge()
     with pytest.raises(ProofConfigurationError, match="CA configuration"):
         _verify(proofs, challenge.nonce, _sign(key, challenge.nonce), leaf_pem)
