@@ -34,11 +34,11 @@ without it, deliberately: see `docs/administrator-sign-in.md`).
     service     muster                           :80 -> :8000
     CA          SSM /infra/muster/ca/            CN=<ca-subject>, expires 2036-08-16
     secrets     muster-ca, muster-sign-in, ghcr, muster-db
-    kith store  Postgres, CloudNativePG on the LAN
+    kith store  Postgres, CloudNativePG on the LAN (active)
                 postgres-rw.databases.svc.cluster.local:5432, database muster
-                NOT CREATED YET as of 2026-08-19. Until it is, muster keeps the
-                kith in memory, says so at boot and on /readyz, and keeps
-                issuing. Step 7 below is what creates it.
+                Live and reported ok on /readyz. Without MUSTER_DATABASE_URL,
+                muster falls back to an in-memory kith, says so at boot and
+                on /readyz, and keeps issuing. Step 7 below recreates it.
 
 ## Device certificate trust chain
 
@@ -109,8 +109,9 @@ kubectl -n muster create secret generic muster-ca --from-literal=ca.key="$KEY" -
 unset KEY CERT
 ```
 
-**3. The image pull secret.** muster is a private repo, so its GHCR package is
-private. The token needs `read:packages`:
+**3. The image pull secret.** The Git repository is public, while its GHCR
+container image package (`ghcr.io/quadseven/muster-server`) is private, so the
+cluster still needs the `ghcr` pull secret. The token needs `read:packages`:
 
 ```sh
 kubectl -n muster create secret docker-registry ghcr \
@@ -123,9 +124,10 @@ kubectl -n muster create secret docker-registry ghcr \
 kubectl apply -f <your-deployment-manifest.yaml>
 ```
 
-See `secret.template.yaml.example`-style documentation for what the five
-secrets above need to contain - the manifest itself is intentionally not
-checked into this repo (see "The live state" above).
+See `.env.example` and `docs/administrator-sign-in.md` for what the four
+secrets above (`muster-ca`, `muster-sign-in`, `ghcr`, `muster-db`) need to
+contain - the manifest itself is intentionally not checked into this repo
+(see "The live state" above).
 
 **5. The public route.**
 
@@ -136,10 +138,10 @@ the DNS record for it.
 **6. Allowlist the domain in NextDNS**, or it is unreachable from the house.
 See below - this one is not optional and it does not look like DNS when it bites.
 
-**7. The kith store.** Everything above works without this; what it buys is
-muster remembering the devices it has issued to across a restart. NOT YET RUN -
-these are the steps, written so the first person to run them is not inventing
-them. Each command is against the estate's existing CloudNativePG cluster, from
+**7. The kith store.** Active in production; everything above works without
+this in memory, and what Postgres buys is muster remembering the devices it
+has issued to across a restart. These are the steps to recreate it. Each
+command is against the estate's existing CloudNativePG cluster, from
 a machine with `kubectl` on the tailnet.
 
 **Repin the image digest in your deployment manifest FIRST.** An old digest
@@ -505,10 +507,11 @@ makes the process refuse to start without the shared configuration it needs.
   https, which was wrong) sets `MUSTER_CRL_URL` and `MUSTER_OCSP_URL` to
   those hostnames over plain http. What is still true: certificates issued BEFORE that moment
   carry no distribution point and gain one at renewal, at the pace devices
-  choose; and every one of those three changes was applied by hand, so the
-  next bullet applies to them too. The tunnel's ingress in particular is
-  declared in Pulumi as a shorter list than what is live, and an apply of
-  that path would remove these routes along with every other hand-added one.
-- **Nothing is in Pulumi.** The estate's standing rule is that infrastructure is
-  IaC; all of the above was applied by hand to get the thing standing. This file
-  is the interim record, not the destination.
+  choose. As noted above, Pulumi absorbed the `enroll`, `crl`, and `ocsp`
+  tunnel routes into `tunnel_public_ingress` on 2026-09-03, so those three
+  tunnel routes are now IaC-managed rather than at risk of removal on apply.
+- **Outside the tunnel routes, the rest is not in Pulumi.** Pulumi manages
+  the `enroll`, `crl`, and `ocsp` tunnel routes in `tunnel_public_ingress`,
+  while the splash page (Pages project and apex CNAME) stays unmanaged and the
+  remaining cluster and identity pieces above were applied by hand. This file
+  is the interim record for those hand-applied pieces, not the destination.
