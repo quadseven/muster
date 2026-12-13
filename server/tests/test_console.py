@@ -1241,50 +1241,56 @@ def test_interactive_tokens_alias_brand_palette_without_new_hex_colors():
     assert root.get("--focus-ring") == "var(--charcoal)"
 
 
-def test_interactive_controls_meet_wcag_non_text_contrast():
-    """All interactive control borders, hover borders, focus rings, and active nav
-    indicators must achieve at least 3.0:1 W3C relative luminance contrast."""
-    css = _extract_console_style()
-    rules = _parse_css_rules(css)
+def _console_css_and_tokens() -> tuple[
+    list[tuple[list[str], dict[str, str]]], dict[str, str]
+]:
+    rules = _parse_css_rules(_extract_console_style())
     tokens = {
         k: v for k, v in _declarations_for(rules, ":root").items() if k.startswith("--")
     }
+    return rules, tokens
 
-    panel_bg = _resolve_var("var(--panel)", tokens).upper()
-    warm_bg = _resolve_var("var(--warm-white)", tokens).upper()
-    amber = _resolve_var("var(--amber)", tokens).upper()
 
-    # 1. Form inputs (.field-input) and hover state
-    field_input = _declarations_for(rules, ".field-input")
-    field_border = _extract_color(field_input.get("border", ""), tokens)
-    assert _contrast_ratio(field_border, panel_bg) >= 3.0
-    assert _contrast_ratio(field_border, warm_bg) >= 3.0
+def _assert_min_contrast(
+    foreground: str, backgrounds: tuple[str, ...], minimum: float = 3.0
+) -> None:
+    for bg in backgrounds:
+        assert _contrast_ratio(foreground, bg) >= minimum
 
-    field_hover = _declarations_for(rules, ".field-input:hover")
-    field_hover_border = _extract_color(
-        field_hover.get("border-color", field_hover.get("border", "")), tokens
+
+def test_interactive_control_borders_meet_wcag_non_text_contrast():
+    """Form input and secondary action borders (resting and hover) must achieve >= 3.0:1."""
+    rules, tokens = _console_css_and_tokens()
+    surfaces = (
+        _resolve_var("var(--panel)", tokens).upper(),
+        _resolve_var("var(--warm-white)", tokens).upper(),
     )
-    assert _contrast_ratio(field_hover_border, panel_bg) >= 3.0
-    assert _contrast_ratio(field_hover_border, warm_bg) >= 3.0
 
-    # 2. Secondary action buttons (.action) and hover state
-    action = _declarations_for(rules, ".action")
-    action_border = _extract_color(action.get("border", ""), tokens)
-    assert _contrast_ratio(action_border, panel_bg) >= 3.0
-    assert _contrast_ratio(action_border, warm_bg) >= 3.0
-
-    action_hover = _declarations_for(rules, ".action:hover")
-    action_hover_border = _extract_color(
-        action_hover.get("border-color", action_hover.get("border", "")), tokens
-    )
-    assert _contrast_ratio(action_hover_border, panel_bg) >= 3.0
-    assert _contrast_ratio(action_hover_border, warm_bg) >= 3.0
+    for selector, prop in (
+        (".field-input", "border"),
+        (".field-input:hover", "border-color"),
+        (".action", "border"),
+        (".action:hover", "border-color"),
+    ):
+        decls = _declarations_for(rules, selector)
+        color = _extract_color(decls.get(prop, decls.get("border", "")), tokens)
+        _assert_min_contrast(color, surfaces)
 
     # Disabled aria-disabled actions must not darken to hover border or revert to --mist.
-    action_disabled_hover = _declarations_for(rules, '.action[aria-disabled="true"]:hover')
+    action_disabled_hover = _declarations_for(
+        rules, '.action[aria-disabled="true"]:hover'
+    )
     assert action_disabled_hover.get("border-color") == "var(--control-border)"
 
-    # 3. Shared :focus-visible outline across all interactive controls (no low-contrast :focus)
+
+def test_interactive_controls_share_high_contrast_focus_visible_outline():
+    """Interactive controls must share a 2px :focus-visible outline meeting >= 3.0:1 contrast."""
+    rules, tokens = _console_css_and_tokens()
+    surfaces = (
+        _resolve_var("var(--panel)", tokens).upper(),
+        _resolve_var("var(--warm-white)", tokens).upper(),
+    )
+
     assert not _declarations_for(rules, ".field-input:focus"), (
         "legacy .field-input:focus rule should be replaced by shared :focus-visible"
     )
@@ -1298,24 +1304,26 @@ def test_interactive_controls_meet_wcag_non_text_contrast():
         outline = decls.get("outline", "")
         assert "2px" in outline, f"{selector} must declare a 2px outline"
         ring_color = _extract_color(outline, tokens)
-        assert _contrast_ratio(ring_color, panel_bg) >= 3.0
-        assert _contrast_ratio(ring_color, warm_bg) >= 3.0
+        _assert_min_contrast(ring_color, surfaces)
         assert decls.get("outline-offset") == "2px", (
             f"{selector} must declare outline-offset: 2px"
         )
 
-    # 4. Active navigation indicator: 1.5px high-contrast ring on amber dot + 2px bottom bar
+
+def test_active_nav_indicator_meets_wcag_non_text_contrast():
+    """Active nav indicator must pair a 2px bottom bar and a 1.5px ring on the amber dot."""
+    rules, tokens = _console_css_and_tokens()
+    panel_bg = _resolve_var("var(--panel)", tokens).upper()
+    amber = _resolve_var("var(--amber)", tokens).upper()
+
     active_nav = _declarations_for(rules, 'nav button[aria-current="page"]')
     bottom_bar = active_nav.get("border-bottom", "")
     assert "2px" in bottom_bar, "active nav tab must carry a 2px bottom indicator bar"
-    bar_color = _extract_color(bottom_bar, tokens)
-    assert _contrast_ratio(bar_color, panel_bg) >= 3.0
+    _assert_min_contrast(_extract_color(bottom_bar, tokens), (panel_bg,))
 
     active_dot = _declarations_for(rules, 'nav button[aria-current="page"]::before')
     assert _extract_color(active_dot.get("background", ""), tokens) == amber
     dot_border = active_dot.get("border", "")
     assert "1.5px" in dot_border, "active nav dot must carry a 1.5px ring"
-    dot_ring_color = _extract_color(dot_border, tokens)
-    assert _contrast_ratio(dot_ring_color, amber) >= 3.0
-    assert _contrast_ratio(dot_ring_color, panel_bg) >= 3.0
+    _assert_min_contrast(_extract_color(dot_border, tokens), (amber, panel_bg))
 
