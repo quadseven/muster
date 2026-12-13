@@ -32,6 +32,8 @@ class RenewalClient(
 
         object NotEnrolled : Renewed
         object Unrecognized : Renewed
+        data class Revoked(val detail: String) : Renewed
+        data class Unavailable(val detail: String) : Renewed
         data class Unreachable(val detail: String) : Renewed
         data class Refused(val status: Int, val detail: String) : Renewed
         data class DeviceCannotAsk(val detail: String) : Renewed
@@ -50,14 +52,13 @@ class RenewalClient(
                 if (outcome.status == 201) {
                     read(outcome.body)
                 } else {
-                    Renewed.Refused(outcome.status, outcome.body.take(REFUSAL_DETAIL_CHARS))
+                    Renewed.Refused(outcome.status, ProvenExchange.parseDetail(outcome.body))
                 }
             ProvenExchange.Outcome.NotEnrolled -> Renewed.NotEnrolled
             ProvenExchange.Outcome.Unrecognized -> Renewed.Unrecognized
-            // Renewed has no revoked outcome, and adding one changes what
-            // RenewalFlow reports; a revoked device's renewal stays the
-            // refusal it has always been, with muster's text.
-            is ProvenExchange.Outcome.Revoked -> Renewed.Refused(403, outcome.detail)
+            is ProvenExchange.Outcome.Revoked -> Renewed.Revoked(outcome.detail)
+            is ProvenExchange.Outcome.Forbidden -> Renewed.Refused(403, outcome.detail)
+            is ProvenExchange.Outcome.Unavailable -> Renewed.Unavailable(outcome.detail)
             is ProvenExchange.Outcome.Unreachable -> Renewed.Unreachable(outcome.detail)
             is ProvenExchange.Outcome.Refused -> Renewed.Refused(outcome.status, outcome.detail)
             is ProvenExchange.Outcome.CannotSign -> Renewed.DeviceCannotAsk(outcome.detail)
@@ -74,12 +75,8 @@ class RenewalClient(
             renewAfter = json.getString("renew_after"),
         )
     } catch (e: Exception) {
-        Renewed.Refused(201, "muster's renewal could not be read: ${detail(e)}")
+        Renewed.Refused(201, "muster's renewal could not be read (${ProvenExchange.describeFailure(e)})")
     }
-
-    // Class only, never the exception message: the request and response carry
-    // certificate material, and neither belongs in logcat on a failure path.
-    private fun detail(e: Exception): String = e.javaClass.simpleName
 
     companion object {
         const val CHALLENGE_PATH = ProvenExchange.CHALLENGE_PATH

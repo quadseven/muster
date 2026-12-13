@@ -58,7 +58,10 @@ class ConfigurationSteward(private val context: Context) {
 
         override fun concerns(): List<String> = buildList {
             if (revoked) {
-                add("this device has been revoked; keeping the last known configuration")
+                add(
+                    "this device has been revoked; readmit it in the console or re-enroll it " +
+                        "(keeping the last known configuration)"
+                )
             } else {
                 kept?.let { add("no fresh policy - $it") }
             }
@@ -82,7 +85,9 @@ class ConfigurationSteward(private val context: Context) {
     fun reconcile(): Outcome {
         val baseUrl = KeystoreIdentity.serverBaseUrl(context)
         if (baseUrl.isBlank()) {
-            return Outcome(kept = "no muster server configured on this device")
+            return Outcome(
+                kept = "no muster server configured on this device; provision or set the server URL"
+            )
         }
 
         val client = ConfigurationClient(
@@ -113,6 +118,7 @@ class ConfigurationSteward(private val context: Context) {
             ?: return Outcome(
                 kept = why(fetched),
                 musterAnswered = fetched !is ConfigurationClient.Fetched.Unreachable &&
+                    fetched !is ConfigurationClient.Fetched.Unavailable &&
                     fetched !is ConfigurationClient.Fetched.DeviceCannotAsk &&
                     fetched !is ConfigurationClient.Fetched.NotEnrolled,
             )
@@ -143,25 +149,8 @@ class ConfigurationSteward(private val context: Context) {
      * cannot sign needs a handset in somebody's hand. "It did not work" sends
      * every one of those to the control plane.
      */
-    private fun why(fetched: ConfigurationClient.Fetched): String = when (fetched) {
-        is ConfigurationClient.Fetched.Configuration ->
-            // Unreachable: `instruction` returns this one non-null. Spelled out
-            // rather than defaulted so the `when` stays exhaustive, which is
-            // what makes a new outcome a compile error in both places.
-            "nothing to keep"
-        is ConfigurationClient.Fetched.NotEnrolled ->
-            "this device has no identity yet; nothing to fetch with"
-        is ConfigurationClient.Fetched.Unrecognized ->
-            "muster does not recognize this device's certificate"
-        is ConfigurationClient.Fetched.Revoked ->
-            "this device has been revoked"
-        is ConfigurationClient.Fetched.Unreachable ->
-            "muster is unreachable (${fetched.detail})"
-        is ConfigurationClient.Fetched.Refused ->
-            "muster refused: ${fetched.status} ${fetched.detail}"
-        is ConfigurationClient.Fetched.DeviceCannotAsk ->
-            "this device could not ask: ${fetched.detail}"
-    }
+    private fun why(fetched: ConfigurationClient.Fetched): String =
+        ConfigurationPolicy.describeKept(fetched)
 
     private fun apply(fetched: ConfigurationClient.Fetched.Configuration): Outcome {
         val dir = filesDir()

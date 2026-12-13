@@ -130,17 +130,34 @@ class RenewalClientTest {
     }
 
     @Test
-    fun aRefusedChallengeStopsBeforeAnythingIsSigned() {
+    fun anUnavailableChallengeStopsBeforeAnythingIsSigned() {
         val transport = FakeTransport(
-            challenge = EnrollmentClient.Transport.Reply(503, "proofs unavailable"),
+            challenge = EnrollmentClient.Transport.Reply(503, "{\"detail\":\"proofs unavailable\"}"),
         )
         val identity = FakeIdentity()
 
         val result = RenewalClient(transport, identity).renew("a csr")
 
-        assertTrue(result is RenewalClient.Renewed.Refused)
+        assertEquals(RenewalClient.Renewed.Unavailable("proofs unavailable"), result)
         assertEquals(null, identity.signed)
         assertEquals(listOf(RenewalClient.CHALLENGE_PATH), transport.paths)
+    }
+
+    @Test
+    fun anUnavailableRenewalIsNotARefusal() {
+        val transport = FakeTransport(
+            renewal = EnrollmentClient.Transport.Reply(
+                503,
+                "{\"detail\":\"the kith store is unreachable\"}",
+            ),
+        )
+
+        val result = RenewalClient(transport, FakeIdentity()).renew("a csr")
+
+        assertEquals(
+            RenewalClient.Renewed.Unavailable("the kith store is unreachable"),
+            result,
+        )
     }
 
     @Test
@@ -171,23 +188,118 @@ class RenewalClientTest {
         val result = RenewalClient(transport, FakeIdentity()).renew("a csr")
 
         assertTrue(result is RenewalClient.Renewed.Refused)
+        val detail = (result as RenewalClient.Renewed.Refused).detail
+        assertFalse(detail.contains("Exception"))
+        assertTrue(detail.contains("unreadable server reply"))
     }
 
-    // ---- characterization of the proven exchange (muster#219) -------------
-    //
-    // Pinned before the exchange moved into ProvenExchange, and kept after.
-    // A 403 on renewal stays a refusal carrying muster's text: Renewed has no
-    // Revoked outcome, and adding one is a behavior change, not this move.
-
     @Test
-    fun aRevokedDeviceRenewingIsARefusalWithMustersText() {
-        val transport = FakeTransport(
-            renewal = EnrollmentClient.Transport.Reply(403, "this device has been revoked"),
+    fun aRevokedDeviceRenewingIsDistinctFromNonRevocation403() {
+        val revoked = RenewalClient(
+            FakeTransport(
+                renewal = EnrollmentClient.Transport.Reply(
+                    403,
+                    "{\"detail\":\"this device has been revoked; readmit it in the console or re-enroll it\"}",
+                ),
+            ),
+            FakeIdentity(),
+        ).renew("a csr")
+        assertEquals(
+            RenewalClient.Renewed.Revoked(
+                "this device has been revoked; readmit it in the console or re-enroll it"
+            ),
+            revoked,
         )
 
-        val result = RenewalClient(transport, FakeIdentity()).renew("a csr")
+        val notInKith = RenewalClient(
+            FakeTransport(
+                renewal = EnrollmentClient.Transport.Reply(
+                    403,
+                    "{\"detail\":\"this device is not in the kith and must enroll first\"}",
+                ),
+            ),
+            FakeIdentity(),
+        ).renew("a csr")
+        assertEquals(
+            RenewalClient.Renewed.Refused(403, "this device is not in the kith and must enroll first"),
+            notInKith,
+        )
 
-        assertEquals(RenewalClient.Renewed.Refused(403, "this device has been revoked"), result)
+        val keyMismatch = RenewalClient(
+            FakeTransport(
+                renewal = EnrollmentClient.Transport.Reply(
+                    403,
+                    "{\"detail\":\"the CSR carries a different public key. Renewal keeps the enrolled key\"}",
+                ),
+            ),
+            FakeIdentity(),
+        ).renew("a csr")
+        assertEquals(
+            RenewalClient.Renewed.Refused(
+                403,
+                "the CSR carries a different public key. Renewal keeps the enrolled key",
+            ),
+            keyMismatch,
+        )
+    }
+
+    @Test
+    fun renewalParses408And409And422JsonDetailsAndFallsBackOnHtml() {
+        val expiredNonce = RenewalClient(
+            FakeTransport(
+                renewal = EnrollmentClient.Transport.Reply(
+                    408,
+                    "{\"detail\":\"challenge nonce has expired; request a new challenge and retry\"}",
+                ),
+            ),
+            FakeIdentity(),
+        ).renew("a csr")
+        assertEquals(
+            RenewalClient.Renewed.Refused(
+                408,
+                "challenge nonce has expired; request a new challenge and retry",
+            ),
+            expiredNonce,
+        )
+
+        val expiredCert = RenewalClient(
+            FakeTransport(
+                renewal = EnrollmentClient.Transport.Reply(
+                    409,
+                    "{\"detail\":\"certificate expired; enroll again with a pairing code\"}",
+                ),
+            ),
+            FakeIdentity(),
+        ).renew("a csr")
+        assertEquals(
+            RenewalClient.Renewed.Refused(409, "certificate expired; enroll again with a pairing code"),
+            expiredCert,
+        )
+
+        val missingCn = RenewalClient(
+            FakeTransport(
+                renewal = EnrollmentClient.Transport.Reply(
+                    422,
+                    "{\"detail\":\"the presented certificate has no common name\"}",
+                ),
+            ),
+            FakeIdentity(),
+        ).renew("a csr")
+        assertEquals(
+            RenewalClient.Renewed.Refused(422, "the presented certificate has no common name"),
+            missingCn,
+        )
+
+        val captivePortal = RenewalClient(
+            FakeTransport(
+                renewal = EnrollmentClient.Transport.Reply(502, "<html>Portal login</html>"),
+            ),
+            FakeIdentity(),
+        ).renew("a csr")
+        assertEquals(
+            RenewalClient.Renewed.Refused(502, ProvenExchange.UNEXPECTED_RESPONSE),
+            captivePortal,
+        )
     }
 
     @Test
@@ -241,12 +353,12 @@ class RenewalClientTest {
     }
 
     @Test
-    fun anUnreachableChallengeNamesTheExceptionClassOnly() {
+    fun anUnreachableChallengeReturnsPlainOperatorPhrase() {
         val transport = FakeTransport(throwingOn = RenewalClient.CHALLENGE_PATH)
 
         val result = RenewalClient(transport, FakeIdentity()).renew("a csr")
 
-        assertEquals(RenewalClient.Renewed.Unreachable("SocketTimeoutException"), result)
+        assertEquals(RenewalClient.Renewed.Unreachable("request timed out"), result)
     }
 
     @Test

@@ -119,10 +119,46 @@ object ConfigurationPolicy {
         is ConfigurationClient.Fetched.NotEnrolled -> null
         is ConfigurationClient.Fetched.Unrecognized -> null
         is ConfigurationClient.Fetched.Revoked -> null
+        is ConfigurationClient.Fetched.Unavailable -> null
         is ConfigurationClient.Fetched.Unreachable -> null
         is ConfigurationClient.Fetched.Refused -> null
         is ConfigurationClient.Fetched.DeviceCannotAsk -> null
     }
+
+    /**
+     * Plain-language explanation and next step for why this device is keeping
+     * its last known configuration, kept pure so JVM tests pin every message.
+     */
+    fun describeKept(fetched: ConfigurationClient.Fetched): String = when (fetched) {
+        is ConfigurationClient.Fetched.Configuration ->
+            "nothing to keep"
+        is ConfigurationClient.Fetched.NotEnrolled ->
+            "this device has no identity yet; enroll it with a pairing code"
+        is ConfigurationClient.Fetched.Unrecognized ->
+            "muster does not recognize this device's certificate; enroll it again with a pairing code"
+        is ConfigurationClient.Fetched.Revoked ->
+            "this device has been revoked; readmit it in the console or re-enroll it"
+        is ConfigurationClient.Fetched.Unavailable ->
+            "muster is temporarily unavailable${detailSuffix(fetched.detail)}; retry later"
+        is ConfigurationClient.Fetched.Unreachable ->
+            "muster is unreachable (${fetched.detail}); check network connectivity and retry"
+        is ConfigurationClient.Fetched.Refused ->
+            describeRefusal(fetched.status, fetched.detail)
+        is ConfigurationClient.Fetched.DeviceCannotAsk ->
+            "this device could not sign the request (${fetched.detail}); unlock the device and retry, or re-enroll"
+    }
+
+    private fun describeRefusal(status: Int, detail: String): String = when (status) {
+        408 -> "challenge expired${detailSuffix(detail)}; retry sync"
+        409 -> "muster rejected this device's certificate${detailSuffix(detail)}; renew or re-enroll this device"
+        403 -> "muster denied configuration access${detailSuffix(detail)}; check device standing in the console"
+        200, ProvenExchange.CHALLENGE_ISSUED ->
+            "muster's response could not be read${detailSuffix(detail)}; check network or proxy and retry"
+        else -> "muster refused configuration (HTTP $status)${detailSuffix(detail)}; retry later or check server logs"
+    }
+
+    private fun detailSuffix(detail: String): String =
+        if (detail.isBlank()) "" else " ($detail)"
 
     /**
      * What applying a fetched configuration would do.

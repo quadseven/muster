@@ -120,7 +120,7 @@ class ReportClientTest {
     @Test
     fun aRefusalIsReportedWithItsStatus() {
         assertEquals(
-            ProvenPost.Sent.Refused(429),
+            ProvenPost.Sent.Refused(429, ProvenExchange.UNEXPECTED_RESPONSE),
             ReportClient(FakeTransport(status = 429), FakeIdentity()).send(steps, emptyMap()),
         )
     }

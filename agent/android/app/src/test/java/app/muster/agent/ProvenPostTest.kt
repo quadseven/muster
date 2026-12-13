@@ -1,7 +1,15 @@
 package app.muster.agent
 
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.security.KeyStoreException
+import javax.net.ssl.SSLHandshakeException
+import org.json.JSONException
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -136,22 +144,58 @@ class ProvenPostTest {
     }
 
     @Test
-    fun a403OnTheProvenLegIsRevokedAndKeepsABoundedDetail() {
-        val outcome = ProvenExchange(FakeTransport(answer = reply(403, "r".repeat(10_000))), FakeIdentity())
+    fun a403RevocationOnTheProvenLegIsRevokedAndKeepsABoundedDetail() {
+        val longRevoked = "this device has been revoked: " + "r".repeat(10_000)
+        val body = JSONObject().put("detail", longRevoked).toString()
+        val outcome = ProvenExchange(FakeTransport(answer = reply(403, body)), FakeIdentity())
             .post(path, JSONObject())
 
         assertTrue(outcome.toString(), outcome is ProvenExchange.Outcome.Revoked)
+        val detail = (outcome as ProvenExchange.Outcome.Revoked).detail
+        assertEquals(ProvenExchange.REFUSAL_DETAIL_CHARS, detail.length)
+        assertTrue(detail.startsWith("this device has been revoked:"))
+    }
+
+    @Test
+    fun a403NonRevocationOnTheProvenLegIsForbiddenWithParsedDetail() {
+        val body = JSONObject()
+            .put("detail", "this device is not in the kith and must enroll first")
+            .toString()
+        val outcome = ProvenExchange(FakeTransport(answer = reply(403, body)), FakeIdentity())
+            .post(path, JSONObject())
+
         assertEquals(
-            ProvenExchange.REFUSAL_DETAIL_CHARS,
-            (outcome as ProvenExchange.Outcome.Revoked).detail.length,
+            ProvenExchange.Outcome.Forbidden("this device is not in the kith and must enroll first"),
+            outcome,
         )
+    }
+
+    @Test
+    fun a503OnEitherLegIsUnavailableWithParsedDetail() {
+        val body = JSONObject().put("detail", "the kith store is unreachable").toString()
+
+        val onChallenge = FakeTransport(challenge = reply(503, body))
+        val challengeIdentity = FakeIdentity()
+        assertEquals(
+            ProvenExchange.Outcome.Unavailable("the kith store is unreachable"),
+            ProvenExchange(onChallenge, challengeIdentity).post(path, JSONObject()),
+        )
+        assertNull(challengeIdentity.signed)
+        assertEquals(listOf(ProvenExchange.CHALLENGE_PATH), onChallenge.paths)
+
+        val onProven = FakeTransport(answer = reply(503, body))
+        assertEquals(
+            ProvenExchange.Outcome.Unavailable("the kith store is unreachable"),
+            ProvenExchange(onProven, FakeIdentity()).post(path, JSONObject()),
+        )
+        assertEquals(listOf(ProvenExchange.CHALLENGE_PATH, path), onProven.paths)
     }
 
     @Test
     fun aChallengeThatIsNot201IsRefusedAndNothingIsSigned() {
         // 401 and 403 included: before any proof was sent, neither says
         // anything about this device's certificate.
-        for (status in listOf(401, 403, 503)) {
+        for (status in listOf(401, 403, 502)) {
             val transport = FakeTransport(challenge = reply(status, "x".repeat(500)))
             val identity = FakeIdentity()
 
@@ -167,34 +211,92 @@ class ProvenPostTest {
     }
 
     @Test
-    fun anUnreadableChallengeIsRefusedWithTheChallengeStatus() {
+    fun anUnreadableChallengeIsRefusedWithPlainCauseAndNoClassName() {
         val transport = FakeTransport(challenge = reply(201, "<html>portal</html>"))
 
         val outcome = ProvenExchange(transport, FakeIdentity()).post(path, JSONObject())
 
-        assertEquals(ProvenExchange.Outcome.Refused(201, "unreadable challenge: JSONException"), outcome)
+        assertEquals(
+            ProvenExchange.Outcome.Refused(201, "unreadable challenge (unreadable server reply)"),
+            outcome,
+        )
         assertEquals(listOf(ProvenExchange.CHALLENGE_PATH), transport.paths)
     }
 
     @Test
-    fun anUnreachableChallengeNamesTheExceptionClassOnly() {
+    fun anUnreachableChallengeReturnsPlainOperatorPhrase() {
         val transport = FakeTransport(throwingOn = ProvenExchange.CHALLENGE_PATH)
         val identity = FakeIdentity()
 
         val outcome = ProvenExchange(transport, identity).post(path, JSONObject())
 
-        assertEquals(ProvenExchange.Outcome.Unreachable("UnknownHostException"), outcome)
+        assertEquals(ProvenExchange.Outcome.Unreachable("DNS lookup failed"), outcome)
         assertNull(identity.signed)
     }
 
     @Test
-    fun anUnreachableProvenLegNamesTheExceptionClassOnly() {
+    fun anUnreachableProvenLegReturnsPlainOperatorPhrase() {
         val transport = FakeTransport(throwingOn = path)
 
         val outcome = ProvenExchange(transport, FakeIdentity()).post(path, JSONObject())
 
-        assertEquals(ProvenExchange.Outcome.Unreachable("UnknownHostException"), outcome)
+        assertEquals(ProvenExchange.Outcome.Unreachable("DNS lookup failed"), outcome)
         assertEquals(listOf(ProvenExchange.CHALLENGE_PATH, path), transport.paths)
+    }
+
+    @Test
+    fun parseDetailExtractsJsonDetailFallsBackOnHtmlAndKeepsPlainText() {
+        assertEquals(
+            "challenge nonce has expired",
+            ProvenExchange.parseDetail("  {\"detail\": \"  challenge nonce   has expired  \"}  "),
+        )
+        assertEquals(
+            ProvenExchange.UNEXPECTED_RESPONSE,
+            ProvenExchange.parseDetail("<html><body>Captive Portal</body></html>"),
+        )
+        assertEquals(
+            ProvenExchange.UNEXPECTED_RESPONSE,
+            ProvenExchange.parseDetail("{not valid json"),
+        )
+        assertEquals(
+            ProvenExchange.UNEXPECTED_RESPONSE,
+            ProvenExchange.parseDetail("{\"error\": \"no detail key\"}"),
+        )
+        assertEquals(
+            ProvenExchange.UNEXPECTED_RESPONSE,
+            ProvenExchange.parseDetail("[\"raw array\"]"),
+        )
+        assertEquals("", ProvenExchange.parseDetail("   "))
+        // Ordinary plain text passes through unchanged (bounded to REFUSAL_DETAIL_CHARS).
+        assertEquals(
+            "the kith store is unreachable",
+            ProvenExchange.parseDetail("the kith store is unreachable"),
+        )
+        assertEquals(
+            ProvenExchange.REFUSAL_DETAIL_CHARS,
+            ProvenExchange.parseDetail(JSONObject().put("detail", "a".repeat(500)).toString()).length,
+        )
+    }
+
+    @Test
+    fun describeFailureClassifiesExceptionsWithoutLeakingMessages() {
+        val secret = "secret_token_never_emit_12345"
+        val cases = listOf(
+            UnknownHostException(secret) to "DNS lookup failed",
+            SocketTimeoutException(secret) to "request timed out",
+            ConnectException(secret) to "could not connect to server",
+            SSLHandshakeException(secret) to "TLS error",
+            IOException(secret) to "network error",
+            JSONException(secret) to "unreadable server reply",
+            KeyStoreException(secret) to "keystore error",
+            IllegalStateException(secret) to "unexpected error",
+        )
+        for ((error, expected) in cases) {
+            val described = ProvenExchange.describeFailure(error)
+            assertEquals(expected, described)
+            assertFalse(described.contains(secret))
+            assertFalse(described.contains("Exception"))
+        }
     }
 
     @Test
@@ -218,7 +320,7 @@ class ProvenPostTest {
         ).post(path, JSONObject())
 
         assertEquals(
-            ProvenExchange.Outcome.CannotSign("could not sign muster's nonce: IllegalStateException"),
+            ProvenExchange.Outcome.CannotSign("could not sign muster's nonce (unexpected error)"),
             outcome,
         )
         assertEquals(listOf(ProvenExchange.CHALLENGE_PATH), transport.paths)
@@ -269,14 +371,28 @@ class ProvenPostTest {
             ProvenPost(transport, identity).send(path, JSONObject())
 
         assertEquals(ProvenPost.Sent.Refused(401), send(FakeTransport(answer = reply(401, ""))))
-        assertEquals(ProvenPost.Sent.Refused(403), send(FakeTransport(answer = reply(403, ""))))
-        assertEquals(ProvenPost.Sent.Refused(503), send(FakeTransport(challenge = reply(503, ""))))
+        assertEquals(
+            ProvenPost.Sent.Refused(403, "this device has been revoked"),
+            send(FakeTransport(answer = reply(403, "{\"detail\":\"this device has been revoked\"}"))),
+        )
+        assertEquals(
+            ProvenPost.Sent.Refused(403, "not allowed"),
+            send(FakeTransport(answer = reply(403, "{\"detail\":\"not allowed\"}"))),
+        )
+        assertEquals(
+            ProvenPost.Sent.Refused(503, "store down"),
+            send(FakeTransport(challenge = reply(503, "{\"detail\":\"store down\"}"))),
+        )
+        assertEquals(
+            ProvenPost.Sent.Refused(429, "slow down"),
+            send(FakeTransport(answer = reply(429, "{\"detail\":\"slow down\"}"))),
+        )
         assertEquals(
             ProvenPost.Sent.Unreachable("unreadable challenge"),
             send(FakeTransport(challenge = reply(201, "not json"))),
         )
         assertEquals(
-            ProvenPost.Sent.Unreachable("UnknownHostException"),
+            ProvenPost.Sent.Unreachable("DNS lookup failed"),
             send(FakeTransport(throwingOn = path)),
         )
         assertEquals(ProvenPost.Sent.NotEnrolled, send(FakeTransport(), FakeIdentity(certificate = null)))

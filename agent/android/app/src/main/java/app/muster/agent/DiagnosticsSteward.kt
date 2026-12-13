@@ -18,7 +18,7 @@ class DiagnosticsSteward(private val context: Context) {
             client.send(report)
         } catch (e: Exception) {
             Log.e(TAG, "diagnostics steward failed", e)
-            ProvenPost.Sent.Unreachable(e.javaClass.simpleName)
+            ProvenPost.Sent.Unreachable(ProvenExchange.describeFailure(e))
         }
     }
 

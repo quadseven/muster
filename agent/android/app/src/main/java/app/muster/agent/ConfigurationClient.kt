@@ -89,6 +89,9 @@ class ConfigurationClient(
         /** muster verified this device and says an administrator revoked it. */
         object Revoked : Fetched
 
+        /** muster or its backing store is temporarily unavailable (503). KEEP WHAT IS ON THE DEVICE. */
+        data class Unavailable(val detail: String) : Fetched
+
         /** Network, DNS, TLS. KEEP WHAT IS ON THE DEVICE. */
         data class Unreachable(val detail: String) : Fetched
 
@@ -120,7 +123,7 @@ class ConfigurationClient(
                 if (outcome.status == 200) {
                     read(outcome.body)
                 } else {
-                    Fetched.Refused(outcome.status, outcome.body.take(REFUSAL_DETAIL_CHARS))
+                    Fetched.Refused(outcome.status, ProvenExchange.parseDetail(outcome.body))
                 }
             ProvenExchange.Outcome.NotEnrolled -> Fetched.NotEnrolled
             // The device is a stranger to this muster: a certificate it did not
@@ -131,6 +134,8 @@ class ConfigurationClient(
             // the kith says an administrator revoked this key. An answer the
             // status screen can act on, not a network failure to retry.
             is ProvenExchange.Outcome.Revoked -> Fetched.Revoked
+            is ProvenExchange.Outcome.Forbidden -> Fetched.Refused(403, outcome.detail)
+            is ProvenExchange.Outcome.Unavailable -> Fetched.Unavailable(outcome.detail)
             is ProvenExchange.Outcome.Unreachable -> Fetched.Unreachable(outcome.detail)
             is ProvenExchange.Outcome.Refused -> Fetched.Refused(outcome.status, outcome.detail)
             // The keystore refusing to sign is this device's problem, not the
@@ -160,7 +165,7 @@ class ConfigurationClient(
             renewAfter = renewAfter(json),
         )
     } catch (e: Exception) {
-        Fetched.Refused(200, "muster's answer could not be read: ${detail(e)}")
+        Fetched.Refused(200, "muster's answer could not be read (${ProvenExchange.describeFailure(e)})")
     }
 
     /**
@@ -178,17 +183,6 @@ class ConfigurationClient(
             null
         }
     }
-
-    /**
-     * An exception as one word: its class name, and nothing else.
-     *
-     * NOT `e.message` AND NOT `e.toString()`. Both can carry the response body,
-     * and this string goes into logcat at every boot - a configuration this
-     * device could not parse is exactly the case where that body might be the
-     * one that held a token. The class name says which of the six failures it
-     * was, which is what the log is for.
-     */
-    private fun detail(e: Exception): String = e.javaClass.simpleName
 
     companion object {
         const val CHALLENGE_PATH = ProvenExchange.CHALLENGE_PATH

@@ -33,7 +33,7 @@ class ReportSteward(private val context: Context) {
                 pendingUpdate = pendingUpdate,
             )
         } catch (e: Exception) {
-            ProvenPost.Sent.Unreachable(e.javaClass.simpleName)
+            ProvenPost.Sent.Unreachable(ProvenExchange.describeFailure(e))
         }
     }
 

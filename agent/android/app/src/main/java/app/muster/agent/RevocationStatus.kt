@@ -23,6 +23,7 @@ object RevocationStatus {
         is ConfigurationClient.Fetched.Revoked -> true
         is ConfigurationClient.Fetched.NotEnrolled -> current
         is ConfigurationClient.Fetched.Unrecognized -> current
+        is ConfigurationClient.Fetched.Unavailable -> current
         is ConfigurationClient.Fetched.Unreachable -> current
         is ConfigurationClient.Fetched.Refused -> current
         is ConfigurationClient.Fetched.DeviceCannotAsk -> current

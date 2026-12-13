@@ -154,4 +154,192 @@ class RenewalFlowTest {
         assertFalse(RenewalFlow.asks(IdentityLifecycle.Stance.ClockBehind(1)))
         assertFalse(RenewalFlow.asks(IdentityLifecycle.Stance.Unenrolled))
     }
+
+    private fun runRenewal(
+        renewalReply: EnrollmentClient.Transport.Reply? = null,
+        challengeReply: EnrollmentClient.Transport.Reply = EnrollmentClient.Transport.Reply(
+            201,
+            JSONObject().put("nonce", "server-nonce").toString(),
+        ),
+        transportError: Exception? = null,
+        identity: ConfigurationClient.Identity = Identity(),
+        keys: EnrollmentFlow.DeviceKeys = Keys(),
+        store: EnrollmentFlow.IdentityStore = Store(),
+    ): RenewalFlow.Move {
+        val transport = object : EnrollmentClient.Transport {
+            override fun post(path: String, body: String): EnrollmentClient.Transport.Reply {
+                if (transportError != null && path == RenewalClient.RENEW_PATH) throw transportError
+                return if (path == RenewalClient.CHALLENGE_PATH) challengeReply else renewalReply!!
+            }
+
+            override fun get(path: String): EnrollmentClient.Transport.Reply =
+                throw AssertionError("renewal never GETs")
+        }
+        return RenewalFlow(keys, RenewalClient(transport, identity), store)
+            .advance(IdentityLifecycle.Stance.ShouldRenew(60))
+    }
+
+    private fun assertFailedWithGuidance(
+        move: RenewalFlow.Move,
+        expectedFragment: String,
+        forbiddenSecret: String? = null,
+    ) {
+        assertTrue("expected Failed, got $move", move is RenewalFlow.Move.Failed)
+        val detail = (move as RenewalFlow.Move.Failed).detail
+        assertTrue("expected '$expectedFragment' in '$detail'", detail.contains(expectedFragment, ignoreCase = true))
+        assertFalse("raw JSON leaked: $detail", detail.contains("{"))
+        assertFalse("exception class leaked: $detail", detail.contains("Exception"))
+        if (forbiddenSecret != null) {
+            assertFalse("secret leaked: $detail", detail.contains(forbiddenSecret))
+        }
+        assertEquals(listOf(detail), move.concerns())
+    }
+
+    @Test
+    fun renewalFailuresDistinguish403CausesAndHttpRefusalsWithNextSteps() {
+        assertFailedWithGuidance(
+            runRenewal(
+                renewalReply = EnrollmentClient.Transport.Reply(
+                    403,
+                    "{\"detail\":\"this device has been revoked; readmit it in the console or re-enroll it\"}",
+                ),
+            ),
+            expectedFragment = "revoked",
+        )
+        assertFailedWithGuidance(
+            runRenewal(
+                renewalReply = EnrollmentClient.Transport.Reply(
+                    403,
+                    "{\"detail\":\"this device is not in the kith and must enroll first\"}",
+                ),
+            ),
+            expectedFragment = "not in the kith",
+        )
+        assertFailedWithGuidance(
+            runRenewal(
+                renewalReply = EnrollmentClient.Transport.Reply(
+                    403,
+                    "{\"detail\":\"the CSR carries a different public key. Renewal keeps the enrolled key\"}",
+                ),
+            ),
+            expectedFragment = "public key",
+        )
+        assertFailedWithGuidance(
+            runRenewal(
+                renewalReply = EnrollmentClient.Transport.Reply(
+                    408,
+                    "{\"detail\":\"challenge nonce has expired\"}",
+                ),
+            ),
+            expectedFragment = "retry sync",
+        )
+        assertFailedWithGuidance(
+            runRenewal(
+                renewalReply = EnrollmentClient.Transport.Reply(
+                    409,
+                    "{\"detail\":\"certificate expired; enroll again with a pairing code\"}",
+                ),
+            ),
+            expectedFragment = "expired",
+        )
+        assertFailedWithGuidance(
+            runRenewal(
+                renewalReply = EnrollmentClient.Transport.Reply(
+                    409,
+                    "{\"detail\":\"too early; this certificate may be renewed from 2026-10-01\"}",
+                ),
+            ),
+            expectedFragment = "not due yet",
+        )
+        assertFailedWithGuidance(
+            runRenewal(
+                renewalReply = EnrollmentClient.Transport.Reply(
+                    422,
+                    "{\"detail\":\"the presented certificate has no common name\"}",
+                ),
+            ),
+            expectedFragment = "certificate has no common name (the presented certificate has no common name)",
+        )
+        assertFailedWithGuidance(
+            runRenewal(
+                renewalReply = EnrollmentClient.Transport.Reply(
+                    503,
+                    "{\"detail\":\"the kith store is unreachable\"}",
+                ),
+            ),
+            expectedFragment = "temporarily unavailable",
+        )
+        assertFailedWithGuidance(
+            runRenewal(
+                renewalReply = EnrollmentClient.Transport.Reply(201, "<html>portal</html>"),
+            ),
+            expectedFragment = "could not be read",
+        )
+    }
+
+    @Test
+    fun renewalFailuresFormatTransportKeystoreAndStorageErrorsSafely() {
+        val secret = "secret-value-never-show"
+        assertFailedWithGuidance(
+            runRenewal(transportError = java.net.SocketTimeoutException(secret)),
+            expectedFragment = "request timed out",
+            forbiddenSecret = secret,
+        )
+        assertFailedWithGuidance(
+            runRenewal(
+                identity = object : ConfigurationClient.Identity {
+                    override fun certificatePem(): String? = null
+                    override fun signBase64(nonce: String): String = ""
+                },
+            ),
+            expectedFragment = "pairing code",
+        )
+        assertFailedWithGuidance(
+            runRenewal(renewalReply = EnrollmentClient.Transport.Reply(401, "cert-not-ours")),
+            expectedFragment = "does not recognize",
+        )
+        assertFailedWithGuidance(
+            runRenewal(
+                identity = object : ConfigurationClient.Identity {
+                    override fun certificatePem(): String = "cert"
+                    override fun signBase64(nonce: String): String =
+                        throw java.security.KeyStoreException(secret)
+                },
+            ),
+            expectedFragment = "keystore error",
+            forbiddenSecret = secret,
+        )
+        assertFailedWithGuidance(
+            runRenewal(
+                keys = object : EnrollmentFlow.DeviceKeys {
+                    override fun ensure(): EnrollmentFlow.DeviceKeys.Material =
+                        throw java.security.KeyStoreException(secret)
+                },
+            ),
+            expectedFragment = "keystore error",
+            forbiddenSecret = secret,
+        )
+        assertFailedWithGuidance(
+            runRenewal(
+                renewalReply = EnrollmentClient.Transport.Reply(
+                    201,
+                    JSONObject()
+                        .put("certificate_pem", "new certificate")
+                        .put("ca_pem", "authority")
+                        .put("not_after", "2026-12-01T00:00:00+00:00")
+                        .put("renew_after", "2026-10-01T00:00:00+00:00")
+                        .toString(),
+                ),
+                store = object : EnrollmentFlow.IdentityStore {
+                    override fun save(c: String, ca: String, na: String, ra: String) {
+                        throw java.io.IOException(secret)
+                    }
+
+                    override fun hasIdentity(): Boolean = true
+                },
+            ),
+            expectedFragment = "check device storage",
+            forbiddenSecret = secret,
+        )
+    }
 }
