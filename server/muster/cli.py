@@ -64,7 +64,12 @@ def cmd_provision(args) -> int:
     print(f"installing {args.apk}")
     rc, out = adb.install(args.serial, args.apk)
     if rc != 0:
-        print(f"install failed:\n{out}", file=sys.stderr)
+        print(
+            f"install failed:\n{out}\n"
+            "Next: verify the APK path exists, check `adb devices`, and confirm "
+            "the APK matches the device ABI and minSdk.",
+            file=sys.stderr,
+        )
         return 3
 
     print(f"setting device owner to {args.component}")
@@ -72,8 +77,9 @@ def cmd_provision(args) -> int:
         print(
             "the device did not end up owned. It installed, so the APK is fine - "
             "the usual cause is an account or a leftover profile that the "
-            "preflight could not see. `adb shell dumpsys device_policy` says "
-            "what the device thinks.",
+            "preflight could not see. Next: inspect `adb shell dumpsys device_policy`, "
+            "remove any remaining accounts or work profiles, or factory reset "
+            "before retrying `muster provision`.",
             file=sys.stderr,
         )
         return 3
@@ -86,7 +92,12 @@ def cmd_provision(args) -> int:
         print(f"installing {extra}")
         rc, out = adb.install(args.serial, extra)
         if rc != 0:
-            print(f"install of {extra} failed:\n{out}", file=sys.stderr)
+            print(
+                f"install of {extra} failed:\n{out}\n"
+                "Next: verify the APK path and device connection (`adb devices`), "
+                "then retry or install it with `adb install -r`.",
+                file=sys.stderr,
+            )
             return 3
 
     if args.server_url:
@@ -99,7 +110,12 @@ def cmd_provision(args) -> int:
             adb, args.serial, package, f"{files}/server-url", args.server_url.encode()
         )
         if not placed.ok:
-            print(f"the server URL did not land: {placed.detail}", file=sys.stderr)
+            print(
+                f"the server URL did not land: {placed.detail}\n"
+                "Next: verify `adb devices` and a debuggable agent build, or "
+                "enter the server URL on the device enrollment screen.",
+                file=sys.stderr,
+            )
             return 3
         print(f"server url: {args.server_url}")
 
@@ -114,7 +130,25 @@ def cmd_verify(args) -> int:
     phone somebody else touched - and so provisioning ends by proving its own
     work rather than by reporting that its last command returned zero.
     """
-    state = device_state(Adb(args.adb), args.serial, tuple(args.package or []))
+    adb = Adb(args.adb)
+    state_name = adb.devices().get(args.serial)
+    if state_name is None:
+        print(
+            f"refusing: {args.serial} is not connected. Check `adb devices`, "
+            "verify the cable or wireless forward is up, and confirm adb is "
+            "installed (or pass --adb).",
+            file=sys.stderr,
+        )
+        return 2
+    if state_name != "device":
+        print(
+            f"refusing: {args.serial} is in state '{state_name}'. Unlock the "
+            "device and accept the USB debugging prompt, then retry `muster verify`.",
+            file=sys.stderr,
+        )
+        return 2
+
+    state = device_state(adb, args.serial, tuple(args.package or []))
 
     print(f"{args.serial}: API {state.sdk}")
     print(f"  owner: {state.owner or '(none)'}")
@@ -126,8 +160,16 @@ def cmd_verify(args) -> int:
 
     problems = []
     if not state.owned_by(args.component):
-        problems.append(f"expected owner {args.component}, found {state.owner or 'none'}")
-    problems += [f"{p.package} is not installed" for p in state.packages if not p.present]
+        problems.append(
+            f"expected owner {args.component}, found {state.owner or 'none'} "
+            "(run `muster preflight` or re-provision with `muster provision`)"
+        )
+    problems += [
+        f"{p.package} is not installed "
+        "(install it with `adb install` or `--also-install` during `muster provision`)"
+        for p in state.packages
+        if not p.present
+    ]
 
     for problem in problems:
         print(f"  problem: {problem}", file=sys.stderr)

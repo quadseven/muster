@@ -84,6 +84,13 @@ class Preflight:
         return self.verdict is Verdict.READY
 
 
+def _missing_adb_message(binary: str) -> str:
+    return (
+        f"adb binary '{binary}' not found; install Android Platform Tools "
+        "or pass --adb /path/to/adb.\n"
+    )
+
+
 class Adb:
     """The real adb. The only thing here that shells out, so tests replace one
     object.
@@ -97,9 +104,19 @@ class Adb:
         self.binary = binary
 
     def _run(self, args: list, timeout: float = 60.0) -> tuple:
-        proc = subprocess.run(
-            [self.binary, *args], capture_output=True, text=True, timeout=timeout
-        )
+        try:
+            proc = subprocess.run(
+                [self.binary, *args], capture_output=True, text=True, timeout=timeout
+            )
+        except FileNotFoundError:
+            return 127, "", _missing_adb_message(self.binary)
+        except subprocess.TimeoutExpired:
+            return (
+                124,
+                "",
+                f"adb timed out after {timeout:.0f}s; check the USB or wireless "
+                "connection and retry, or pass --adb if using a different binary.\n",
+            )
         return proc.returncode, proc.stdout, proc.stderr
 
     def devices(self) -> dict:
@@ -155,6 +172,8 @@ class Adb:
                 capture_output=True,
                 timeout=timeout,
             )
+        except FileNotFoundError:
+            return 127, _missing_adb_message(self.binary)
         except subprocess.TimeoutExpired:
             # EXIT CODES ARE THE INTERFACE (cli.py) and a traceback is none of
             # them. This is the only call that feeds megabytes down stdin, so a
@@ -222,7 +241,8 @@ def preflight(adb: Adb, serial: str) -> Preflight:
         return Preflight(
             Verdict.API_TOO_OLD,
             f"API {sdk} is below the agent's minSdk {MIN_SDK}; it would install "
-            "and then fail at runtime.",
+            "and then fail at runtime. Upgrade the handset OS to API "
+            f"{MIN_SDK} or newer, or use a supported device.",
             sdk=sdk,
         )
 
@@ -244,7 +264,8 @@ def preflight(adb: Adb, serial: str) -> Preflight:
             "set-device-owner refuses on a device with accounts on it: "
             f"{', '.join(accounts)}. This is the most common reason a wiped "
             "phone still will not provision - finishing setup wizard while "
-            "signed in is enough to do it.",
+            "signed in is enough to do it. Remove all accounts in Settings, "
+            "or factory reset the device and skip sign-in during setup.",
             accounts=accounts,
             sdk=sdk,
         )
@@ -463,6 +484,12 @@ def _explain(rc: int, said: str, secret: bytes = b"") -> str:
     return ""
 
 
+_PLACE_FILE_GUIDANCE = (
+    ". Check `adb devices`, verify a debuggable build for `run-as`, or "
+    "deliver policy through POST /v1/device/config."
+)
+
+
 def place_file(
     adb: Adb,
     serial: str,
@@ -529,10 +556,12 @@ def place_file(
         return Placement(
             False,
             f"cannot prove {target} is on the device: asked the device for its "
-            f"sha256 and got nothing back{_explain(rc, said, withheld)}",
+            f"sha256 and got nothing back{_explain(rc, said, withheld)}"
+            f"{_PLACE_FILE_GUIDANCE}",
         )
     return Placement(
         False,
         f"{target} on the device is not what was sent: it holds sha256 "
-        f"{landed}, and {wanted} was pushed{_explain(rc, said, withheld)}",
+        f"{landed}, and {wanted} was pushed{_explain(rc, said, withheld)}"
+        f"{_PLACE_FILE_GUIDANCE}",
     )

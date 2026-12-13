@@ -976,3 +976,100 @@ def test_a_short_value_quoted_on_its_own_is_dropped_too():
     assert "4021" not in placed.detail, placed.detail
     # And the device's own words still get through - it is only ours that go.
     assert "not found" in placed.detail, placed.detail
+
+
+# ---- adb subprocess errors and actionable guidance -----------------------
+
+
+def test_adb_run_missing_binary_returns_nonzero_with_guidance(monkeypatch):
+    from muster import provision
+
+    def missing(args, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", args[0])
+
+    monkeypatch.setattr(provision.subprocess, "run", missing)
+    adb = provision.Adb("missing-adb")
+
+    rc, out, err = adb._run(["devices"])
+    assert rc != 0
+    assert out == ""
+    assert "missing-adb" in err
+    assert "--adb" in err
+    assert adb.devices() == {}
+
+
+def test_adb_run_timeout_returns_nonzero_with_guidance(monkeypatch):
+    from muster import provision
+
+    def hangs(args, **kwargs):
+        raise provision.subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    monkeypatch.setattr(provision.subprocess, "run", hangs)
+    adb = provision.Adb("adb")
+
+    rc, out, err = adb._run(["devices"], timeout=5.0)
+    assert rc != 0
+    assert out == ""
+    assert "timed out" in err
+    assert "5s" in err
+    assert "--adb" in err
+    assert adb.devices() == {}
+
+
+def test_adb_write_as_missing_binary_returns_nonzero_with_guidance(monkeypatch):
+    from muster import provision
+
+    def missing(args, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", args[0])
+
+    monkeypatch.setattr(provision.subprocess, "run", missing)
+    rc, said = provision.Adb("missing-adb").write_as(
+        "fake-serial", "app.muster.agent", "/data/x", b"payload"
+    )
+
+    assert rc != 0
+    assert "missing-adb" in said
+    assert "--adb" in said
+
+
+def test_preflight_api_too_old_includes_upgrade_or_supported_device_guidance():
+    result = preflight(FakeAdb(sdk=str(MIN_SDK - 1)), "fake-serial")
+    assert result.verdict is Verdict.API_TOO_OLD
+    assert "Upgrade" in result.detail
+    assert "supported device" in result.detail
+
+
+def test_preflight_has_accounts_includes_removal_or_factory_reset_guidance():
+    result = preflight(FakeAdb(accounts=WITH_ACCOUNT), "fake-serial")
+    assert result.verdict is Verdict.HAS_ACCOUNTS
+    assert "Remove all accounts" in result.detail
+    assert "factory reset" in result.detail
+    assert "skip sign-in" in result.detail
+
+
+def test_place_file_failures_include_recovery_guidance():
+    from muster.provision import place_file
+
+    class Missing(RunAsAdb):
+        def write_as(self, serial, package, remote, data, timeout=300.0):
+            return 0, ""
+
+    class Truncated(RunAsAdb):
+        def write_as(self, serial, package, remote, data, timeout=300.0):
+            super().write_as(serial, package, remote, data[:2])
+            return 0, ""
+
+    for adb in (Missing(), Truncated()):
+        placed = place_file(
+            adb,
+            "fake-serial",
+            "app.muster.agent",
+            f"{AGENT_FILES}/restrictions",
+            b"DISALLOW_SAFE_BOOT\n",
+        )
+        assert not placed.ok
+        assert "adb devices" in placed.detail
+        assert "debuggable" in placed.detail
+        assert "run-as" in placed.detail
+        assert "POST /v1/device/config" in placed.detail
+

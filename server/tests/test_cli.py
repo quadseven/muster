@@ -21,11 +21,19 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from muster import cli
+from muster import cli, provision
 from muster.ca import Authority
 from muster.policy import MANAGED_FILES
-from muster.provision import DEVICE_FILES
-from tests.test_provision import RunAsAdb
+from muster.provision import DEVICE_FILES, MIN_SDK
+from tests.test_provision import (
+    NO_SUCH_PACKAGE,
+    OWNED_BY_MUSTER,
+    OWNED_BY_OSS_MDM,
+    WITH_ACCOUNT,
+    FakeAdb,
+    PackageAdb,
+    RunAsAdb,
+)
 
 AGENT_FILES = DEVICE_FILES.format(package="app.muster.agent")
 
@@ -536,3 +544,231 @@ def test_init_ca_refuses_file_as_out_dir(tmp_path, capsys):
     assert cli.main(["init-ca", "--out-dir", str(not_a_dir)]) == 2
     assert "not a directory" in capsys.readouterr().err.lower()
     assert not_a_dir.read_text(encoding="utf-8") == "occupied"
+
+
+# ---- `muster verify`, `muster preflight`, and `muster provision` errors ---
+
+
+def test_verify_refuses_disconnected_device_instead_of_reporting_api_zero(
+    monkeypatch, capsys
+):
+    monkeypatch.setattr(cli, "Adb", lambda binary="adb": FakeAdb(state=None))
+
+    rc = cli.main(["verify", "fake-serial"])
+
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert "API 0" not in captured.out
+    assert "not connected" in captured.err
+    assert "adb devices" in captured.err
+    assert "--adb" in captured.err
+
+
+def test_verify_refuses_unauthorized_device_with_authorization_guidance(
+    monkeypatch, capsys
+):
+    monkeypatch.setattr(cli, "Adb", lambda binary="adb": FakeAdb(state="unauthorized"))
+
+    rc = cli.main(["verify", "fake-serial"])
+
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert "API 0" not in captured.out
+    assert "unauthorized" in captured.err
+    assert "USB debugging" in captured.err
+
+
+def test_verify_handles_missing_adb_binary_without_traceback(monkeypatch, capsys):
+    def missing(args, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", args[0])
+
+    monkeypatch.setattr(provision.subprocess, "run", missing)
+
+    rc = cli.main(["--adb", "missing-adb", "verify", "fake-serial"])
+
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert "not connected" in captured.err
+    assert "--adb" in captured.err
+
+
+def test_verify_reports_problems_with_next_step_guidance(monkeypatch, capsys):
+    adb = PackageAdb(policy=OWNED_BY_OSS_MDM, package_dump=NO_SUCH_PACKAGE)
+    monkeypatch.setattr(cli, "Adb", lambda binary="adb": adb)
+
+    rc = cli.main(["verify", "fake-serial", "--package", "app.zippie.companion"])
+
+    assert rc == 3
+    captured = capsys.readouterr()
+    assert "fake-serial: API 34" in captured.out
+    assert "app.zippie.companion: NOT INSTALLED" in captured.out
+    assert "muster preflight" in captured.err
+    assert "muster provision" in captured.err
+    assert "adb install" in captured.err
+
+
+def test_verify_succeeds_for_connected_owned_device_with_installed_package(
+    monkeypatch, capsys
+):
+    adb = PackageAdb(policy=OWNED_BY_MUSTER)
+    monkeypatch.setattr(cli, "Adb", lambda binary="adb": adb)
+
+    rc = cli.main(["verify", "fake-serial", "--package", "app.zippie.companion"])
+
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "fake-serial: API 34" in captured.out
+    assert "0.1.0-107-6f97848" in captured.out
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize(
+    "adb_kwargs,expected_verdict,expected_hint",
+    [
+        ({"state": None}, "not-connected", "adb devices"),
+        ({"state": "unauthorized"}, "unauthorized", "debugging prompt"),
+        ({"sdk": str(MIN_SDK - 1)}, "api-too-old", "Upgrade"),
+        ({"accounts": WITH_ACCOUNT}, "has-accounts", "factory reset"),
+    ],
+)
+def test_preflight_refusals_exit_two_with_guidance(
+    monkeypatch, capsys, adb_kwargs, expected_verdict, expected_hint
+):
+    monkeypatch.setattr(cli, "Adb", lambda binary="adb": FakeAdb(**adb_kwargs))
+
+    rc = cli.main(["preflight", "fake-serial"])
+
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert f"fake-serial: {expected_verdict}" in captured.out
+    assert expected_hint in captured.err
+
+
+def test_preflight_handles_missing_adb_binary_without_traceback(monkeypatch, capsys):
+    def missing(args, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", args[0])
+
+    monkeypatch.setattr(provision.subprocess, "run", missing)
+
+    rc = cli.main(["--adb", "missing-adb", "preflight", "fake-serial"])
+
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert "not-connected" in captured.out
+    assert "adb devices" in captured.err
+
+
+def test_provision_refuses_when_preflight_fails(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cli, "Adb", lambda binary="adb": FakeAdb(accounts=WITH_ACCOUNT))
+    apk = tmp_path / "agent.apk"
+    apk.write_bytes(b"apk")
+
+    rc = cli.main(["provision", "fake-serial", "--apk", str(apk)])
+
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "refusing: has-accounts" in err
+    assert "factory reset" in err
+
+
+def test_provision_main_install_failure_exits_three_with_guidance(
+    monkeypatch, tmp_path, capsys
+):
+    class InstallFails(RunAsAdb):
+        def install(self, serial, apk_path):
+            return 1, "Failure [INSTALL_FAILED_OLDER_SDK]\n"
+
+    monkeypatch.setattr(cli, "Adb", lambda binary="adb": InstallFails())
+    apk = tmp_path / "agent.apk"
+    apk.write_bytes(b"apk")
+
+    rc = cli.main(["provision", "fake-serial", "--apk", str(apk)])
+
+    assert rc == 3
+    err = capsys.readouterr().err
+    assert "install failed:" in err
+    assert "INSTALL_FAILED_OLDER_SDK" in err
+    assert "adb devices" in err
+    assert "minSdk" in err
+
+
+def test_provision_ownership_failure_exits_three_with_guidance(
+    monkeypatch, tmp_path, capsys
+):
+    class OwnershipFails(RunAsAdb):
+        def shell(self, serial, command, timeout=60.0):
+            if command.startswith("dpm set-device-owner"):
+                self.shell_calls.append(command)
+                return "java.lang.IllegalStateException: Not allowed\n"
+            return super().shell(serial, command, timeout)
+
+    monkeypatch.setattr(cli, "Adb", lambda binary="adb": OwnershipFails())
+    apk = tmp_path / "agent.apk"
+    apk.write_bytes(b"apk")
+
+    rc = cli.main(["provision", "fake-serial", "--apk", str(apk)])
+
+    assert rc == 3
+    err = capsys.readouterr().err
+    assert "dumpsys device_policy" in err
+    assert "factory reset" in err
+
+
+def test_provision_extra_install_failure_exits_three_with_guidance(
+    monkeypatch, tmp_path, capsys
+):
+    class ExtraInstallFails(RunAsAdb):
+        def install(self, serial, apk_path):
+            if apk_path.endswith("extra.apk"):
+                return 1, "Failure [INSTALL_FAILED_INVALID_APK]\n"
+            return 0, "Success\n"
+
+    monkeypatch.setattr(cli, "Adb", lambda binary="adb": ExtraInstallFails())
+    apk = tmp_path / "agent.apk"
+    extra = tmp_path / "extra.apk"
+    apk.write_bytes(b"apk")
+    extra.write_bytes(b"extra")
+
+    rc = cli.main([
+        "provision",
+        "fake-serial",
+        "--apk",
+        str(apk),
+        "--also-install",
+        str(extra),
+    ])
+
+    assert rc == 3
+    err = capsys.readouterr().err
+    assert f"install of {extra} failed:" in err
+    assert "adb install -r" in err
+
+
+def test_provision_server_url_failure_includes_next_step_guidance(
+    monkeypatch, tmp_path, capsys
+):
+    class Deaf(RunAsAdb):
+        def write_as(self, serial, package, remote, data, timeout=300.0):
+            return 0, ""
+
+    monkeypatch.setattr(cli, "Adb", lambda binary="adb": Deaf())
+    apk = tmp_path / "agent.apk"
+    apk.write_bytes(b"apk")
+
+    rc = cli.main([
+        "provision",
+        "fake-serial",
+        "--apk",
+        str(apk),
+        "--server-url",
+        "https://enroll.muster.example",
+    ])
+
+    assert rc == 3
+    err = capsys.readouterr().err
+    assert "the server URL did not land:" in err
+    assert "Next:" in err
+    assert "adb devices" in err
+    assert "debuggable agent build" in err
+    assert "enrollment screen" in err
+
