@@ -382,11 +382,17 @@ class AppInstallSteward(
 
     /** The signer lineage of fetched bytes, or empty when it cannot be read. */
     private fun archiveLineage(packageName: String, bytes: ByteArray): Set<String> {
-        // A UNIQUE FILE. A fixed name is overwritten by a second package's
+        // A UNIQUE FILE in device-protected cache so signer checks work before
+        // first unlock. A fixed name is overwritten by a second package's
         // check running in the same pass, and both then read bytes belonging to
         // neither - which resolves to UNKNOWN and silently withholds an install.
-        val staged = File.createTempFile("signer-check-", ".apk", context.cacheDir)
+        var staged: File? = null
         return try {
+            staged = File.createTempFile(
+                "signer-check-",
+                ".apk",
+                context.createDeviceProtectedStorageContext().cacheDir,
+            )
             staged.writeBytes(bytes)
             val incoming = context.packageManager.getPackageArchiveInfo(
                 staged.absolutePath,
@@ -402,14 +408,15 @@ class AppInstallSteward(
             }
         } catch (e: Exception) {
             // UNKNOWN, NOT DIFFERS, AND THE DIFFERENCE IS AN APP'S DATA.
-            // `writeBytes` throws on a full disk, which these handsets reach -
-            // and DIFFERS is not merely informational here, it is the signal
-            // that authorizes deletion. Failing towards DIFFERS would remove an
-            // app on no evidence that anything differed at all.
+            // `createTempFile` or `writeBytes` throws on a full disk, which
+            // these handsets reach - and DIFFERS is not merely informational
+            // here, it is the signal that authorizes deletion. Failing towards
+            // DIFFERS would remove an app on no evidence that anything differed
+            // at all.
             Log.e(TAG, "install-apps: comparing signers for $packageName failed", e)
             emptySet()
         } finally {
-            staged.delete()
+            staged?.delete()
         }
     }
 

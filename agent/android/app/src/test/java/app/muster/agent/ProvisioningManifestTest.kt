@@ -57,6 +57,27 @@ class ProvisioningManifestTest {
         assertAnswered("android.app.action.ADMIN_POLICY_COMPLIANCE", "PolicyComplianceActivity")
     }
 
+    private fun componentNamed(tag: String, name: String): Element? {
+        val nodes = manifest.getElementsByTagName(tag)
+        return (0 until nodes.length)
+            .map { nodes.item(it) as Element }
+            .firstOrNull { it.getAttributeNS(android, "name") == name }
+    }
+
+    @Test
+    fun checkInJobIsDirectBootAware() {
+        val service = componentNamed("service", ".CheckInJob")
+        assertNotNull("CheckInJob service is missing from AndroidManifest.xml", service)
+        assertEquals("true", service!!.getAttributeNS(android, "directBootAware"))
+    }
+
+    @Test
+    fun installReportIsDirectBootAware() {
+        val receiver = componentNamed("receiver", ".InstallReport")
+        assertNotNull("InstallReport receiver is missing from AndroidManifest.xml", receiver)
+        assertEquals("true", receiver!!.getAttributeNS(android, "directBootAware"))
+    }
+
     @Test
     fun noPermissionWasAddedToAnswerThem() {
         val declared = manifest.getElementsByTagName("uses-permission")

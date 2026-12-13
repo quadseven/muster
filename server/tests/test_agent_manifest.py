@@ -257,6 +257,28 @@ def test_the_call_screening_service_is_declared_and_guarded():
     assert '<action android:name="android.telecom.CallScreeningService" />' in block
 
 
+def test_direct_boot_components_run_while_locked():
+    """CheckInJob and InstallReport must run before first unlock so an
+    unattended locked appliance keeps syncing policy and recording install
+    verdicts after a reboot."""
+    manifest = MANIFEST.read_text()
+    check_in = re.search(
+        r'<service\b[^>]*android:name="\.CheckInJob"[^>]*>',
+        manifest,
+        re.DOTALL,
+    )
+    assert check_in, "CheckInJob is not declared as a service"
+    assert 'android:directBootAware="true"' in check_in.group(0)
+
+    install_report = re.search(
+        r'<receiver\b[^>]*android:name="\.InstallReport"[^>]*>',
+        manifest,
+        re.DOTALL,
+    )
+    assert install_report, "InstallReport is not declared as a receiver"
+    assert 'android:directBootAware="true"' in install_report.group(0)
+
+
 def test_ci_reads_every_declared_permission_back_from_the_apk():
     """A permission dropped by a manifest merge builds green, so the workflow
     reads each one out of the packaged APK. A list shorter than the manifest
