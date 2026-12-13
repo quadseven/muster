@@ -391,7 +391,7 @@ def _register_kith_routes(app: FastAPI, state: State, admin) -> None:
     def roll():
         try:
             members = state.kith.roll()
-            reports = state.kith.reports()
+            reports = state.kith.report_summaries()
         except kith_store.Unreachable as exc:
             raise _unreachable(exc) from exc
         now = state.kith.now()
@@ -669,7 +669,9 @@ def _unrecorded(state: State) -> list[dict]:
 
 
 def _report_freshness(
-    report: kith_store.Report | None, interval_s: int | None, now: dt.datetime
+    report: kith_store.Report | kith_store.ReportSummary | None,
+    interval_s: int | None,
+    now: dt.datetime,
 ) -> str:
     """Use the report's receipt time. A later check-in may omit its report."""
     if report is None or not interval_s or report.received_at > now:
@@ -679,7 +681,9 @@ def _report_freshness(
 
 
 def _member(
-    member: kith_store.Member, report: kith_store.Report | None, now: dt.datetime
+    member: kith_store.Member,
+    report: kith_store.Report | kith_store.ReportSummary | None,
+    now: dt.datetime,
 ) -> dict:
     """One device on the roll, as JSON.
 

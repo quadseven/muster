@@ -90,6 +90,10 @@ class Breakable(MemoryRecords):
         self._check()
         return super().reports()
 
+    def report_summaries(self):
+        self._check()
+        return super().report_summaries()
+
     def roll(self):
         self._check()
         return super().roll()
@@ -395,6 +399,8 @@ def test_a_read_during_an_outage_refuses_rather_than_saying_the_kith_is_empty(
         kith.awaiting_collection("req-1")
     with pytest.raises(Unreachable):
         kith.reports()
+    with pytest.raises(Unreachable):
+        kith.report_summaries()
 
 
 def test_a_failed_store_is_left_alone_for_the_cooldown(kith, records, clock):
@@ -1545,6 +1551,7 @@ def test_every_statement_is_something_postgresql_can_actually_parse():
     records.awaiting_collection("req-1")
     records.record_report("abc", kith_store.Report(START, *a_report()))
     records.report("abc")
+    records.report_summaries()
     records.record_role("abc", "relay")
     records.record_admin_name("abc", "the one by the door")
     records.record_revocation("abc", START)
@@ -2118,6 +2125,131 @@ def test_a_stored_report_is_read_back_from_its_row():
     assert report.packages == (
         PackageReport(package="app.example.companion", version_code=None),
     )
+
+
+def test_postgres_report_summaries_omits_steps_and_packages(monkeypatch):
+    """GET /v1/kith reads only summary columns and never decodes full JSONB reports."""
+    from muster.kith import ReportSummary
+
+    def _forbid_full_decode(_row):
+        raise AssertionError("report_summaries() must not call _report_from_row()")
+
+    monkeypatch.setattr(kith_store, "_report_from_row", _forbid_full_decode)
+
+    rows = [
+        ("dev-1", START, "2026-10-05", "TQ3A.230901.001", False),
+        ("dev-2", START + dt.timedelta(seconds=30), None, None, None),
+    ]
+    connection = FakeConnection(rows=rows)
+    records = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: connection
+    )
+
+    summaries = records.report_summaries()
+
+    sql, params = next(
+        (sql, params)
+        for sql, params in connection.log
+        if "FROM kith_report" in sql
+    )
+    assert params is None
+    assert "steps" not in sql.lower()
+    assert "packages" not in sql.lower()
+    assert (
+        sql
+        == "SELECT key_id, received_at, security_patch, build_id, pending_update FROM kith_report"
+    )
+    assert summaries == {
+        "dev-1": ReportSummary(
+            received_at=START,
+            security_patch="2026-10-05",
+            build_id="TQ3A.230901.001",
+            pending_update=False,
+        ),
+        "dev-2": ReportSummary(
+            received_at=START + dt.timedelta(seconds=30),
+            security_patch=None,
+            build_id=None,
+            pending_update=None,
+        ),
+    }
+
+
+def test_memory_and_postgres_report_summaries_match():
+    """Both stores project identical ReportSummary mappings across report shapes."""
+    from muster.kith import Report, ReportSummary
+
+    dev_full = a_device(key=b"device-full")
+    dev_nulls = a_device(key=b"device-nulls")
+    dev_none = a_device(key=b"device-none")
+    steps, packages = a_report()
+    later = START + dt.timedelta(seconds=45)
+
+    memory = MemoryRecords()
+    for index, dev in enumerate((dev_full, dev_nulls, dev_none), start=1):
+        memory.record_issuance(dev, a_certificate(f"SER{index}"))
+    memory.record_report(
+        dev_full.key_id,
+        Report(
+            received_at=START,
+            steps=steps,
+            packages=packages,
+            security_patch="2026-10-05",
+            build_id="TQ3A.230901.001",
+            pending_update=True,
+        ),
+    )
+    memory.record_report(
+        dev_nulls.key_id,
+        Report(
+            received_at=later,
+            steps=steps,
+            packages=packages,
+            security_patch=None,
+            build_id=None,
+            pending_update=None,
+        ),
+    )
+
+    connection = FakeConnection(
+        rows=[
+            (dev_full.key_id, START, "2026-10-05", "TQ3A.230901.001", True),
+            (dev_nulls.key_id, later, None, None, None),
+        ]
+    )
+    postgres = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: connection
+    )
+
+    expected = {
+        dev_full.key_id: ReportSummary(
+            received_at=START,
+            security_patch="2026-10-05",
+            build_id="TQ3A.230901.001",
+            pending_update=True,
+        ),
+        dev_nulls.key_id: ReportSummary(
+            received_at=later,
+            security_patch=None,
+            build_id=None,
+            pending_update=None,
+        ),
+    }
+    assert memory.report_summaries() == expected
+    assert postgres.report_summaries() == expected
+    assert dev_none.key_id not in memory.report_summaries()
+
+
+def test_report_summaries_honors_breaker_cooldown_during_outage(kith, records):
+    """report_summaries() routes through Kith._read() and respects cooldown."""
+    records.up = False
+    with pytest.raises(Unreachable):
+        kith.report_summaries()
+    attempts_after_first = records.attempts
+
+    with pytest.raises(Unreachable):
+        kith.report_summaries()
+    assert records.attempts == attempts_after_first
 
 
 def test_the_schema_creates_the_report_table():
