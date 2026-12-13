@@ -100,6 +100,18 @@ and [`.env.example`](.env.example). Without `MUSTER_DATABASE_URL` the kith is
 held in memory. Not shipped: an OIDC provider, a CA key pair, a public
 hostname, and an agent signing key.
 
+For a standalone local CA without AWS SSM, generate `key.pem` and `cert.pem`
+from `server/`:
+
+```sh
+uv run --python 3.12 python -m muster.cli init-ca --out-dir ./ca
+```
+
+For production deployments, store the CA in AWS SSM with
+[`server/tools/bootstrap_ca.py`](server/tools/bootstrap_ca.py) or sign an
+intermediate under an offline root following
+[docs/offline-root-ceremony.md](docs/offline-root-ceremony.md).
+
 ## Status
 
 Live for one household. The control plane runs as one replica on a Kubernetes

@@ -18,7 +18,10 @@ import hashlib
 import pathlib
 import sys
 
+from cryptography.hazmat.primitives import hashes
+
 from muster import assets
+from muster.ca import Authority
 from muster.provision import (
     ADMIN_COMPONENT,
     DEVICE_FILES,
@@ -360,6 +363,59 @@ def cmd_telephony(args) -> int:
     return 0
 
 
+def cmd_init_ca(args) -> int:
+    """Create a local CA key pair on disk without overwriting an existing one.
+
+    There is deliberately no --force flag: overwriting a live CA silently
+    orphans every device it has ever issued to.
+    """
+    common_name = args.common_name.strip()
+    if not common_name:
+        print("refusing: --common-name must not be empty", file=sys.stderr)
+        return 2
+    if args.valid_days <= 0:
+        print(
+            f"refusing: --valid-days must be a positive integer, got {args.valid_days}",
+            file=sys.stderr,
+        )
+        return 2
+
+    out_dir = pathlib.Path(args.out_dir)
+    if out_dir.exists() and not out_dir.is_dir():
+        print(f"refusing: {out_dir} exists and is not a directory", file=sys.stderr)
+        return 2
+
+    authority = Authority.create(common_name, valid_days=args.valid_days)
+    try:
+        key_path, cert_path = authority.write_pem_files(out_dir)
+    except FileExistsError as exc:
+        print(
+            f"{exc}. Replacing a live CA orphans every enrolled device.",
+            file=sys.stderr,
+        )
+        return 2
+    except OSError as exc:
+        print(f"refusing: could not write CA files in {out_dir}: {exc}", file=sys.stderr)
+        return 2
+
+    cert = authority.certificate_chain[0]
+    resolved_key = key_path.resolve()
+    resolved_cert = cert_path.resolve()
+    fingerprint = cert.fingerprint(hashes.SHA256()).hex()
+
+    print("Local CA created.")
+    print(f"  subject:  {cert.subject.rfc4514_string()}")
+    print(f"  serial:   {cert.serial_number}")
+    print(f"  expires:  {cert.not_valid_after_utc.isoformat()}")
+    print(f"  sha256:   {fingerprint}")
+    print(f"  key:      {resolved_key}")
+    print(f"  cert:     {resolved_cert}")
+    print()
+    print(f"MUSTER_CA_KEY={resolved_key}")
+    print(f"MUSTER_CA_CERT={resolved_cert}")
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="muster")
     parser.add_argument("--adb", default="adb", help="path to the adb binary")
@@ -478,6 +534,29 @@ def main(argv=None) -> int:
     )
     t.add_argument("--package", default="app.muster.agent")
     t.set_defaults(func=cmd_telephony)
+
+    ic = sub.add_parser(
+        "init-ca",
+        help="generate local CA key.pem and cert.pem files without AWS SSM",
+    )
+    ic.add_argument(
+        "--out-dir",
+        required=True,
+        type=pathlib.Path,
+        help="directory to write key.pem (0600) and cert.pem (0644) into",
+    )
+    ic.add_argument(
+        "--common-name",
+        default="muster local root",
+        help="Common Name for the CA certificate (default: 'muster local root')",
+    )
+    ic.add_argument(
+        "--valid-days",
+        type=int,
+        default=3650,
+        help="certificate validity period in days (default: 3650)",
+    )
+    ic.set_defaults(func=cmd_init_ca)
 
     # No arguments and no help of their own: whatever follows a retired name is
     # swallowed so the refusal is one line, not a usage error about an option
