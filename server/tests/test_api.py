@@ -29,7 +29,7 @@ from cryptography.x509.oid import NameOID
 from fastapi.testclient import TestClient
 from starlette.routing import Host
 
-from muster import console
+from muster import console, telemetry
 from muster import kith as kith_store
 from muster.api import State, create_app
 from muster.device_channel import _take_diagnostic_slot
@@ -78,6 +78,7 @@ def state(clock):
             clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
         ),
         sign_in=_ADMIN_PROVIDER.sign_in(),
+        telemetry=telemetry.Telemetry(record=True),
     )
 
 
@@ -304,6 +305,7 @@ def _proving_replica(clock, records, authority):
             ca_chain=authority.certificate_chain,
             store=records,
         ),
+        telemetry=telemetry.Telemetry(record=True),
     )
     return state, TestClient(create_app(state))
 
@@ -2554,6 +2556,7 @@ def _kith_state(records=None, clock_=None):
         ),
         sign_in=_ADMIN_PROVIDER.sign_in(),
         kith=kith_store.Kith(records, clock=at),
+        telemetry=telemetry.Telemetry(record=True),
     )
     return state, records
 
@@ -4514,24 +4517,28 @@ def test_an_unreachable_store_refuses_a_wipe_acknowledgement_rather_than_crashin
 
     client, key, identity, key_id = _wipe_pending_device(state, tmp_path)
 
-    # THE FIRST CALL MUST SUCCEED: `_proven_device` reads `state.kith.member`
-    # too, before `_acknowledge` ever gets a turn, and it
-    # already handles `Unreachable` correctly. A blanket raise would return
-    # 503 from THAT call and never exercise the buggy line at all - which
-    # this test's first draft did, and which passed for the wrong reason.
+    # `_proven_device` reads `state.kith.member` once and passes the result to
+    # `_acknowledge`, which then runs the synchronous conditional write
+    # `acknowledged_wipe` inside `refusing`. Count `member` calls to confirm
+    # there is no duplicate lookup, and make `acknowledged_wipe` unreachable so
+    # `_acknowledge`'s own `refusing` guard is exercised.
     real_member = state.kith.member
     calls = {"n": 0}
 
-    def second_call_is_unreachable(key_id_arg):
+    def count_member(key_id_arg):
         calls["n"] += 1
-        if calls["n"] == 1:
-            return real_member(key_id_arg)
-        raise kith_store.Unreachable("the kith store cannot be read")
+        return real_member(key_id_arg)
+
+    def unreachable_ack(_key_id_arg):
+        raise kith_store.Unreachable("the kith store cannot be written")
 
     import unittest.mock
 
-    with unittest.mock.patch.object(
-        state.kith, "member", side_effect=second_call_is_unreachable
+    with (
+        unittest.mock.patch.object(state.kith, "member", side_effect=count_member),
+        unittest.mock.patch.object(
+            state.kith, "acknowledged_wipe", side_effect=unreachable_ack
+        ),
     ):
         nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
         response = client.post("/v1/device/wipe", json={
@@ -4542,16 +4549,16 @@ def test_an_unreachable_store_refuses_a_wipe_acknowledgement_rather_than_crashin
             "certificate_pem": identity.certificate_pem.decode(),
         })
 
-    assert calls["n"] == 2, (
-        "expected exactly two state.kith.member calls (_proven_device, then "
-        f"_acknowledge); got {calls['n']} - this test is "
-        "not exercising the call site it claims to"
+    assert calls["n"] == 1, (
+        "expected exactly one state.kith.member call (_proven_device reused by "
+        f"_acknowledge); got {calls['n']}"
     )
     assert response.status_code == 503, (
         f"got {response.status_code} - an unreachable store during a wipe "
         "acknowledgement must be a clean 503, not whatever a NameError "
         f"produces (key_id={key_id})"
     )
+    assert response.headers["Cache-Control"] == "no-store"
 
 
 # ---- rebooting a device remotely (muster#58) -------------------------------

@@ -20,9 +20,9 @@ from muster import telemetry
 
 @pytest.fixture()
 def emitter():
-    """Disabled, which is the default everywhere except the pod. It still
-    records what it WOULD have sent, so behaviour is assertable with no agent."""
-    return telemetry.Telemetry()
+    """Disabled, which is the default everywhere except the pod. Tests opt into
+    bounded recording so behaviour is assertable with no agent."""
+    return telemetry.Telemetry(record=True)
 
 
 # ---- the two that carry the security ------------------------------------
@@ -223,7 +223,7 @@ def test_env_and_service_tags_ride_on_every_metric(monkeypatch):
     monkeypatch.setenv("DD_ENV", "prod")
     monkeypatch.setenv("DD_SERVICE", "muster")
     monkeypatch.delenv("DD_AGENT_HOST", raising=False)
-    built = telemetry.Telemetry.from_env()
+    built = telemetry.Telemetry.from_env(record=True)
     built.count("enroll.code.minted")
     assert built.sent == ["custom.muster.enroll.code.minted:1|c|#env:prod,service:muster"]
 
@@ -234,8 +234,110 @@ def test_no_agent_host_means_disabled_not_broken(monkeypatch):
     monkeypatch.delenv("DD_AGENT_HOST", raising=False)
     built = telemetry.Telemetry.from_env()
     assert built.enabled is False
-    built.count("enroll.code.minted")           # records, sends nothing
-    assert built.sent
+    built.count("enroll.code.minted")           # non-fatal no-op, retains nothing
+    assert built.sent == []
+
+
+def test_from_env_does_not_record_in_memory_when_agent_host_is_set(monkeypatch):
+    """Production emitters deliver UDP datagrams without retaining history."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(1.0)
+    _, udp_port = sock.getsockname()
+    monkeypatch.setenv("DD_AGENT_HOST", "127.0.0.1")
+    monkeypatch.setenv("DD_ENV", "prod")
+    monkeypatch.setenv("DD_SERVICE", "muster")
+    built = telemetry.Telemetry.from_env()
+    built.port = udp_port
+    try:
+        assert built.enabled is True
+        built.count("enroll.code.minted")
+        assert built.sent == []
+        datagram, _ = sock.recvfrom(4096)
+        assert datagram == b"custom.muster.enroll.code.minted:1|c|#env:prod,service:muster"
+    finally:
+        built.close()
+        sock.close()
+
+
+def test_opt_in_recording_is_bounded():
+    """Opt-in test recording keeps only the most recent `max_recorded` lines."""
+    bounded = telemetry.Telemetry(record=True, max_recorded=4)
+    for i in range(10):
+        bounded.count(f"metric.{i}")
+    assert bounded.sent == [
+        "custom.muster.metric.6:1|c",
+        "custom.muster.metric.7:1|c",
+        "custom.muster.metric.8:1|c",
+        "custom.muster.metric.9:1|c",
+    ]
+
+
+@pytest.mark.parametrize("bad_limit", [0, -1, True])
+def test_opt_in_recording_rejects_non_positive_limit(bad_limit):
+    with pytest.raises(ValueError, match="max_recorded"):
+        telemetry.Telemetry(record=True, max_recorded=bad_limit)
+
+
+def test_unauthenticated_verify_flood_does_not_grow_telemetry_history():
+    """Sustained unauthenticated requests must not retain emitted metrics."""
+    import datetime as dt
+    from fastapi.testclient import TestClient
+
+    from muster.api import State, create_app
+    from muster.ca import Authority
+    from muster.enroll import Enrollment
+    from muster.proof import Proofs
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.setblocking(False)
+    _, udp_port = sock.getsockname()
+
+    def drain_udp() -> int:
+        received = 0
+        while True:
+            try:
+                sock.recvfrom(4096)
+                received += 1
+            except BlockingIOError:
+                return received
+
+    clock = lambda: 1000.0  # noqa: E731
+    authority = Authority.create(
+        "muster test CA",
+        clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
+    )
+    emitter = telemetry.Telemetry(
+        host="127.0.0.1",
+        port=udp_port,
+        extra_tags=["env:prod", "service:muster"],
+    )
+    state = State(
+        enrollment=Enrollment(clock=clock),
+        authority=authority,
+        proofs=Proofs(
+            clock=clock,
+            ca_certificate=authority.certificate_chain[0],
+            ca_chain=authority.certificate_chain,
+        ),
+        telemetry=emitter,
+    )
+    client = TestClient(create_app(state))
+    payload = {"nonce": "marker", "signature_b64": "", "certificate_pem": ""}
+
+    udp_received = 0
+    try:
+        for _ in range(2):
+            for _ in range(2500):
+                response = client.post("/v1/auth/verify", json=payload)
+                assert response.status_code == 400
+            udp_received += drain_udp()
+            assert len(state.telemetry.sent) == 0
+        assert udp_received > 0
+    finally:
+        emitter.close()
+        sock.close()
 
 
 def test_the_prefix_is_custom_muster(emitter):

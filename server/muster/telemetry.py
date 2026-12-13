@@ -15,7 +15,8 @@ are not secret, and they are the only way to follow one device through a log.
 stops issuing certificates because a metrics socket went away has traded a
 working estate for a graph. Every send is wrapped, DogStatsD is UDP (fire and
 forget, no connect, no retry), and with no DD_AGENT_HOST this whole module is a
-no-op that still lets the tests assert what WOULD have been sent.
+no-op in production, with opt-in bounded recording so tests can assert what
+WOULD have been sent.
 
 WHY STDLIB UDP AND NOT THE datadog PACKAGE. The image installs fastapi and
 cryptography and nothing else it does not need; a dependency added to the
@@ -40,11 +41,13 @@ import re
 import socket
 import sys
 import time
+from collections import deque
 from contextlib import contextmanager
 
 # custom.muster, matching custom.zippie. The `custom.` prefix is what separates
 # metrics this estate emits from ones an integration invented.
 PREFIX = "custom.muster"
+DEFAULT_MAX_RECORDED = 1024
 
 log = logging.getLogger("muster")
 
@@ -140,26 +143,54 @@ class Telemetry:
         host: str = "",
         port: int = 8125,
         extra_tags: list[str] | None = None,
+        *,
+        record: bool = False,
+        max_recorded: int = DEFAULT_MAX_RECORDED,
     ) -> None:
         self.host = host
         self.port = port
         self.extra_tags = list(extra_tags or [])
         self._sock: socket.socket | None = None
-        self.sent: list[str] = []          # what WOULD go out; the test seam
-        self._record_only = not host
+        self._enabled = bool(host)
+        if record:
+            if (
+                isinstance(max_recorded, bool)
+                or not isinstance(max_recorded, int)
+                or max_recorded < 1
+            ):
+                raise ValueError("max_recorded must be a positive integer")
+            self._sent: deque[str] | None = deque(maxlen=max_recorded)
+        else:
+            self._sent = None
 
     @classmethod
-    def from_env(cls) -> "Telemetry":
+    def from_env(
+        cls,
+        *,
+        record: bool = False,
+        max_recorded: int = DEFAULT_MAX_RECORDED,
+    ) -> "Telemetry":
         tags = []
         if env := os.environ.get("DD_ENV"):
             tags.append(f"env:{env}")
         if service := os.environ.get("DD_SERVICE"):
             tags.append(f"service:{service}")
-        return cls(host=os.environ.get("DD_AGENT_HOST", ""), extra_tags=tags)
+        return cls(
+            host=os.environ.get("DD_AGENT_HOST", ""),
+            extra_tags=tags,
+            record=record,
+            max_recorded=max_recorded,
+        )
 
     @property
     def enabled(self) -> bool:
-        return not self._record_only
+        return self._enabled
+
+    @property
+    def sent(self) -> list[str]:
+        if self._sent is None:
+            return []
+        return list(self._sent)
 
     def count(self, name: str, value: int = 1, tags: list[str] | None = None) -> None:
         self._send(f"{PREFIX}.{name}:{value}|c", tags)
@@ -192,13 +223,14 @@ class Telemetry:
             self.timing(name, (time.monotonic() - started) * 1000.0, tags)
 
     def _send(self, line: str, tags: list[str] | None) -> None:
+        if self._sent is None and not self._enabled:
+            return
         all_tags = self.extra_tags + list(tags or [])
         if all_tags:
             line = f"{line}|#{','.join(all_tags)}"
-        # Recorded whether or not it is sent, so a test can assert the metric a
-        # code path emits without needing a socket or an agent.
-        self.sent.append(line)
-        if self._record_only:
+        if self._sent is not None:
+            self._sent.append(line)
+        if not self._enabled:
             return
         try:
             if self._sock is None:

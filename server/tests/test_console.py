@@ -18,7 +18,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from muster import console
+from muster import console, telemetry
 from muster.administrator import Provider
 from muster.api import State, create_app
 from muster.ca import Authority
@@ -46,6 +46,7 @@ def build_state(provider, **overrides) -> State:
         # and one test below asserts it is on by default.
         "cookie_secure": False,
         "base_url": "https://muster.example.test",
+        "telemetry": telemetry.Telemetry(record=True),
     }
     settings.update(overrides)
     return State(**settings)
@@ -849,6 +850,69 @@ def test_the_console_shows_out_of_date_when_patch_level_trails_fleet_newest():
     assert "fleetNewestPatch" in html
     assert "out of date" in html.lower()
     assert "patch < newest" in html or "patch < newestPatch" in html
+
+
+# ---- accessible names for dialogs, inputs, and row actions ----------------
+
+
+def test_every_console_dialog_has_an_accessible_name_and_description():
+    """Each <dialog> exposes a non-empty name and description to assistive technology."""
+    html = _console_html()
+    assert (
+        '<dialog id="confirm" aria-labelledby="confirm-question" '
+        'aria-describedby="confirm-lede">'
+    ) in html
+    assert (
+        '<dialog id="device-action" aria-labelledby="device-action-question" '
+        'aria-describedby="device-action-lede">'
+    ) in html
+    assert (
+        '<dialog id="stage" aria-label="Full-screen provisioning QR code" '
+        'aria-describedby="stage-checksum">'
+    ) in html
+    for element_id in (
+        "confirm-question",
+        "confirm-lede",
+        "device-action-question",
+        "device-action-lede",
+        "stage-checksum",
+    ):
+        assert f'id="{element_id}"' in html
+
+
+def test_device_action_input_has_a_visible_label_toggled_with_the_field():
+    """The rename input carries an explicit <label for=...> toggled alongside the field."""
+    html = _console_html()
+    label_tag = (
+        '<label class="field breath" id="device-action-input-label" '
+        'for="device-action-input" hidden>Console name</label>'
+    )
+    input_id = 'id="device-action-input"'
+    assert label_tag in html
+    assert html.index(label_tag) < html.index(input_id)
+    assert "inputLabel: 'Console name'" in html
+    assert "const inputLabel = $('device-action-input-label');" in html
+    assert "inputLabel.hidden = !hasInput;" in html
+    assert "input.hidden = !hasInput;" in html
+    assert "inputLabel.textContent = words.inputLabel || '';" in html
+
+
+def test_row_action_buttons_use_device_scoped_accessible_names():
+    """Repeated row buttons keep concise visible labels while exposing device-scoped aria-labels."""
+    html = _console_html()
+    assert "function actionButton(label, targetName, className, onClick)" in html
+    assert "button.textContent = label;" in html
+    assert (
+        "button.setAttribute('aria-label', targetName ? label + ' ' + targetName : label);"
+        in html
+    )
+    assert "actionButton(\n        'Vouch...', request.device_name, 'action'" in html
+    assert "actionButton('Rename', name, 'action'" in html
+    assert "actionButton('Arm short renewal', name, 'action'" in html
+    verb_fn = html.split("function verbButton(", 1)[1].split("function deviceStatus(", 1)[0]
+    assert verb_fn.count("actionButton(") == 2
+    assert "button.disabled = true;" in verb_fn
+    assert "button.title = idleTitle;" in verb_fn
 
 
 # ---- cross-origin requests (muster#227) -----------------------------------

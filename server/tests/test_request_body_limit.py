@@ -26,7 +26,7 @@ from cryptography.x509 import ocsp
 from cryptography.x509.oid import NameOID
 from fastapi.testclient import TestClient
 
-from muster import assets, console
+from muster import assets, console, telemetry
 from muster.api import State, create_app
 from muster.ca import Authority
 from muster.enroll import Enrollment
@@ -49,6 +49,7 @@ def _state() -> State:
             clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
         ),
         sign_in=_PROVIDER.sign_in(),
+        telemetry=telemetry.Telemetry(record=True),
     )
 
 

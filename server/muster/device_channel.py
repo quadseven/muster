@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+from dataclasses import dataclass
 import datetime as dt
 import time
 from typing import TYPE_CHECKING, Annotated, Callable
@@ -350,6 +351,14 @@ def _record_presented(state: State, proven: str, certificate_pem: bytes) -> None
     state.telemetry.count("proof.unrecorded")
 
 
+@dataclass(frozen=True)
+class _ProvenDevice:
+    """An authenticated device: its stable key_id and the kith member read during proof."""
+
+    key_id: str
+    member: kith_store.Member | None
+
+
 def _proven_device(
     state: State,
     nonce: str,
@@ -359,17 +368,19 @@ def _proven_device(
     expired_detail: str | None = None,
     *,
     allow_wipe_pending: bool = False,
-) -> str:
+) -> _ProvenDevice:
     """Which device sent this, or an HTTPException saying why it is nobody.
 
     THE ONE PLACE A DEVICE IS AUTHENTICATED, and it stays the one place. Every
     route a device will ever reach with something to say - configuration down
     (muster#46), diagnostics up (muster#27), inventory up (muster#42) - calls
-    this and gets back a key_id. A second scheme invented for the second of
-    those would be a second chance to get it wrong, and the one that got it
-    wrong would be the one nobody tested against a handset.
+    this and gets back a `_ProvenDevice` carrying `key_id` and the `member`
+    read during the revocation check so routes do not repeat that lookup. A
+    second scheme invented for the second of those would be a second chance to
+    get it wrong, and the one that got it wrong would be the one nobody tested
+    against a handset.
 
-    Returns the key_id, which is the device's identity across renewals
+    Identifies the device by `key_id`, which is its identity across renewals
     (enroll.key_id) and therefore the right thing to key policy and reports on.
     A certificate serial changes every ninety days; the key does not.
     """
@@ -507,7 +518,7 @@ def _proven_device(
     # looking alive; and deferred like every other write, so a store outage
     # cannot turn a good proof into a 500.
     state.kith.seen(proven, _plausible_interval(check_in_interval_s))
-    return proven
+    return _ProvenDevice(key_id=proven, member=member)
 
 
 # A DAY AT MOST, A MINUTE AT LEAST. Anything outside is a bug or a lie, and the
@@ -601,7 +612,7 @@ _ACKNOWLEDGED = {
 }
 
 
-def _acknowledge(state: State, proven: str, verb: str) -> None:
+def _acknowledge(state: State, device: _ProvenDevice, verb: str) -> None:
     """A device's acknowledgement of a waiting instruction, or the refusal `standing` gives.
 
     ONE FUNCTION FOR BOTH INSTRUCTIONS (muster#217). The wipe and reboot
@@ -619,19 +630,9 @@ def _acknowledge(state: State, proven: str, verb: str) -> None:
     route's, rather than through `_register_kith_routes`'s `_unreachable`
     closure, which is not in scope here (muster#59).
     """
+    proven = device.key_id
+    member = device.member
     noun, counter, event = _ACKNOWLEDGED[verb]
-    with refusing(
-        state,
-        kith_store.Unreachable,
-        detail=lambda exc: (
-            f"{exc}. The device is unaffected: nothing has acted on the {noun} "
-            "instruction, whichever state it turns out to be in."
-        ),
-        counter="kith.read.refused",
-        event=f"muster cannot say whether a device was asked to {noun}",
-        key_id=proven,
-    ):
-        member = state.kith.member(proven)
 
     # A device with no row was never asked, which is the empty standing.
     now = (
@@ -641,14 +642,26 @@ def _acknowledge(state: State, proven: str, verb: str) -> None:
     answer = standing.permits(now, verb)
     if isinstance(answer, standing.Refusal):
         raise HTTPException(status_code=answer.status, detail=answer.detail)
-    # THE TRANSITION IS THE AUTHORITY, not the read above. The store applies
-    # it in one conditional write, so an administrator calling the instruction
-    # off after that read leaves nothing to acknowledge.
+    # THE TRANSITION IS THE AUTHORITY, not the read during proof. The store
+    # applies it in one conditional write, so an administrator calling the
+    # instruction off after that read leaves nothing to acknowledge.
     write = {
         standing.ACK_WIPE: state.kith.acknowledged_wipe,
         standing.ACK_REBOOT: state.kith.acknowledged_reboot,
     }[verb]
-    if not write(proven):
+    with refusing(
+        state,
+        kith_store.Unreachable,
+        detail=lambda exc: (
+            f"{exc}. The device is unaffected: nothing has acted on the {noun} "
+            "instruction, whichever state it turns out to be in."
+        ),
+        counter="kith.read.refused",
+        event=f"muster cannot record that a device acknowledged {noun}",
+        key_id=proven,
+    ):
+        acknowledged = write(proven)
+    if not acknowledged:
         refusal = standing.permits(standing.Standing(), verb)
         raise HTTPException(status_code=refusal.status, detail=refusal.detail)
 
@@ -718,7 +731,7 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         # the same URL. Nothing is supposed to cache a POST, which is exactly
         # the sort of thing that holds until an intermediary decides otherwise.
         # `UncachedRoute` sets the header, on this answer and every refusal.
-        proven = _proven_device(
+        device = _proven_device(
             state,
             nonce,
             signature_b64,
@@ -726,45 +739,15 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
             check_in_interval_s,
             allow_wipe_pending=True,
         )
-        # WHAT THIS DEVICE IS FOR, read from the kith and NEVER sent by the
-        # device (muster#70). A role selects which policy scope is served -
-        # including `app-config`, which carries write tokens - so a device that
-        # could name its own role could ask for another role's credentials.
-        #
-        # A STORE THAT IS DOWN IS A 503, NOT A SMALLER ANSWER. This block used
-        # to say the opposite - that `member` answers None when the kith cannot
-        # be read, so the route could fall back to the kith scope and keep a
-        # device configured through a database outage. Both halves were wrong.
-        #
-        # `member` does NOT answer None. `kith.py`'s reads are filed under
-        # "reads: raise, never lie" and `_read` raises `Unreachable` on an
-        # unreadable store, so the fallback was unreachable code and an outage
-        # escaped an endpoint catching only `policy.Unreadable`/`NoSource` -
-        # an unhandled 500, and one that skipped `kith.read.refused` so the
-        # outage went missing from the metric an operator would look at.
-        #
-        # And the fallback would have been wrong even if it had run. Role
-        # selects the policy scope, so losing the role serves the SHARED scope
-        # instead of the device's - a strictly smaller set of files. Read this
-        # route's own docstring: the agent removes a file that a successful
-        # fetch did not mention, so a smaller answer is an authoritative
-        # instruction to WITHDRAW. "Keeps a device configured" would in fact
-        # have stripped exactly the role-scoped files it meant to protect, by
-        # the same argument that already makes an unreadable policy a 503.
-        with refusing(
-            state,
-            kith_store.Unreachable,
-            detail=lambda exc: (
-                f"{exc}. The device keeps the configuration it already has: "
-                "muster refuses to answer rather than answering with a scope it "
-                "cannot confirm."
-            ),
-            counter="kith.read.refused",
-            event="muster cannot say what role a device has",
-            key_id=proven,
-        ):
-            member = state.kith.member(proven)
-        role =member.device.role if member is not None else ""
+        proven = device.key_id
+        member = device.member
+        # WHAT THIS DEVICE IS FOR, read from the kith during `_proven_device`
+        # and NEVER sent by the device (muster#70). A role selects which policy
+        # scope is served - including `app-config`, which carries write tokens -
+        # so a device that could name its own role could ask for another role's
+        # credentials. `_proven_device` already refused an unreachable store
+        # with 503, so this route never falls back to a smaller shared scope.
+        role = member.device.role if member is not None else ""
         # WIPE-PENDING IS THE STATE THAT STILL GETS SERVED HERE. `_proven_device`
         # refuses wipe-pending devices by default, and this route opts in so
         # the wipe instruction can arrive BEFORE the device acknowledges it and
@@ -830,7 +813,7 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         diagnostics: list[str] = Body(..., embed=True, max_length=DIAGNOSTIC_MAX_LINES),
     ):
         """Accept a small device report after proving its enrolled identity."""
-        proven = _proven_device(state, nonce, signature_b64, certificate_pem)
+        proven = _proven_device(state, nonce, signature_b64, certificate_pem).key_id
         byte_count = sum(len(line.encode("utf-8")) for line in diagnostics)
         if any(len(line) > telemetry.DIAGNOSTIC_LINE_CHARS for line in diagnostics):
             raise HTTPException(status_code=413, detail="diagnostic line is too large")
@@ -880,7 +863,7 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         does not act on it: a report cannot change policy, and a device that
         lies about a version only misleads the reader of its own row.
         """
-        proven = _proven_device(state, nonce, signature_b64, certificate_pem)
+        proven = _proven_device(state, nonce, signature_b64, certificate_pem).key_id
         if not _take_diagnostic_slot(state, proven, state.report_last_sent):
             state.telemetry.count("device.report.refused", tags=["reason:rate-limit"])
             raise HTTPException(
@@ -943,11 +926,11 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         on every route. A device that wiped without this transition would be
         able to renew back into the kith as soon as it rebooted.
         """
-        proven = _proven_device(
+        device = _proven_device(
             state, nonce, signature_b64, certificate_pem, allow_wipe_pending=True
         )
-        _acknowledge(state, proven, standing.ACK_WIPE)
-        return {"key_id": proven, "revoked": True}
+        _acknowledge(state, device, standing.ACK_WIPE)
+        return {"key_id": device.key_id, "revoked": True}
 
     @_post(app, "/v1/device/reboot")
     def device_reboot(
@@ -964,9 +947,9 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         to transition into the way wipe moves into `revoked_at`, because a
         rebooted device is expected back, not gone.
         """
-        proven = _proven_device(state, nonce, signature_b64, certificate_pem)
-        _acknowledge(state, proven, standing.ACK_REBOOT)
-        return {"key_id": proven, "reboot_acknowledged": True}
+        device = _proven_device(state, nonce, signature_b64, certificate_pem)
+        _acknowledge(state, device, standing.ACK_REBOOT)
+        return {"key_id": device.key_id, "reboot_acknowledged": True}
 
     @_post(app, "/v1/device/renew", status_code=201, include_in_schema=False)
     @_post(app, "/v1/enroll/renew", status_code=201)
@@ -1036,25 +1019,28 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         from cryptography import x509
         from cryptography.x509.oid import NameOID
 
-        proven = _proven_device(
+        device = _proven_device(
             state,
             nonce,
             signature_b64,
             certificate_pem,
             expired_detail="certificate expired; enroll again with a pairing code",
         )
+        proven = device.key_id
+        member = device.member
 
         # A certificate signed by this CA proves its key, but renewal belongs
-        # only to a device already recorded in the kith. `_proven_device` has
-        # just written the row if it was missing (muster#166), so a device with
-        # none here is one whose record the store has not taken yet.
-        with refusing(
-            state,
-            kith_store.Unreachable,
-            detail="the kith store is unreachable, so this device cannot be "
-                   "confirmed as enrolled. Retry.",
-        ):
-            member = state.kith.member(proven)
+        # only to a device already recorded in the kith. When `_proven_device`
+        # saw no row it queued `_record_presented` (muster#166), so only when
+        # `member is None` does this route re-read to drain that backlog.
+        if member is None:
+            with refusing(
+                state,
+                kith_store.Unreachable,
+                detail="the kith store is unreachable, so this device cannot be "
+                       "confirmed as enrolled. Retry.",
+            ):
+                member = state.kith.member(proven)
         if member is None:
             raise HTTPException(
                 status_code=403,
@@ -1454,7 +1440,7 @@ def _register_asset_route(app: FastAPI, state: State) -> None:
         # nobody is holding; a cached 200 is the stale-APK failure again, and
         # this endpoint serves a file with an extension, which is exactly what
         # Cloudflare caches on. `UncachedRoute` sets the header on all of them.
-        proven = _proven_device(state, nonce, signature_b64, certificate_pem)
+        proven = _proven_device(state, nonce, signature_b64, certificate_pem).key_id
         # 503 AND NOT 404 for no source, and the difference is where somebody
         # goes to look. "The operator has not uploaded it" is a policy edit;
         # "the secret did not mount" is a deployment. An optional secret volume
