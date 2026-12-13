@@ -129,7 +129,9 @@ def test_a_caller_with_no_proof_is_refused_by_the_proof_and_not_by_the_schema(
     })
 
     assert response.status_code == 400, response.text
-    assert response.json()["detail"] == "no-such-nonce"
+    detail = response.json()["detail"]
+    assert detail != "no-such-nonce"
+    assert "new challenge" in detail
     assert response.headers["Cache-Control"] == "no-store"
 
 

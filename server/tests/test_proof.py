@@ -201,7 +201,7 @@ def test_garbage_where_a_certificate_should_be(proofs, ca):
     challenge = proofs.challenge()
     assert proofs.verify(
         challenge.nonce, _sign(key, challenge.nonce), b"not a certificate"
-    ) is Verdict.CERT_NOT_OURS
+    ) is Verdict.CERT_UNREADABLE
 
 
 def test_sweep_drops_expired_challenges_only(proofs):
@@ -225,6 +225,7 @@ def test_every_verdict_is_one_verify_can_return():
         "nonce-expired",
         "bad-signature",
         "cert-expired",
+        "cert-unreadable",
         "cert-not-ours",
     }
 

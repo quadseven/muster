@@ -353,7 +353,9 @@ def test_a_challenge_issued_by_one_instance_is_answered_on_another(clock):
     for client in (client_a, client_b):
         replayed = client.post("/v1/auth/verify", json=_signed_answer(key, certificate_pem, nonce))
         assert replayed.status_code == 400
-        assert replayed.json()["detail"] == "no-such-nonce"
+        detail = replayed.json()["detail"]
+        assert detail != "no-such-nonce"
+        assert "new challenge" in detail
 
 
 def test_an_expired_challenge_is_swept_once_across_instances(clock):
@@ -453,7 +455,9 @@ def test_a_nonce_that_could_not_have_been_issued_is_not_an_outage(clock):
             "/v1/auth/verify", json=_signed_answer(key, certificate_pem, impossible)
         )
         assert answered.status_code == 400, (impossible, answered.text)
-        assert answered.json()["detail"] == "no-such-nonce"
+        detail = answered.json()["detail"]
+        assert detail != "no-such-nonce"
+        assert "new challenge" in detail
         assert answered.headers["cache-control"] == "no-store"
     assert records.asked == [], "the store was asked about a nonce nobody issued"
     assert not any(
@@ -4012,7 +4016,9 @@ def test_a_request_id_that_could_not_have_been_minted_is_not_asked_after(state):
     for impossible in ("%00", "a%00b", "%2e%2e", "with%20space", "x" * 65):
         response = client.get(f"/v1/enroll/requests/{impossible}/identity")
         assert response.status_code == 404, impossible
-        assert response.json() == {"detail": "no such request"}
+        detail = response.json()["detail"]
+        assert detail != "no such request"
+        assert "new enrollment" in detail
 
 
 def test_an_administrator_uploads_an_asset_for_a_device(state, tmp_path):
@@ -6362,7 +6368,7 @@ def test_a_lapsed_device_is_told_to_enroll_again(state, monkeypatch):
 def test_other_proof_routes_keep_the_unchanged_expiry_refusal(
     state, monkeypatch
 ):
-    """Only renewal words expiry as "enroll again"; the shared proof keeps cert-expired."""
+    """Only renewal overrides expiry detail; other proof routes use the default actionable message."""
     from fastapi import HTTPException
 
     from muster.device_channel import _proven_device
@@ -6374,7 +6380,7 @@ def test_other_proof_routes_keep_the_unchanged_expiry_refusal(
         _proven_device(state, "nonce", "c2ln", "certificate")
 
     assert refused.value.status_code == 409
-    assert refused.value.detail == "cert-expired"
+    assert refused.value.detail == "device certificate has expired; renew or re-enroll this device"
 
 
 def test_a_key_missing_from_the_kith_cannot_renew(state, monkeypatch):

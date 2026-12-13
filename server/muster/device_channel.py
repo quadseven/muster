@@ -43,7 +43,7 @@ from muster import kith as kith_store
 from muster import policy, short_renewal, standing, telemetry
 from muster.ca import BACKDATE, Identity, Untrusted
 from muster.enroll import fingerprint, key_id
-from muster.proof import ChallengesUnreachable, Verdict
+from muster.proof import ChallengesUnreachable, ProofConfigurationError, Verdict
 from muster.validation import validation_refusal
 
 if TYPE_CHECKING:
@@ -265,20 +265,50 @@ _PROOF_STATUS = {
     Verdict.NONCE_EXPIRED: 408,
     Verdict.BAD_SIGNATURE: 401,
     Verdict.CERT_EXPIRED: 409,
+    Verdict.CERT_UNREADABLE: 400,
     Verdict.CERT_NOT_OURS: 401,
 }
 
+_PROOF_DETAIL = {
+    Verdict.NO_SUCH_NONCE: (
+        "challenge nonce was not recognized or was already used; "
+        "request a new challenge and retry"
+    ),
+    Verdict.NONCE_EXPIRED: (
+        "challenge nonce has expired; request a new challenge and retry"
+    ),
+    Verdict.BAD_SIGNATURE: (
+        "nonce signature did not verify against the certificate's public key; "
+        "sign the issued nonce with the enrolled key and retry"
+    ),
+    Verdict.CERT_EXPIRED: (
+        "device certificate has expired; renew or re-enroll this device"
+    ),
+    Verdict.CERT_UNREADABLE: (
+        "certificate could not be parsed as PEM; "
+        "send a valid PEM-encoded X.509 certificate and retry"
+    ),
+    Verdict.CERT_NOT_OURS: (
+        "certificate was not issued by this muster CA; "
+        "enroll this device with a pairing code"
+    ),
+}
+
+_PROOFS_NOT_CONFIGURED = (
+    "device proof verification is not configured on this server; "
+    "configure the CA and proofs before retrying"
+)
+
 
 def _refusal_detail(verdict: Verdict, expired_detail: str | None) -> str:
-    """The refusal text: the verdict's own value, unless a route words expiry itself.
+    """Plain-language refusal detail for a failing proof verdict.
 
-    Only a route whose caller can act on expiry (renewal: enroll again) passes
-    `expired_detail`. Every other device route keeps `cert-expired`, which
-    clients already match on.
+    Routes with a more specific expiry instruction (such as renewal, which
+    cannot renew an already-expired certificate) may pass `expired_detail`.
     """
     if verdict is Verdict.CERT_EXPIRED and expired_detail is not None:
         return expired_detail
-    return verdict.value
+    return _PROOF_DETAIL[verdict]
 
 
 def _holds_certificate(
@@ -392,7 +422,7 @@ def _proven_device(
     uncached = {"Cache-Control": "no-store"}
     if state.proofs is None:
         raise HTTPException(
-            status_code=503, detail="proofs are not configured", headers=uncached
+            status_code=503, detail=_PROOFS_NOT_CONFIGURED, headers=uncached
         )
     try:
         signature = base64.b64decode(signature_b64, validate=True)
@@ -414,18 +444,33 @@ def _proven_device(
         certificate = certificate_pem.encode()
     except UnicodeEncodeError as exc:
         raise HTTPException(
-            status_code=400, detail="certificate is not UTF-8 text", headers=uncached
+            status_code=400,
+            detail=(
+                "certificate is not valid UTF-8 text; "
+                "send a UTF-8 PEM-encoded X.509 certificate and retry"
+            ),
+            headers=uncached,
         ) from exc
 
     # 503 WHEN THE CHALLENGE STORE CANNOT ANSWER (muster#274), not a verdict.
     # The nonce may be perfectly good and waiting in a store this replica
     # cannot reach; a 400 would blame the device for the server's outage.
-    with refusing(
-        state,
-        ChallengesUnreachable,
-        detail="the challenge store is unreachable, so this proof cannot be "
-               "checked. Retry with a new challenge.",
-        counter="proof.store.unreachable",
+    with (
+        refusing(
+            state,
+            ChallengesUnreachable,
+            detail="the challenge store is unreachable, so this proof cannot be "
+                   "checked. Retry with a new challenge.",
+            counter="proof.store.unreachable",
+        ),
+        refusing(
+            state,
+            ProofConfigurationError,
+            detail="the server CA chain configuration is invalid, so this proof "
+                   "cannot be verified; check the server CA configuration and retry",
+            counter="proof.ca_chain.invalid",
+            event="proof refused due to invalid CA chain configuration",
+        ),
     ):
         verdict = state.proofs.verify(nonce, signature, certificate)
     if verdict is not Verdict.OK:
@@ -560,7 +605,7 @@ def _register_proof_routes(app: FastAPI, state: State) -> None:
         issued a certificate for.
         """
         if state.proofs is None:
-            raise HTTPException(status_code=503, detail="proofs are not configured")
+            raise HTTPException(status_code=503, detail=_PROOFS_NOT_CONFIGURED)
         # SWEPT HERE, BECAUSE THERE IS NOWHERE ELSE. `Proofs.sweep` existed with
         # tests and no caller: an unanswered challenge stayed in memory forever,
         # so anyone who could reach this open endpoint could grow the process
@@ -1056,7 +1101,13 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         # comment gives: the emptiness of this field must never be answerable
         # without an identity.
         if not csr_pem:
-            raise HTTPException(status_code=400, detail="no CSR in this request")
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "no CSR was provided in this renewal request; "
+                    "include a PEM-encoded PKCS 10 CSR and retry"
+                ),
+            )
         # The key is read inside the try: the parse is lazy, and a key type the
         # library does not know only raises when it is read (muster#294).
         try:

@@ -264,6 +264,28 @@ class Outcome(str, Enum):
     FINGERPRINT_MISMATCH = "fingerprint-mismatch"
 
 
+_REFUSAL_DETAIL: dict[Outcome, str] = {
+    Outcome.NO_SUCH_CODE: (
+        "pairing code was not recognized; check the code or mint a new one in the console"
+    ),
+    Outcome.CODE_EXPIRED: (
+        "pairing code has expired; mint a new code in the console and try again"
+    ),
+    Outcome.CODE_USED: (
+        "pairing code has already been used; mint a new code in the console to enroll another device"
+    ),
+    Outcome.TOO_MANY_ATTEMPTS: (
+        "pairing code was locked after too many failed attempts; mint a new code in the console"
+    ),
+    Outcome.NOT_PENDING: (
+        "enrollment request is no longer pending; refresh the queue in the console"
+    ),
+    Outcome.FINGERPRINT_MISMATCH: (
+        "the fingerprint on the device does not match this request; verify the code on the device before vouching"
+    ),
+}
+
+
 class Refused(Exception):
     """A step said no. Carries the Outcome so callers can map it to a status.
 
@@ -282,7 +304,7 @@ class Refused(Exception):
     def __init__(
         self, outcome: Outcome, detail: str = "", shape: "Shape | None" = None
     ) -> None:
-        super().__init__(detail or outcome.value)
+        super().__init__(detail or _REFUSAL_DETAIL.get(outcome, outcome.value))
         self.outcome = outcome
         self.shape = shape
 
