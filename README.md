@@ -55,14 +55,16 @@ each with the failure behind it: [DECISIONS.md](DECISIONS.md).
 
 For a complete local walkthrough (generating a local CA, configuring `.env`,
 signing in, and enrolling a device), see
-[docs/quickstart.md](docs/quickstart.md). When running on plain HTTP
+[docs/quickstart.md](docs/quickstart.md). When running locally on plain HTTP
 (`http://127.0.0.1:8000`) without TLS termination, set
-`MUSTER_COOKIE_SECURE=false` so browser sign-in cookies work.
+`MUSTER_COOKIE_SECURE=false` in `.env` so browser sign-in cookies work (leave
+it `true` behind HTTPS in production).
 
-From `server/`, with the settings below set:
+From `server/`, with `.env` configured (or the settings below exported in the
+environment):
 
 ```sh
-uv run --python 3.12 uvicorn --factory muster.api:app_from_env --port 8000
+uv run --env-file ../.env --python 3.12 uvicorn --factory muster.api:app_from_env --port 8000
 ```
 
 It refuses to start and names what is missing.
@@ -97,6 +99,18 @@ Optional settings are in [docs/what-is-deployed.md](docs/what-is-deployed.md)
 and [`.env.example`](.env.example). Without `MUSTER_DATABASE_URL` the kith is
 held in memory. Not shipped: an OIDC provider, a CA key pair, a public
 hostname, and an agent signing key.
+
+For a standalone local CA without AWS SSM, generate `key.pem` and `cert.pem`
+from `server/`:
+
+```sh
+uv run --python 3.12 python -m muster.cli init-ca --out-dir ./ca
+```
+
+For production deployments, store the CA in AWS SSM with
+[`server/tools/bootstrap_ca.py`](server/tools/bootstrap_ca.py) or sign an
+intermediate under an offline root following
+[docs/offline-root-ceremony.md](docs/offline-root-ceremony.md).
 
 ## Status
 

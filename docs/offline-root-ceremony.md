@@ -4,6 +4,10 @@ This is a human procedure. It is documentation only; the root key must never
 be copied to a server, CI runner, repository, or chat. Do not run it until the
 operator has scheduled the cutover and measured the active device count.
 
+> Standalone self-hosters who do not run an offline root can generate a local
+> CA directly from `server/` with:
+> `uv run --python 3.12 python -m muster.cli init-ca --out-dir ./ca`
+
 ## Before signing
 
 1. Confirm that the offline household root is the approved trust anchor and

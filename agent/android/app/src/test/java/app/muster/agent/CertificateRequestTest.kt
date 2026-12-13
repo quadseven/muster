@@ -2,6 +2,7 @@ package app.muster.agent
 
 import java.io.File
 import java.security.KeyPairGenerator
+import java.security.MessageDigest
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import org.bouncycastle.jce.provider.BouncyCastleProvider
@@ -92,6 +93,22 @@ class CertificateRequestTest {
         val pem = CertificateRequest.toPem(CertificateRequest.build("x", keys.public, keys.private))
         assertTrue(pem.startsWith("-----BEGIN CERTIFICATE REQUEST-----"))
         assertTrue(pem.trimEnd().endsWith("-----END CERTIFICATE REQUEST-----"))
+    }
+
+    @Test
+    fun fingerprintHashesSpkiDerAndFormatsAsFourUppercaseHexGroups() {
+        val keys = p256()
+        val digest = MessageDigest.getInstance("SHA-256").digest(keys.public.encoded)
+        val expected = (0 until 8 step 2).joinToString(" ") { i ->
+            "%02X%02X".format(java.util.Locale.ROOT, digest[i].toInt() and 0xFF, digest[i + 1].toInt() and 0xFF)
+        }
+
+        val actual = CertificateRequest.fingerprint(keys.public)
+        assertEquals(expected, actual)
+        assertTrue(
+            "expected four space-separated 4-char uppercase hex groups, got '$actual'",
+            Regex("^[0-9A-F]{4} [0-9A-F]{4} [0-9A-F]{4} [0-9A-F]{4}$").matches(actual),
+        )
     }
 
     @Test

@@ -90,11 +90,16 @@ class EnrollmentFlow(
         val csr = CertificateRequest.toPem(
             CertificateRequest.build(deviceName, material.publicKey, material.signer)
         )
+        // Compute from the device's own key rather than trusting the server's
+        // HTTP 202 fingerprint field: an active intermediary that rewrites
+        // csr_pem in transit could otherwise echo its own fingerprint back so
+        // both screens appear to match.
+        val localFingerprint = CertificateRequest.fingerprint(material.publicKey)
 
         return when (val outcome = client.present(code, csr, deviceName)) {
             is EnrollmentClient.Presented.Accepted -> {
                 failures = 0
-                Step.AwaitingVouch(outcome.requestId, outcome.fingerprint)
+                Step.AwaitingVouch(outcome.requestId, localFingerprint)
             }
             is EnrollmentClient.Presented.WrongCode ->
                 Step.Stopped("That code was not recognized. Check it and try again.")

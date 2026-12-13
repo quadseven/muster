@@ -81,6 +81,11 @@
     --stone: #6B7280;
     --panel: #FFFFFF;
 
+    /* Interactive tokens aliased strictly to Charcoal and Stone (WCAG 1.4.11 / 2.4.7). */
+    --control-border: var(--stone);
+    --control-border-hover: var(--charcoal);
+    --focus-ring: var(--charcoal);
+
     /* The type scale, as given. Satoshi is the face; the fallback is the
        system stack because the license has not been checked for serving a
        webfont from our own origin, and fetching one from anybody else's is
@@ -106,6 +111,13 @@
   p { margin: 0; }
   .caption { font-size: var(--caption); color: var(--stone); letter-spacing: .02em; }
   .muted { color: var(--stone); }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+  }
+  .alert-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+  }
 
   /* ---- the bar ---- */
   header {
@@ -121,17 +133,23 @@
   nav { display: flex; gap: .25rem; margin-left: 1rem; flex: 1; flex-wrap: wrap; }
   nav button {
     font: inherit; font-size: .95rem; color: var(--stone); background: none;
-    border: 0; border-radius: .4rem; padding: .45rem .7rem; cursor: pointer;
+    border: 0; border-bottom: 2px solid transparent; border-radius: .4rem;
+    padding: .45rem .7rem; cursor: pointer;
     display: flex; align-items: center; gap: .45rem;
   }
   nav button:hover { color: var(--charcoal); background: var(--warm-white); }
-  nav button[aria-current="page"] { color: var(--charcoal); font-weight: 500; }
+  nav button[aria-current="page"] {
+    color: var(--charcoal); font-weight: 500;
+    border-bottom: 2px solid var(--charcoal); border-radius: .4rem .4rem 0 0;
+  }
   /* The one accent, on the one section you are in. */
   nav button::before {
-    content: ""; width: .4rem; height: .4rem; border-radius: 50%;
-    background: transparent;
+    content: ""; width: .55rem; height: .55rem; border-radius: 50%;
+    background: transparent; border: 1.5px solid transparent; flex: none;
   }
-  nav button[aria-current="page"]::before { background: var(--amber); }
+  nav button[aria-current="page"]::before {
+    background: var(--amber); border: 1.5px solid var(--charcoal);
+  }
   .who { display: flex; align-items: center; gap: .75rem; font-size: .9rem; }
   /* The address is who you are, not a thing to read in full; a long one used
      to push the sections onto a second line at any width. */
@@ -154,16 +172,23 @@
   .action {
     font: inherit; font-size: .95rem; font-weight: 500;
     padding: .6rem 1.1rem; border-radius: .45rem;
-    border: 1px solid var(--mist); background: var(--panel);
+    border: 1px solid var(--control-border); background: var(--panel);
     color: var(--charcoal); cursor: pointer;
     text-decoration: none; display: inline-block; line-height: 1.4;
   }
-  .action:hover { border-color: var(--stone); }
+  .action:hover { border-color: var(--control-border-hover); }
   .action.primary {
     background: var(--charcoal); border-color: var(--charcoal); color: var(--warm-white);
   }
   .action.primary:hover { opacity: .9; }
-  .action:disabled { opacity: .45; cursor: not-allowed; }
+  .action:disabled, .action[aria-disabled="true"] { opacity: .45; cursor: not-allowed; }
+  .action:disabled:hover, .action[aria-disabled="true"]:hover { border-color: var(--control-border); }
+  .action.primary:disabled:hover, .action.primary[aria-disabled="true"]:hover {
+    opacity: .45; border-color: var(--charcoal);
+  }
+  .action.danger[aria-disabled="true"]:hover {
+    background: var(--panel); color: var(--charcoal); border-color: var(--charcoal);
+  }
   .actions { display: flex; gap: .6rem; justify-content: flex-end; margin-top: 1.4rem; }
 
   .code {
@@ -244,6 +269,17 @@
     padding: .05rem .35rem; border-radius: .25rem;
   }
   .device-actions { display: flex; flex-wrap: wrap; gap: .5rem; justify-content: flex-end; }
+  .device-details { margin-top: .5rem; font-size: .85rem; }
+  .device-details summary { color: var(--stone); font-size: .85rem; }
+  .device-details dl {
+    margin-top: .45rem; grid-template-columns: 10rem 1fr; gap: .3rem .75rem;
+  }
+  .device-details dt, .device-details dd { font-size: .82rem; }
+  .unavailable-reasons {
+    margin: .45rem 0 0; padding-left: 1.1rem;
+    font-size: var(--caption); color: var(--stone);
+  }
+  .unavailable-reasons li { margin: .15rem 0; }
   .action.danger { border-color: var(--charcoal); }
   .action.danger:hover { background: var(--charcoal); color: var(--warm-white); }
   @media (max-width: 46rem) {
@@ -265,10 +301,17 @@
   .field { display: block; font-size: .9rem; color: var(--stone); margin-bottom: .3rem; }
   .field-input {
     font: inherit; width: 100%; padding: .55rem .7rem;
-    border: 1px solid var(--mist); border-radius: .45rem;
+    border: 1px solid var(--control-border); border-radius: .45rem;
     background: var(--warm-white); color: var(--charcoal);
   }
-  .field-input:focus { outline: 2px solid var(--amber); outline-offset: 1px; }
+  .field-input:hover { border-color: var(--control-border-hover); }
+  .field-input:focus-visible,
+  .action:focus-visible,
+  nav button:focus-visible,
+  details summary:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
 
   /* ---- provisioning ---- */
   .steps { margin: .9rem 0 0; padding-left: 1.2rem; color: var(--stone); }
@@ -342,6 +385,7 @@
 </header>
 
 <main>
+  <div id="status-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <!-- Signed out. A password is typed at the identity provider and never here,
        on the page served by the process that holds the CA. -->
   <div class="gate" id="gate" hidden>
@@ -364,6 +408,10 @@
   </div>
 
   <div id="shell" hidden>
+    <div class="panel alert-banner" id="alert-banner" role="alert" aria-live="assertive" hidden>
+      <p class="warn" id="alert-banner-text"></p>
+      <button class="action" id="alert-banner-dismiss" type="button">Dismiss</button>
+    </div>
     <!-- ---- Overview ---- -->
     <section id="section-overview">
       <div class="lede">
@@ -656,6 +704,50 @@
   let poll = null;
   let devicePoll = null;
   let section = 'overview';
+  let lastDevicesError = '';
+  const expandedDeviceDetails = new Set();
+  let deviceRowCounter = 0;
+
+  function announceStatus(text) {
+    const announcer = $('status-announcer');
+    if (!announcer) return;
+    if (announcer.textContent === text) {
+      announcer.textContent = '';
+      requestAnimationFrame(() => { announcer.textContent = text; });
+      return;
+    }
+    announcer.textContent = text;
+  }
+
+  function showAlert(text) {
+    const banner = $('alert-banner');
+    const message = $('alert-banner-text');
+    if (!banner || !message) return;
+    banner.hidden = false;
+    if (message.textContent === text) {
+      message.textContent = '';
+      requestAnimationFrame(() => { message.textContent = text; });
+      return;
+    }
+    message.textContent = text;
+  }
+
+  function clearAlert() {
+    const banner = $('alert-banner');
+    const message = $('alert-banner-text');
+    if (!banner || !message) return;
+    banner.hidden = true;
+    message.textContent = '';
+  }
+
+  $('alert-banner-dismiss').onclick = () => {
+    clearAlert();
+    const heading = document.querySelector('#section-' + section + ' h2');
+    if (heading) {
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+    }
+  };
 
   async function api(path, options = {}) {
     const response = await fetch(path, options);
@@ -671,6 +763,7 @@
     $('chrome').hidden = !session.signed_in;
     $('shell').hidden = !session.signed_in;
     if (!session.signed_in) {
+      clearAlert();
       stopPolling();
       stopDevicePolling();
       clearProvisioningQr();
@@ -699,6 +792,7 @@
 
   function show(name) {
     section = name;
+    clearAlert();
     for (const button of $('nav').querySelectorAll('button')) {
       const current = button.dataset.section === name;
       if (current) button.setAttribute('aria-current', 'page');
@@ -750,6 +844,7 @@
 
   function stopDevicePolling() {
     if (devicePoll) { clearInterval(devicePoll); devicePoll = null; }
+    lastDevicesError = '';
   }
 
   // ---- the ceremony -------------------------------------------------------
@@ -760,8 +855,14 @@
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
     });
+    if (!response.ok) {
+      showAlert('Could not generate a pairing code: ' + (await refusalDetail(response)));
+      return;
+    }
+    clearAlert();
     const data = await response.json();
     $('code').textContent = data.code;
+    announceStatus('Pairing code generated: ' + data.code);
   };
 
   function setText(node, text) {
@@ -774,12 +875,34 @@
       existing.length === 1
       && existing[0].tagName === 'P'
       && existing[0].dataset.key === undefined
+      && existing[0].getAttribute('role') === null
       && existing[0].textContent === text
     ) {
       return;
     }
     const hadFocus = target.contains(document.activeElement);
     target.replaceChildren(element('p', 'muted', text));
+    if (hadFocus && document.activeElement !== target) {
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+    }
+  }
+
+  function showListAlert(target, text) {
+    const existing = target.children;
+    if (
+      existing.length === 1
+      && existing[0].tagName === 'P'
+      && existing[0].dataset.key === undefined
+      && existing[0].getAttribute('role') === 'alert'
+      && existing[0].textContent === text
+    ) {
+      return;
+    }
+    const hadFocus = target.contains(document.activeElement);
+    const alertNode = element('p', 'muted', text);
+    alertNode.setAttribute('role', 'alert');
+    target.replaceChildren(alertNode);
     if (hadFocus && document.activeElement !== target) {
       target.tabIndex = -1;
       target.focus({ preventScroll: true });
@@ -955,9 +1078,14 @@
       if (!response.ok) throw new Error(await refusalDetail(response));
       ({ devices } = await response.json());
     } catch (error) {
-      showListMessage($('devices'), error.message);
+      if (error.message === 'signed out') return;
+      if (error.message !== lastDevicesError) {
+        lastDevicesError = error.message;
+        showListAlert($('devices'), error.message);
+      }
       return;
     }
+    lastDevicesError = '';
     const newestPatch = fleetNewestPatch(devices);
     reconcileList($('devices'), devices, {
       getKey: (device) => device.key_id,
@@ -992,10 +1120,12 @@
     const row = document.createElement('div');
     row.className = 'row device-row';
     row._item = device;
+    const rowId = 'device-row-' + (++deviceRowCounter);
     const left = document.createElement('div');
     left.className = 'device-meta';
     const nameEl = element('div', 'device-name', '');
     const markEl = element('span', 'mark', '');
+    markEl.setAttribute('aria-hidden', 'true');
     const nameTextEl = element('span', '', '');
     const badgeEl = element('span', 'shape out-of-date-badge', 'out of date');
     nameEl.append(nameTextEl);
@@ -1004,7 +1134,30 @@
     const statusEl = element('div', 'device-status muted', '');
     const factsEl = document.createElement('div');
     factsEl.className = 'facts';
-    left.append(nameEl, fpEl, roleEl, statusEl, factsEl);
+    const detailsEl = document.createElement('details');
+    detailsEl.className = 'device-details';
+    const summaryEl = element('summary', '', 'Details');
+    const detailsList = document.createElement('dl');
+    detailsEl.append(summaryEl, detailsList);
+    detailsEl.addEventListener('toggle', () => {
+      const key = String(row._item.key_id);
+      if (detailsEl.open) expandedDeviceDetails.add(key);
+      else expandedDeviceDetails.delete(key);
+    });
+    const reasonsEl = document.createElement('ul');
+    reasonsEl.className = 'unavailable-reasons';
+    reasonsEl.hidden = true;
+    const rebootReasonEl = document.createElement('li');
+    rebootReasonEl.id = rowId + '-reason-reboot';
+    rebootReasonEl.hidden = true;
+    const wipeReasonEl = document.createElement('li');
+    wipeReasonEl.id = rowId + '-reason-wipe';
+    wipeReasonEl.hidden = true;
+    const revokeReasonEl = document.createElement('li');
+    revokeReasonEl.id = rowId + '-reason-revoke';
+    revokeReasonEl.hidden = true;
+    reasonsEl.append(rebootReasonEl, wipeReasonEl, revokeReasonEl);
+    left.append(nameEl, fpEl, roleEl, statusEl, factsEl, detailsEl, reasonsEl);
 
     const actions = document.createElement('div');
     actions.className = 'device-actions';
@@ -1013,39 +1166,39 @@
     const shortRenewalBtn = actionButton('Arm short renewal', name, 'action', () => openDeviceAction(row._item, 'short-renewal'));
     actions.append(renameBtn, shortRenewalBtn);
 
-    // WHAT THE SERVER OFFERS, NOT WHAT THIS PAGE DECIDES (muster#217). Each
-    // roll entry carries `offered`, the administrator verbs `standing.offered`
-    // allows from this device's standing, and every button below is drawn
-    // from that list. A slot with nothing offered is shown disabled so the
-    // row keeps its shape; its title says why.
+    // Each roll entry carries `offered`, the administrator verbs
+    // `standing.offered` allows from this device's standing, and every button
+    // below is drawn from that list. A slot with nothing offered stays
+    // keyboard-focusable with `aria-disabled="true"` and links to its reason
+    // via `aria-describedby`.
     const offered = new Set(device.offered || []);
     const getDevice = () => row._item;
 
     // BETWEEN RENAME AND WIPE ON PURPOSE - a troubleshooting action, lighter
-    // than either the destructive one after it or revoke (muster#58).
+    // than either the destructive one after it or revoke.
     const rebootBtn = verbButton(device, offered, 'action', [
       ['call_off_reboot', 'Cancel reboot'], ['reboot', 'Reboot'],
-    ], 'A revoked device cannot be told to reboot - readmit it first', getDevice);
+    ], 'A revoked device cannot be told to reboot - readmit it first', getDevice, rebootReasonEl);
 
     // An erase is offered on a revoked device too: the server lifts the
     // revocation to deliver it and restores it if the erase is called off.
     const wipeBtn = verbButton(device, offered, 'action danger', [
       ['call_off_wipe', 'Call off erase'], ['wipe', 'Queue erase'],
-    ], 'The server offers no erase action for this device', getDevice);
+    ], 'The server offers no erase action for this device', getDevice, wipeReasonEl);
 
-    // ONE BUTTON, TWO DIRECTIONS. The API has always accepted `revoked: false`
-    // (muster#11 argued that a revoke with no way back is a wipe with extra
-    // steps). A revoked device shows Readmit here, so the person who revoked
-    // the wrong row can undo it from the same place they did it. Neither is
-    // offered while an erase is queued, because either would drop the erase.
+    // ONE BUTTON, TWO DIRECTIONS. The API has always accepted `revoked: false`.
+    // A revoked device shows Readmit here, so the person who revoked the wrong
+    // row can undo it from the same place they did it. Neither is offered while
+    // an erase is queued, because either would drop the erase.
     const revokeBtn = verbButton(device, offered, 'action', [
       ['readmit', 'Readmit'], ['revoke', 'Revoke'],
-    ], 'Wait for the erase to land, or call it off, before revoking', getDevice);
+    ], 'Wait for the erase to land, or call it off, before revoking', getDevice, revokeReasonEl);
 
     const verbButtons = [rebootBtn, wipeBtn, revokeBtn];
     actions.append(rebootBtn, wipeBtn, revokeBtn);
     row._refs = {
       nameEl, markEl, nameTextEl, badgeEl, fpEl, roleEl, statusEl, factsEl,
+      detailsEl, summaryEl, detailsList, reasonsEl,
       renameBtn, shortRenewalBtn, verbButtons,
     };
     row.append(left, actions);
@@ -1062,7 +1215,6 @@
       if (
         current[i].className !== next[i].className
         || current[i].textContent !== next[i].textContent
-        || current[i].title !== next[i].title
       ) {
         same = false;
       }
@@ -1070,10 +1222,60 @@
     if (!same) factsEl.replaceChildren(...nextFacts.childNodes);
   }
 
+  function syncDeviceDetails(detailsList, device, cycle, stale) {
+    const entries = [];
+    if (cycle !== null) {
+      const recent = minutesSince(device.last_seen) <= cycle;
+      const checkInDetail = recent
+        ? 'Inside its ' + Math.round(device.check_in_interval_s / 60)
+          + '-minute check-in cycle'
+        : stale
+          ? 'Stale: no check-in for more than '
+            + device.check_in_stale_after_periods + ' check-in periods'
+          : 'Quiet since ' + exactTime(device.last_seen);
+      entries.push(['Check-in status', checkInDetail]);
+    }
+    if (device.admin_name && device.name) {
+      entries.push(['Device-reported name', device.name]);
+    }
+    if (device.last_seen) {
+      entries.push(['Last check-in', exactTime(device.last_seen)]);
+    }
+    if (device.build_id) {
+      entries.push(['Build ID', device.build_id]);
+    }
+    if (device.not_after) {
+      entries.push([
+        'Certificates',
+        device.certificates + ' issued; current serial ' + device.serial,
+      ]);
+    }
+    if (device.first_seen) {
+      entries.push(['Enrolled', exactTime(device.first_seen)]);
+    }
+    const current = detailsList.children;
+    let same = current.length === entries.length * 2;
+    for (let i = 0; same && i < entries.length; i++) {
+      if (
+        current[i * 2].textContent !== entries[i][0]
+        || current[i * 2 + 1].textContent !== entries[i][1]
+      ) {
+        same = false;
+      }
+    }
+    if (same) return;
+    const nextNodes = [];
+    for (const [label, value] of entries) {
+      nextNodes.push(element('dt', '', label), element('dd', '', value));
+    }
+    detailsList.replaceChildren(...nextNodes);
+  }
+
   function updateDeviceRow(row, device, newestPatch) {
     row._item = device;
     const {
       nameEl, markEl, nameTextEl, badgeEl, fpEl, roleEl, statusEl, factsEl,
+      detailsEl, summaryEl, detailsList, reasonsEl,
       renameBtn, shortRenewalBtn, verbButtons,
     } = row._refs;
     const cycle = checkInWindowMin(device);
@@ -1082,14 +1284,6 @@
       const recent = minutesSince(device.last_seen) <= cycle;
       const markClass = 'mark' + (recent ? ' recent' : '') + (stale ? ' stale' : '');
       if (markEl.className !== markClass) markEl.className = markClass;
-      const markTitle = recent
-        ? 'Inside its ' + Math.round(device.check_in_interval_s / 60)
-          + '-minute check-in cycle'
-        : stale
-          ? 'Stale: no check-in for more than '
-            + device.check_in_stale_after_periods + ' check-in periods'
-          : 'Quiet since ' + exactTime(device.last_seen);
-      if (markEl.title !== markTitle) markEl.title = markTitle;
       if (markEl.parentNode !== nameEl) nameEl.prepend(markEl);
     } else if (markEl.parentNode === nameEl) {
       markEl.remove();
@@ -1103,12 +1297,6 @@
     } else if (badgeEl.parentNode === nameEl) {
       badgeEl.remove();
     }
-    if (device.admin_name) {
-      const reportTitle = 'Device reports itself as: ' + device.name;
-      if (nameEl.title !== reportTitle) nameEl.title = reportTitle;
-    } else if (nameEl.hasAttribute('title')) {
-      nameEl.removeAttribute('title');
-    }
     setText(fpEl, device.fingerprint);
     setText(roleEl, device.role ? 'role: ' + device.role : 'no role');
     setText(
@@ -1116,12 +1304,22 @@
       stale ? 'Stale - ' + deviceStatus(device, outOfDate) : deviceStatus(device, outOfDate),
     );
     syncFacts(factsEl, device, outOfDate);
+    const detailsLabel = 'Details for ' + name;
+    if (summaryEl.getAttribute('aria-label') !== detailsLabel) {
+      summaryEl.setAttribute('aria-label', detailsLabel);
+    }
+    syncDeviceDetails(detailsList, device, cycle, stale);
+    const shouldBeOpen = expandedDeviceDetails.has(String(device.key_id));
+    if (detailsEl.open !== shouldBeOpen) detailsEl.open = shouldBeOpen;
     syncActionButton(renameBtn, 'Rename', name);
     syncActionButton(shortRenewalBtn, 'Arm short renewal', name);
     const offered = new Set(device.offered || []);
+    let hasUnavailable = false;
     for (const button of verbButtons) {
       syncVerbButton(button, row, offered);
+      if (button._reasonEl && !button._reasonEl.hidden) hasUnavailable = true;
     }
+    reasonsEl.hidden = !hasUnavailable;
   }
 
   // The confirmation each offered verb opens.
@@ -1159,39 +1357,55 @@
     if (!choice) {
       syncActionButton(button, button._choices[button._choices.length - 1][1], targetName);
       button._verb = null;
-      button.disabled = true;
-      if (button.title !== button._idleTitle) button.title = button._idleTitle;
+      button.setAttribute('aria-disabled', 'true');
+      if (button._reasonEl) {
+        setText(button._reasonEl, button._idleReason);
+        button._reasonEl.hidden = false;
+        button.setAttribute('aria-describedby', button._reasonEl.id);
+      }
       return;
     }
     const [verb, label] = choice;
     syncActionButton(button, label, targetName);
     button._verb = verb;
-    button.disabled = false;
-    if (button.hasAttribute('title')) button.removeAttribute('title');
+    button.removeAttribute('aria-disabled');
+    button.removeAttribute('aria-describedby');
+    if (button._reasonEl) {
+      button._reasonEl.hidden = true;
+      setText(button._reasonEl, '');
+    }
   }
 
   // One button for a slot: the first of `choices` the server offers, or the
-  // last choice disabled with `idleTitle` when it offers none of them.
-  function verbButton(device, offered, className, choices, idleTitle, getDevice) {
+  // last choice marked `aria-disabled="true"` with an `aria-describedby` reason
+  // when it offers none of them.
+  function verbButton(device, offered, className, choices, idleReason, getDevice, reasonEl) {
     const targetName = displayName(device);
     const choice = choices.find(([verb]) => offered.has(verb));
     const onClick = (event) => {
+      if (event.currentTarget.getAttribute('aria-disabled') === 'true') return;
       const verb = event.currentTarget._verb;
       if (verb) openDeviceAction(getDevice(), VERB_ACTIONS[verb]);
     };
     if (!choice) {
       const button = actionButton(choices[choices.length - 1][1], targetName, className, onClick);
       button._choices = choices;
-      button._idleTitle = idleTitle;
+      button._idleReason = idleReason;
+      button._reasonEl = reasonEl;
       button._verb = null;
-      button.disabled = true;
-      button.title = idleTitle;
+      button.setAttribute('aria-disabled', 'true');
+      if (reasonEl) {
+        setText(reasonEl, idleReason);
+        reasonEl.hidden = false;
+        button.setAttribute('aria-describedby', reasonEl.id);
+      }
       return button;
     }
     const [verb, label] = choice;
     const button = actionButton(label, targetName, className, onClick);
     button._choices = choices;
-    button._idleTitle = idleTitle;
+    button._idleReason = idleReason;
+    button._reasonEl = reasonEl;
     button._verb = verb;
     return button;
   }
@@ -1247,22 +1461,18 @@
     });
   }
 
-  // The facts an operator asks first, each with its exact value on hover.
+  // The facts an operator asks first; exact values live in the row's Details disclosure.
   function deviceFacts(device, outOfDate) {
     const facts = document.createElement('div');
     facts.className = 'facts';
-    const checked = element('span', '', 'Checked in ' + sinceText(device.last_seen));
-    checked.title = exactTime(device.last_seen);
-    facts.append(checked);
+    facts.append(element('span', '', 'Checked in ' + sinceText(device.last_seen)));
     const patch = device.security_patch || (device.report && device.report.security_patch);
     if (patch) {
-      const patchEl = element(
+      facts.append(element(
         'span',
         outOfDate ? 'out-of-date' : '',
         'Patch ' + patch + (outOfDate ? ' (out of date)' : '')
-      );
-      if (device.build_id) patchEl.title = 'Build ' + device.build_id;
-      facts.append(patchEl);
+      ));
     }
     if (device.pending_update) {
       const freshness = device.report_freshness;
@@ -1271,13 +1481,9 @@
       facts.append(element('span', '', 'Update pending' + hint));
     }
     if (device.not_after) {
-      const cert = element('span', '', 'Certificate to ' + shortDate(device.not_after));
-      cert.title = device.certificates + ' issued; current serial ' + device.serial;
-      facts.append(cert);
+      facts.append(element('span', '', 'Certificate to ' + shortDate(device.not_after)));
     }
-    const since = element('span', '', 'Enrolled ' + shortDate(device.first_seen));
-    since.title = exactTime(device.first_seen);
-    facts.append(since);
+    facts.append(element('span', '', 'Enrolled ' + shortDate(device.first_seen)));
     return facts;
   }
 
@@ -1334,7 +1540,11 @@
       },
     );
     $('confirm').close();
-    if (!response.ok) alert('That vouch was refused: ' + (await response.text()));
+    if (!response.ok) {
+      showAlert('That vouch was refused: ' + (await refusalDetail(response)));
+    } else {
+      clearAlert();
+    }
     pendingRequest = null;
     refresh();
   };
@@ -1457,7 +1667,11 @@
       body: JSON.stringify(body),
     });
     $('device-action').close();
-    if (!response.ok) alert('That action was refused: ' + (await response.text()));
+    if (!response.ok) {
+      showAlert('That action was refused: ' + (await refusalDetail(response)));
+    } else {
+      clearAlert();
+    }
     deviceAction = null;
     refreshDevices();
   };
@@ -1612,6 +1826,7 @@
         'no pairing code in this QR - the device is enrolled by hand afterwards',
         'plain',
       );
+      announceStatus('Provisioning QR code ready.');
       return;
     }
     // SHOWN BESIDE THE QR because it is the one thing here an operator can
@@ -1631,6 +1846,13 @@
     detail.className = 'plain';
     facts.append(term, detail);
 
+    if (pairing.expires_in_s > 0) {
+      announceStatus(
+        'Provisioning QR code ready. Pairing code expires in '
+        + pairing.expires_in_s + ' seconds.',
+      );
+    }
+
     const expiresAt = Date.now() + pairing.expires_in_s * 1000;
     const tick = () => {
       const left = Math.round((expiresAt - Date.now()) / 1000);
@@ -1642,6 +1864,7 @@
         detail.textContent =
           'expired - this QR will provision a device but not enroll it. '
           + 'Draw a new one.';
+        showAlert('Provisioning QR pairing code expired. Draw a new QR code before scanning.');
         return;
       }
       detail.textContent =

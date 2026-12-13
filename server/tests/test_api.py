@@ -873,6 +873,64 @@ def test_unanswered_challenges_do_not_accumulate_forever(state, clock):
     )
 
 
+def _capped_challenge_replica(clock, max_challenges=3):
+    records = kith_store.MemoryRecords(max_challenges=max_challenges)
+    authority = Authority.create(
+        "muster test CA",
+        clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
+    )
+    state, client = _proving_replica(clock, records, authority)
+    return state, client, authority
+
+
+def test_challenge_endpoint_enforces_cap_with_429_and_telemetry(clock):
+    """POST /v1/auth/challenge returns 429 with Retry-After and no-store when
+    active challenges hit the configured cap and emits capacity telemetry."""
+    from muster.proof import NONCE_TTL_S
+
+    state, client, _authority = _capped_challenge_replica(clock, max_challenges=3)
+
+    for _ in range(3):
+        assert client.post("/v1/auth/challenge", json={}).status_code == 201
+
+    refused = client.post("/v1/auth/challenge", json={})
+    assert refused.status_code == 429
+    assert refused.headers["retry-after"] == str(int(NONCE_TTL_S))
+    assert refused.headers["cache-control"] == "no-store"
+    sent = "\n".join(state.telemetry.sent)
+    assert "proof.challenge.refused" in sent
+    assert "reason:capacity" in sent
+    assert "proof.store.unreachable" not in sent
+
+
+def test_challenge_endpoint_recovers_after_consumption_and_expiry(clock):
+    """POST /v1/auth/challenge recovers from 429 as soon as an active nonce is
+    consumed by /v1/auth/verify or expires past NONCE_TTL_S."""
+    from muster.proof import NONCE_TTL_S
+
+    state, client, authority = _capped_challenge_replica(clock, max_challenges=3)
+    key, certificate_pem = _device_holding(authority)
+
+    nonces = [
+        client.post("/v1/auth/challenge", json={}).json()["nonce"] for _ in range(3)
+    ]
+    assert client.post("/v1/auth/challenge", json={}).status_code == 429
+
+    # Consuming one challenge frees capacity immediately.
+    verified = client.post(
+        "/v1/auth/verify", json=_signed_answer(key, certificate_pem, nonces[0])
+    )
+    assert verified.status_code == 200
+    assert client.post("/v1/auth/challenge", json={}).status_code == 201
+    assert client.post("/v1/auth/challenge", json={}).status_code == 429
+
+    # Advancing past TTL frees all expired challenges.
+    clock.advance(NONCE_TTL_S + 1)
+    recovered = client.post("/v1/auth/challenge", json={})
+    assert recovered.status_code == 201
+    assert len(state.proofs.challenges) == 1
+
+
 def test_a_signature_that_is_not_base64_is_400(state):
     client = _proof_client(state)
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]

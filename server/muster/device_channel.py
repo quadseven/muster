@@ -43,7 +43,13 @@ from muster import kith as kith_store
 from muster import policy, short_renewal, standing, telemetry
 from muster.ca import BACKDATE, Identity, Untrusted
 from muster.enroll import fingerprint, key_id
-from muster.proof import ChallengesUnreachable, ProofConfigurationError, Verdict
+from muster.proof import (
+    ChallengesFull,
+    ChallengesUnreachable,
+    NONCE_TTL_S,
+    ProofConfigurationError,
+    Verdict,
+)
 from muster.validation import validation_refusal
 
 if TYPE_CHECKING:
@@ -629,8 +635,18 @@ def _register_proof_routes(app: FastAPI, state: State) -> None:
             detail="the challenge store is unreachable. Retry.",
             counter="proof.store.unreachable",
         ):
-            state.proofs.sweep()
-            issued = state.proofs.challenge()
+            try:
+                state.proofs.sweep()
+                issued = state.proofs.challenge()
+            except ChallengesFull as full:
+                state.telemetry.count(
+                    "proof.challenge.refused", tags=["reason:capacity"]
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail="too many active proof challenges. Retry.",
+                    headers={"Retry-After": str(int(NONCE_TTL_S))},
+                ) from full
         return {"nonce": issued.nonce, "ttl_s": issued.ttl_s}
 
     @_post(app, "/v1/auth/verify")

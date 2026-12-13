@@ -12,10 +12,17 @@ writes into the app's directory because a real one does.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import stat
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 from muster import cli
+from muster.ca import Authority
 from muster.policy import MANAGED_FILES
 from muster.provision import DEVICE_FILES
 from tests.test_provision import RunAsAdb
@@ -388,3 +395,144 @@ def test_no_doc_tells_an_operator_to_run_a_retired_command():
         if invocation.search(line)
     ]
     assert offenders == [], "\n".join(offenders)
+
+
+# ---- `muster init-ca` -----------------------------------------------------
+
+
+def test_init_ca_creates_loadable_ca_and_prints_env_config(tmp_path, capsys):
+    """`init-ca` creates 0600 key.pem and 0644 cert.pem, prints metadata and
+    MUSTER_CA_* lines without leaking key material, and round-trips through
+    `Authority.load` to issue a valid device certificate."""
+    out_dir = tmp_path / "new-ca"
+
+    assert cli.main(["init-ca", "--out-dir", str(out_dir)]) == 0
+    captured = capsys.readouterr()
+
+    key_path = out_dir / "key.pem"
+    cert_path = out_dir / "cert.pem"
+    assert key_path.is_file()
+    assert cert_path.is_file()
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(cert_path.stat().st_mode) == 0o644
+
+    key_text = key_path.read_text(encoding="utf-8")
+    combined_output = captured.out + captured.err
+    assert "PRIVATE KEY" not in combined_output
+    for line in key_text.splitlines():
+        if line and not line.startswith("-----"):
+            assert line not in combined_output
+
+    authority = Authority.load(key_path, cert_path)
+    ca_cert = authority.certificate_chain[0]
+    fingerprint = ca_cert.fingerprint(hashes.SHA256()).hex()
+    assert ca_cert.subject.rfc4514_string() in captured.out
+    assert str(ca_cert.serial_number) in captured.out
+    assert ca_cert.not_valid_after_utc.isoformat() in captured.out
+    assert fingerprint in captured.out
+    assert f"MUSTER_CA_KEY={key_path.resolve()}" in captured.out
+    assert f"MUSTER_CA_CERT={cert_path.resolve()}" in captured.out
+
+    device_key = ec.generate_private_key(ec.SECP256R1())
+    csr = (
+        x509.CertificateSigningRequestBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "device")]))
+        .sign(device_key, hashes.SHA256())
+    )
+    identity = authority.issue(csr.public_bytes(serialization.Encoding.DER), "pixel-9")
+    device_cert = x509.load_pem_x509_certificate(identity.certificate_pem)
+    device_cert.verify_directly_issued_by(ca_cert)
+    assert (
+        device_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+        == "pixel-9"
+    )
+
+
+def test_init_ca_supports_custom_common_name_and_valid_days(tmp_path, capsys):
+    out_dir = tmp_path / "custom-ca"
+
+    rc = cli.main(
+        [
+            "init-ca",
+            "--out-dir",
+            str(out_dir),
+            "--common-name",
+            "household test CA",
+            "--valid-days",
+            "365",
+        ]
+    )
+    assert rc == 0
+    authority = Authority.load(out_dir / "key.pem", out_dir / "cert.pem")
+    ca_cert = authority.certificate_chain[0]
+    cn = ca_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+    assert cn == "household test CA"
+    lifetime = ca_cert.not_valid_after_utc - ca_cert.not_valid_before_utc
+    # Includes 12-hour BACKDATE from Authority.create.
+    assert dt.timedelta(days=365) <= lifetime <= dt.timedelta(days=366)
+    assert "CN=household test CA" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "existing_names",
+    [("key.pem",), ("cert.pem",), ("key.pem", "cert.pem")],
+)
+def test_init_ca_refuses_to_overwrite_existing_files(tmp_path, capsys, existing_names):
+    """Running `init-ca` when either key.pem or cert.pem already exists exits 2,
+    explains the refusal on stderr, and leaves existing files untouched."""
+    out_dir = tmp_path / "live-ca"
+    out_dir.mkdir()
+    sentinels = {}
+    for name in existing_names:
+        path = out_dir / name
+        data = f"existing-{name}".encode()
+        path.write_bytes(data)
+        sentinels[name] = data
+
+    rc = cli.main(["init-ca", "--out-dir", str(out_dir)])
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "refusing" in captured.err.lower()
+    assert "PRIVATE KEY" not in captured.err
+
+    for name in ("key.pem", "cert.pem"):
+        path = out_dir / name
+        if name in sentinels:
+            assert path.read_bytes() == sentinels[name]
+        else:
+            assert not path.exists()
+
+
+def test_init_ca_has_no_force_flag(tmp_path):
+    """Overwriting a live CA orphans every enrolled device, so `--force` must
+    not exist."""
+    out_dir = tmp_path / "ca"
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["init-ca", "--out-dir", str(out_dir), "--force"])
+    assert raised.value.code == 2
+    assert not out_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["--valid-days", "0"],
+        ["--valid-days", "-5"],
+        ["--common-name", "   "],
+    ],
+)
+def test_init_ca_refuses_invalid_options(tmp_path, capsys, extra_args):
+    out_dir = tmp_path / "ca"
+    assert cli.main(["init-ca", "--out-dir", str(out_dir), *extra_args]) == 2
+    assert "refusing" in capsys.readouterr().err.lower()
+    assert not out_dir.exists()
+
+
+def test_init_ca_refuses_file_as_out_dir(tmp_path, capsys):
+    not_a_dir = tmp_path / "plain-file"
+    not_a_dir.write_text("occupied", encoding="utf-8")
+
+    assert cli.main(["init-ca", "--out-dir", str(not_a_dir)]) == 2
+    assert "not a directory" in capsys.readouterr().err.lower()
+    assert not_a_dir.read_text(encoding="utf-8") == "occupied"

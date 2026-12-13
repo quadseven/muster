@@ -108,10 +108,11 @@ class HandsFreeEnrollmentTest {
         replies: MutableList<EnrollmentClient.Transport.Reply>,
         handover: Handover,
         identity: Identity = Identity(),
+        keys: Keys = Keys(),
     ): Triple<HandsFreeEnrollment, Scripted, Built> {
         val transport = Scripted(replies)
         val built = Built {
-            EnrollmentFlow(Keys(), EnrollmentClient(transport), identity, "pixel-6a")
+            EnrollmentFlow(keys, EnrollmentClient(transport), identity, "pixel-6a")
         }
         return Triple(HandsFreeEnrollment(built, handover, identity), transport, built)
     }
@@ -121,13 +122,14 @@ class HandsFreeEnrollmentTest {
     @Test
     fun aCodeFromTheQrIsPresentedWithNobodyTyping() {
         val handover = Handover(code = "a-code-out-of-the-provisioning-qr")
-        val (hands, transport, _built) = subject(mutableListOf(accepted()), handover)
+        val keys = Keys()
+        val (hands, transport, _built) = subject(mutableListOf(accepted()), handover, keys = keys)
 
         val move = hands.advance()
 
         assertTrue(move is HandsFreeEnrollment.Move.Presented)
         assertEquals(
-            "1379 A19A 1F30 6D87",
+            CertificateRequest.fingerprint(keys.ensure().publicKey),
             (move as HandsFreeEnrollment.Move.Presented).fingerprint,
         )
         assertTrue(transport.posted.single().contains("a-code-out-of-the-provisioning-qr"))
