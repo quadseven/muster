@@ -1,5 +1,12 @@
 package app.muster.agent
 
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.security.GeneralSecurityException
+import javax.net.ssl.SSLException
+import org.json.JSONException
 import org.json.JSONObject
 
 /**
@@ -19,11 +26,13 @@ import org.json.JSONObject
  *
  * 401 AND 403 MEAN SOMETHING ONLY ON THE PROVEN LEG. Before any proof was
  * sent, a refused challenge says nothing about this certificate, so it is
- * [Outcome.Refused] whatever its status. After the proof, 401 is a stranger
- * and 403 is a verified device an administrator revoked. Every other status is
- * [Outcome.Answered], and the caller decides which one is success.
+ * [Outcome.Refused] (or [Outcome.Unavailable] on 503) whatever its status.
+ * After the proof, 401 is a stranger, 403 is [Outcome.Revoked] when the parsed
+ * server detail indicates revocation and [Outcome.Forbidden] otherwise, and
+ * 503 is [Outcome.Unavailable]. Every other status is [Outcome.Answered], and
+ * the caller decides which one is success.
  *
- * EXCEPTIONS ARE REPORTED BY CLASS NAME ONLY. A message can carry the URL or
+ * EXCEPTIONS ARE CLASSIFIED BY TYPE ONLY. A message can carry the URL or
  * the body, and these requests carry certificate material.
  */
 class ProvenExchange(
@@ -42,6 +51,12 @@ class ProvenExchange(
 
         /** 403 on the proven leg: verified, and revoked by an administrator. */
         data class Revoked(val detail: String) : Outcome<Nothing>
+
+        /** 403 on the proven leg for a non-revocation reason (e.g. not in kith, key mismatch). */
+        data class Forbidden(val detail: String) : Outcome<Nothing>
+
+        /** 503 on either leg: muster or its backing store is temporarily unavailable. */
+        data class Unavailable(val detail: String) : Outcome<Nothing>
 
         /** Network, DNS, TLS, on either leg. */
         data class Unreachable(val detail: String) : Outcome<Nothing>
@@ -91,7 +106,7 @@ class ProvenExchange(
         val signature = try {
             identity.signBase64(nonce)
         } catch (e: Exception) {
-            return Outcome.CannotSign("$SIGNING_FAILED: ${detail(e)}")
+            return Outcome.CannotSign("$SIGNING_FAILED (${describeFailure(e)})")
         }
         fields.put("nonce", nonce)
             .put("signature_b64", signature)
@@ -99,12 +114,22 @@ class ProvenExchange(
         val reply = try {
             send(path, fields.toString())
         } catch (e: Exception) {
-            return Outcome.Unreachable(detail(e))
+            return Outcome.Unreachable(describeFailure(e))
         }
         return when (reply.status) {
             401 -> Outcome.Unrecognized
-            403 -> Outcome.Revoked(reply.detail.take(REFUSAL_DETAIL_CHARS))
+            403 -> classifyForbidden(reply.detail)
+            503 -> Outcome.Unavailable(parseDetail(reply.detail))
             else -> Outcome.Answered(reply.status, reply.body)
+        }
+    }
+
+    private fun classifyForbidden(rawDetail: String): Outcome<Nothing> {
+        val parsed = parseDetail(rawDetail)
+        return if (isRevocationDetail(parsed)) {
+            Outcome.Revoked(parsed)
+        } else {
+            Outcome.Forbidden(parsed)
         }
     }
 
@@ -117,21 +142,24 @@ class ProvenExchange(
         val reply = try {
             transport.post(CHALLENGE_PATH, "{}")
         } catch (e: Exception) {
-            return Challenged.Failed(Outcome.Unreachable(detail(e)))
+            return Challenged.Failed(Outcome.Unreachable(describeFailure(e)))
+        }
+        if (reply.status == 503) {
+            return Challenged.Failed(Outcome.Unavailable(parseDetail(reply.body)))
         }
         if (reply.status != CHALLENGE_ISSUED) {
             return Challenged.Failed(
-                Outcome.Refused(reply.status, reply.body.take(REFUSAL_DETAIL_CHARS))
+                Outcome.Refused(reply.status, parseDetail(reply.body))
             )
         }
         return try {
             Challenged.Nonce(JSONObject(reply.body).getString("nonce"))
         } catch (e: Exception) {
-            Challenged.Failed(Outcome.Refused(reply.status, "$UNREADABLE_CHALLENGE: ${detail(e)}"))
+            Challenged.Failed(
+                Outcome.Refused(reply.status, "$UNREADABLE_CHALLENGE (${describeFailure(e)})")
+            )
         }
     }
-
-    private fun detail(e: Exception): String = e.javaClass.simpleName
 
     companion object {
         const val CHALLENGE_PATH = "/v1/auth/challenge"
@@ -146,6 +174,55 @@ class ProvenExchange(
         const val IDENTITY_UNAVAILABLE = "identity unavailable"
         const val SIGNING_FAILED = "could not sign muster's nonce"
         const val UNREADABLE_CHALLENGE = "unreadable challenge"
+        const val UNEXPECTED_RESPONSE = "unexpected server response"
+
+        private val WHITESPACE = Regex("\\s+")
+
+        /**
+         * Extract a plain-text detail from a server error body.
+         *
+         * Parses FastAPI `{"detail": "..."}` payloads into trimmed, bounded
+         * plain text, replaces HTML or malformed/non-detail JSON bodies with
+         * [UNEXPECTED_RESPONSE], and keeps ordinary plain text bounded.
+         */
+        fun parseDetail(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            if (trimmed.startsWith("{")) return parseJsonDetail(trimmed)
+            if (trimmed.startsWith("<") || trimmed.startsWith("[")) return UNEXPECTED_RESPONSE
+            return normalize(trimmed)
+        }
+
+        private fun parseJsonDetail(raw: String): String = try {
+            val value = JSONObject(raw).opt("detail")
+            val text = (value as? String)?.let { normalize(it) }.orEmpty()
+            text.ifEmpty { UNEXPECTED_RESPONSE }
+        } catch (_: JSONException) {
+            UNEXPECTED_RESPONSE
+        }
+
+        private fun normalize(text: String): String =
+            text.trim().replace(WHITESPACE, " ").take(REFUSAL_DETAIL_CHARS)
+
+        internal fun isRevocationDetail(detail: String): Boolean =
+            detail.contains("revoked", ignoreCase = true)
+
+        /**
+         * Secret-safe plain-language classification of an exception by type only.
+         *
+         * NEVER inspects or emits `e.message` or `e.toString()`, which can carry
+         * URLs, certificate material, or response bodies containing tokens.
+         */
+        fun describeFailure(e: Exception): String = when (e) {
+            is UnknownHostException -> "DNS lookup failed"
+            is SocketTimeoutException -> "request timed out"
+            is ConnectException -> "could not connect to server"
+            is SSLException -> "TLS error"
+            is IOException -> "network error"
+            is JSONException -> "unreadable server reply"
+            is GeneralSecurityException -> "keystore error"
+            else -> "unexpected error"
+        }
     }
 }
 
@@ -164,7 +241,7 @@ class ProvenPost(
 
     sealed interface Sent {
         object Accepted : Sent
-        data class Refused(val status: Int) : Sent
+        data class Refused(val status: Int, val detail: String = "") : Sent
         data class Unreachable(val cause: String) : Sent
         object NotEnrolled : Sent
     }
@@ -177,10 +254,16 @@ class ProvenPost(
     fun send(path: String, fields: JSONObject, accepted: Int = 202): Sent =
         when (val outcome = exchange.post(path, fields)) {
             is ProvenExchange.Outcome.Answered ->
-                if (outcome.status == accepted) Sent.Accepted else Sent.Refused(outcome.status)
+                if (outcome.status == accepted) {
+                    Sent.Accepted
+                } else {
+                    Sent.Refused(outcome.status, ProvenExchange.parseDetail(outcome.body))
+                }
             ProvenExchange.Outcome.NotEnrolled -> Sent.NotEnrolled
             ProvenExchange.Outcome.Unrecognized -> Sent.Refused(401)
-            is ProvenExchange.Outcome.Revoked -> Sent.Refused(403)
+            is ProvenExchange.Outcome.Revoked -> Sent.Refused(403, outcome.detail)
+            is ProvenExchange.Outcome.Forbidden -> Sent.Refused(403, outcome.detail)
+            is ProvenExchange.Outcome.Unavailable -> Sent.Refused(503, outcome.detail)
             is ProvenExchange.Outcome.Unreachable -> Sent.Unreachable(outcome.detail)
             is ProvenExchange.Outcome.Refused ->
                 // A challenge that arrived and would not parse has always read
@@ -188,7 +271,7 @@ class ProvenPost(
                 if (outcome.status == ProvenExchange.CHALLENGE_ISSUED) {
                     Sent.Unreachable(ProvenExchange.UNREADABLE_CHALLENGE)
                 } else {
-                    Sent.Refused(outcome.status)
+                    Sent.Refused(outcome.status, outcome.detail)
                 }
             is ProvenExchange.Outcome.CannotSign ->
                 if (outcome.detail == ProvenExchange.IDENTITY_UNAVAILABLE) {

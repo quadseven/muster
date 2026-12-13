@@ -58,6 +58,13 @@ class AcknowledgedAction(
                 "no identity certificate; cannot acknowledge the $what"
             ProvenExchange.Outcome.Unrecognized -> refused(401)
             is ProvenExchange.Outcome.Revoked -> refused(403)
+            is ProvenExchange.Outcome.Forbidden -> refused(403)
+            is ProvenExchange.Outcome.Unavailable ->
+                if (outcome.detail.isBlank()) {
+                    "muster is temporarily unavailable; could not acknowledge the $what"
+                } else {
+                    "muster is temporarily unavailable; could not acknowledge the $what (${outcome.detail})"
+                }
             is ProvenExchange.Outcome.Refused ->
                 if (outcome.status == ProvenExchange.CHALLENGE_ISSUED) {
                     "could not acknowledge the $what: ${outcome.detail}"

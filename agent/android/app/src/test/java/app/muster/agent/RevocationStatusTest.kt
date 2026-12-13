@@ -41,4 +41,20 @@ class RevocationStatusTest {
             )
         )
     }
+
+    @Test
+    fun aTemporaryOutagePreservesRevocationStatus() {
+        assertFalse(
+            RevocationStatus.next(
+                false,
+                ConfigurationClient.Fetched.Unavailable("store unreachable"),
+            )
+        )
+        assertTrue(
+            RevocationStatus.next(
+                true,
+                ConfigurationClient.Fetched.Unavailable("store unreachable"),
+            )
+        )
+    }
 }

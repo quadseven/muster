@@ -42,16 +42,42 @@ class ConfigurationPolicyTest {
         assertNull(ConfigurationPolicy.instruction(ConfigurationClient.Fetched.Unrecognized))
         assertNull(ConfigurationPolicy.instruction(ConfigurationClient.Fetched.Revoked))
         assertNull(
-            ConfigurationPolicy.instruction(ConfigurationClient.Fetched.Unreachable("dns"))
+            ConfigurationPolicy.instruction(ConfigurationClient.Fetched.Unavailable("store down"))
         )
         assertNull(
-            ConfigurationPolicy.instruction(ConfigurationClient.Fetched.Refused(503, "down"))
+            ConfigurationPolicy.instruction(ConfigurationClient.Fetched.Unreachable("DNS lookup failed"))
+        )
+        assertNull(
+            ConfigurationPolicy.instruction(ConfigurationClient.Fetched.Refused(502, "bad gateway"))
         )
         assertNull(
             ConfigurationPolicy.instruction(
-                ConfigurationClient.Fetched.DeviceCannotAsk("keystore")
+                ConfigurationClient.Fetched.DeviceCannotAsk("keystore error")
             )
         )
+    }
+
+    @Test
+    fun describeKeptGivesPlainOperatorGuidanceWithoutJsonOrExceptionNames() {
+        val cases = listOf(
+            ConfigurationClient.Fetched.NotEnrolled to "enroll",
+            ConfigurationClient.Fetched.Unrecognized to "enroll",
+            ConfigurationClient.Fetched.Revoked to "readmit",
+            ConfigurationClient.Fetched.Unavailable("the kith store is unreachable") to "temporarily unavailable",
+            ConfigurationClient.Fetched.Unreachable("request timed out") to "check network",
+            ConfigurationClient.Fetched.Refused(408, "nonce expired") to "retry",
+            ConfigurationClient.Fetched.Refused(409, "certificate expired") to "re-enroll",
+            ConfigurationClient.Fetched.Refused(403, "denied") to "standing",
+            ConfigurationClient.Fetched.Refused(200, "unreadable server reply") to "could not be read",
+            ConfigurationClient.Fetched.Refused(502, "unexpected server response") to "HTTP 502",
+            ConfigurationClient.Fetched.DeviceCannotAsk("could not sign muster's nonce (keystore error)") to "unlock",
+        )
+        for ((fetched, expectedFragment) in cases) {
+            val message = ConfigurationPolicy.describeKept(fetched)
+            assertTrue("$fetched -> $message", message.contains(expectedFragment, ignoreCase = true))
+            assertFalse("$fetched leaked JSON: $message", message.contains("{"))
+            assertFalse("$fetched leaked exception class: $message", message.contains("Exception"))
+        }
     }
 
     @Test

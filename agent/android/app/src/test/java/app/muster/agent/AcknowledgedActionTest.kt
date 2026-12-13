@@ -138,11 +138,13 @@ class AcknowledgedActionTest {
             run(FakeTransport(acknowledgement = reply(409))),
         )
         assertEquals(
-            AcknowledgedAction.Acted.NotAcknowledged("muster refused the example challenge: 503"),
+            AcknowledgedAction.Acted.NotAcknowledged(
+                "muster is temporarily unavailable; could not acknowledge the example"
+            ),
             run(FakeTransport(challenge = reply(503))),
         )
         assertEquals(
-            AcknowledgedAction.Acted.NotAcknowledged("could not acknowledge the example: SocketTimeoutException"),
+            AcknowledgedAction.Acted.NotAcknowledged("could not acknowledge the example: request timed out"),
             run(FakeTransport(throwingOn = path)),
         )
     }

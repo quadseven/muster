@@ -103,15 +103,30 @@ class ConfigurationClientTest {
     }
 
     @Test
-    fun aRefusalIsNeverAnEmptyConfiguration() {
+    fun aServerOutageIsUnavailableAndNeverAnEmptyConfiguration() {
         val client = ConfigurationClient(
-            FakeTransport(config = Reply(503, "the kith store is unreachable")),
+            FakeTransport(config = Reply(503, "{\"detail\":\"the kith store is unreachable\"}")),
             FakeIdentity(),
         )
 
         val fetched = client.fetch()
-        assertTrue(fetched.toString(), fetched is ConfigurationClient.Fetched.Refused)
-        assertEquals(503, (fetched as ConfigurationClient.Fetched.Refused).status)
+        assertEquals(
+            ConfigurationClient.Fetched.Unavailable("the kith store is unreachable"),
+            fetched,
+        )
+    }
+
+    @Test
+    fun aNonRevocation403IsRefusedAndNotRevoked() {
+        val client = ConfigurationClient(
+            FakeTransport(config = Reply(403, "{\"detail\":\"proxy denied request\"}")),
+            FakeIdentity(),
+        )
+
+        assertEquals(
+            ConfigurationClient.Fetched.Refused(403, "proxy denied request"),
+            client.fetch(),
+        )
     }
 
     @Test
@@ -153,13 +168,16 @@ class ConfigurationClientTest {
     }
 
     @Test
-    fun aChallengeThatFailsIsNeverAnEmptyConfiguration() {
+    fun aChallengeOutageIsUnavailableAndNeverAnEmptyConfiguration() {
         val client = ConfigurationClient(
-            FakeTransport(challenge = Reply(503, "proofs are not configured")),
+            FakeTransport(challenge = Reply(503, "{\"detail\":\"proofs are not configured\"}")),
             FakeIdentity(),
         )
 
-        assertTrue(client.fetch() is ConfigurationClient.Fetched.Refused)
+        assertEquals(
+            ConfigurationClient.Fetched.Unavailable("proofs are not configured"),
+            client.fetch(),
+        )
     }
 
     @Test
@@ -443,7 +461,7 @@ class ConfigurationClientTest {
     }
 
     @Test
-    fun anUnreachableFetchNamesTheExceptionClassOnly() {
+    fun anUnreachableFetchReturnsPlainOperatorPhrase() {
         val fetched = ConfigurationClient(
             FakeTransport(
                 throwing = java.net.SocketTimeoutException("read timed out"),
@@ -452,6 +470,27 @@ class ConfigurationClientTest {
             FakeIdentity(),
         ).fetch()
 
-        assertEquals(ConfigurationClient.Fetched.Unreachable("SocketTimeoutException"), fetched)
+        assertEquals(ConfigurationClient.Fetched.Unreachable("request timed out"), fetched)
+    }
+
+    @Test
+    fun aRefusalParsesJsonDetailAndFallsBackOnHtml() {
+        val jsonRefusal = ConfigurationClient(
+            FakeTransport(config = Reply(409, "{\"detail\":\"device certificate has expired\"}")),
+            FakeIdentity(),
+        ).fetch()
+        assertEquals(
+            ConfigurationClient.Fetched.Refused(409, "device certificate has expired"),
+            jsonRefusal,
+        )
+
+        val htmlRefusal = ConfigurationClient(
+            FakeTransport(config = Reply(502, "<html>Bad Gateway</html>")),
+            FakeIdentity(),
+        ).fetch()
+        assertEquals(
+            ConfigurationClient.Fetched.Refused(502, ProvenExchange.UNEXPECTED_RESPONSE),
+            htmlRefusal,
+        )
     }
 }

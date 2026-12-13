@@ -107,6 +107,8 @@ class AssetClient(
             // Fetched has no revoked outcome; a revoked device's asset fetch
             // stays the refusal it has always been.
             is ProvenExchange.Outcome.Revoked -> return Fetched.Refused(403, outcome.detail)
+            is ProvenExchange.Outcome.Forbidden -> return Fetched.Refused(403, outcome.detail)
+            is ProvenExchange.Outcome.Unavailable -> return Fetched.Refused(503, outcome.detail)
             is ProvenExchange.Outcome.Unreachable -> return Fetched.Unreachable(outcome.detail)
             is ProvenExchange.Outcome.Refused ->
                 return Fetched.Refused(outcome.status, outcome.detail)
@@ -114,7 +116,7 @@ class AssetClient(
         }
 
         if (reply.status != 200) {
-            return Fetched.Refused(reply.status, reply.detail.take(REFUSAL_DETAIL_CHARS))
+            return Fetched.Refused(reply.status, ProvenExchange.parseDetail(reply.detail))
         }
 
         val actual = sha256(reply.bytes)

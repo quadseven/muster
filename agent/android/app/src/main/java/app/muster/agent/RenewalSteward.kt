@@ -13,7 +13,9 @@ class RenewalSteward(private val context: Context) {
         val store = FileIdentityStore(context)
         if (!store.hasIdentity()) return RenewalFlow.Move.NotDue
         val certificate = certificateDates()
-            ?: return RenewalFlow.Move.Failed("could not read this device's identity certificate")
+            ?: return RenewalFlow.Move.Failed(
+                "could not read this device's identity certificate; re-enroll this device with a pairing code"
+            )
         val stance = IdentityLifecycle.stance(
             notBefore = certificate.first,
             notAfter = certificate.second,
@@ -25,7 +27,9 @@ class RenewalSteward(private val context: Context) {
         }
         val baseUrl = KeystoreIdentity.serverBaseUrl(context)
         if (baseUrl.isBlank()) {
-            return RenewalFlow.Move.Failed("no muster server configured on this device")
+            return RenewalFlow.Move.Failed(
+                "no muster server configured on this device; provision or set the server URL"
+            )
         }
         return RenewalFlow(
             keys = AndroidKeystoreKeys(context),
