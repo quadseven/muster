@@ -33,6 +33,7 @@ import json
 import time
 from typing import TYPE_CHECKING, Annotated, Callable
 
+from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -196,25 +197,23 @@ def _spki_der(public_key) -> bytes:
     )
 
 
-def _serial_of(certificate_pem: bytes) -> str:
+def _parse_certificate(certificate_pem: bytes) -> x509.Certificate | None:
+    """Parse PEM bytes once; return None on malformed input so verify consumes the nonce."""
+    try:
+        return x509.load_pem_x509_certificate(certificate_pem)
+    except Exception:  # noqa: BLE001 - unparseable PEM is handled by proofs.verify
+        return None
+
+
+def _serial_of(certificate: x509.Certificate) -> str:
     """A certificate's serial in the form the kith stores it: uppercase hex,
     which is also what `openssl x509 -serial` prints."""
-    from cryptography import x509
-
-    return f"{x509.load_pem_x509_certificate(certificate_pem).serial_number:X}"
+    return f"{certificate.serial_number:X}"
 
 
-def _key_id_of(certificate_pem: bytes) -> str:
-    """Which device in the kith a certificate belongs to.
-
-    Re-parses a certificate that proof.verify has already parsed, which is a
-    few microseconds spent to avoid widening `verify`'s return type from a
-    verdict into a verdict-and-a-certificate. The verdict is the interesting
-    thing about that function and it should stay the whole of it.
-    """
-    from cryptography import x509
-
-    return key_id(_spki_der(x509.load_pem_x509_certificate(certificate_pem).public_key()))
+def _key_id_of(certificate: x509.Certificate) -> str:
+    """Which device in the kith a certificate belongs to."""
+    return key_id(_spki_der(certificate.public_key()))
 
 
 DIAGNOSTIC_MAX_BYTES = 4096
@@ -363,7 +362,12 @@ def _holds_certificate(
     return state.kith.certificate_status(serial) is not None
 
 
-def _record_presented(state: State, proven: str, certificate_pem: bytes) -> None:
+def _record_presented(
+    state: State,
+    proven: str,
+    certificate: x509.Certificate,
+    certificate_pem: bytes,
+) -> None:
     """Write down a certificate this CA signed and the kith never recorded (muster#166).
 
     CALLED ONLY AFTER `proofs.verify` ANSWERED OK, and that is the whole of its
@@ -382,10 +386,8 @@ def _record_presented(state: State, proven: str, certificate_pem: bytes) -> None
     Deferred like the issuance it replaces. A write that cannot land joins the
     backlog and `Kith.unrecorded` names it, rather than failing a proof.
     """
-    from cryptography import x509
     from cryptography.x509.oid import NameOID
 
-    certificate = x509.load_pem_x509_certificate(certificate_pem)
     serial = f"{certificate.serial_number:X}"
     signed_at = certificate.not_valid_before_utc + BACKDATE
     common = certificate.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
@@ -419,10 +421,11 @@ def _record_presented(state: State, proven: str, certificate_pem: bytes) -> None
 
 @dataclass(frozen=True)
 class _ProvenDevice:
-    """An authenticated device: its stable key_id and the kith member read during proof."""
+    """An authenticated device: its stable key_id, kith member, and parsed certificate."""
 
     key_id: str
     member: kith_store.Member | None
+    certificate: x509.Certificate
 
 
 def _proven_device(
@@ -489,6 +492,8 @@ def _proven_device(
             headers=uncached,
         ) from exc
 
+    parsed_certificate = _parse_certificate(certificate)
+
     # 503 WHEN THE CHALLENGE STORE CANNOT ANSWER (muster#274), not a verdict.
     # The nonce may be perfectly good and waiting in a store this replica
     # cannot reach; a 400 would blame the device for the server's outage.
@@ -514,7 +519,7 @@ def _proven_device(
         verdict = state.proofs.verify(
             nonce,
             signature,
-            certificate,
+            parsed_certificate if parsed_certificate is not None else certificate,
             method=request.method,
             path=request.url.path,
             payload_sha256=payload_sha256,
@@ -532,12 +537,15 @@ def _proven_device(
             headers=uncached,
         )
 
+    if parsed_certificate is None:
+        parsed_certificate = x509.load_pem_x509_certificate(certificate)
+
     if proof_version is None and state.proofs.allow_legacy_unbound:
         state.telemetry.count("proof.legacy_unbound")
     state.telemetry.count("proof.verified", tags=["verdict:ok"])
     state.telemetry.check_in()
-    proven = _key_id_of(certificate)
-    presented = _serial_of(certificate)
+    proven = _key_id_of(parsed_certificate)
+    presented = _serial_of(parsed_certificate)
     # WHICH CERTIFICATE, NOT ONLY WHICH DEVICE (muster#66). After a renewal
     # the previous certificate stays valid for months, so "this key proved" is
     # the same line whether the device moved to its new certificate or never
@@ -590,7 +598,7 @@ def _proven_device(
     # BEFORE the revocation check, so a revoked device's unrecorded certificate
     # reaches the CRL, which is built from these rows.
     if not recorded:
-        _record_presented(state, proven, certificate)
+        _record_presented(state, proven, parsed_certificate, certificate)
     if member is not None:
         given = standing.served(standing.Standing.of(member.device))
         if given.refused or (given.wipe and not allow_wipe_pending):
@@ -617,7 +625,9 @@ def _proven_device(
     # looking alive; and deferred like every other write, so a store outage
     # cannot turn a good proof into a 500.
     state.kith.seen(proven, _plausible_interval(check_in_interval_s))
-    return _ProvenDevice(key_id=proven, member=member)
+    return _ProvenDevice(
+        key_id=proven, member=member, certificate=parsed_certificate
+    )
 
 
 # A DAY AT MOST, A MINUTE AT LEAST. Anything outside is a bug or a lie, and the
@@ -912,7 +922,7 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
                 None
                 if given.wipe
                 else _isoformat_or_none(
-                    _advertised_renew_after(state, proven, certificate_pem)
+                    _advertised_renew_after(state, proven, device.certificate)
                 )
             ),
         }
@@ -1137,7 +1147,6 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         to a pairing code and a person. That is the same line muster has always
         drawn and this route does not move it.
         """
-        from cryptography import x509
         from cryptography.x509.oid import NameOID
 
         device = _proven_device(
@@ -1217,7 +1226,7 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         # refused for a bookkeeping reason. The presented certificate is muster's
         # own signed assertion of this device's name, it has just been verified,
         # and it is always there.
-        current = x509.load_pem_x509_certificate(certificate_pem.encode())
+        current = device.certificate
         common = current.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
         if not common:
             raise HTTPException(
@@ -1404,7 +1413,7 @@ def _isoformat_or_none(when: dt.datetime | None) -> str | None:
 
 
 def _advertised_renew_after(
-    state: State, proven: str, certificate_pem: str
+    state: State, proven: str, certificate: x509.Certificate
 ) -> dt.datetime | None:
     """What a check-in tells a device about renewing (muster#22).
 
@@ -1413,8 +1422,6 @@ def _advertised_renew_after(
     Disarming goes back to the natural value at the next check-in, so a device
     told "now" by mistake is corrected within one pass.
     """
-    from cryptography import x509
-
     # NONE WHEN THE STORE CANNOT SAY (muster#292), and not the natural date.
     # The field is advisory, so it must not cost the device its configuration;
     # an absent value is one the agent already treats as "keep what you have",
@@ -1430,9 +1437,7 @@ def _advertised_renew_after(
         return None
     if armed is not None:
         return state.kith.now()
-    return _natural_renew_after(
-        x509.load_pem_x509_certificate(certificate_pem.encode())
-    )
+    return _natural_renew_after(certificate)
 
 
 def _issue_renewal(

@@ -7612,3 +7612,80 @@ def test_calling_off_wipe_on_revoked_device_keeps_pki_revoked(tmp_path):
     _call_off_wipe(client, key_id_)
     _assert_revoked_in_pki(client, state, cert_pem, serial)
 
+
+def _instrument_x509_and_ca(monkeypatch) -> dict[str, int]:
+    import muster.proof as proof_mod
+
+    counts = {"parse": 0, "validate_ca_chain": 0}
+    real_load = x509.load_pem_x509_certificate
+    real_validate = proof_mod.validate_ca_chain
+
+    def counting_load(data):
+        counts["parse"] += 1
+        return real_load(data)
+
+    def counting_validate(certificates, now=None):
+        counts["validate_ca_chain"] += 1
+        return real_validate(certificates, now=now)
+
+    monkeypatch.setattr(x509, "load_pem_x509_certificate", counting_load)
+    monkeypatch.setattr(proof_mod, "validate_ca_chain", counting_validate)
+    return counts
+
+
+@pytest.mark.parametrize("record", [True, False])
+def test_device_config_parses_certificate_once_and_skips_ca_revalidation(
+    state, tmp_path, monkeypatch, record
+):
+    """POST /v1/device/config parses the presented PEM once and skips validate_ca_chain."""
+    state.policies = _policy_root(tmp_path)
+    (tmp_path / "kith.restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+    client = _proof_client(state)
+    key, identity, _key_id = _enrolled(state, record=record)
+
+    counts = _instrument_x509_and_ca(monkeypatch)
+    response = _fetch_config(client, key, identity)
+
+    assert response.status_code == 200, response.text
+    assert response.headers.get("cache-control") == "no-store"
+    assert counts["parse"] == 1
+    assert counts["validate_ca_chain"] == 0
+
+
+def test_enroll_renew_parses_certificate_once_and_skips_ca_revalidation(
+    state, monkeypatch
+):
+    """POST /v1/enroll/renew parses the presented PEM once and skips validate_ca_chain."""
+    client = _proof_client(state)
+    key, identity, _key_id = _enrolled(state, record=True)
+    _past_renew_after(state, monkeypatch, identity)
+
+    counts = _instrument_x509_and_ca(monkeypatch)
+    response = _renew(client, key, identity)
+
+    assert response.status_code == 201, response.text
+    assert response.headers.get("cache-control") == "no-store"
+    assert counts["parse"] == 1
+    assert counts["validate_ca_chain"] == 0
+
+
+def test_unparseable_pem_consumes_nonce_and_returns_cert_unreadable(state):
+    """Unparseable PEM bytes still consume the issued nonce and return 400 cert-unreadable."""
+    client = _proof_client(state)
+    nonce = client.post("/v1/auth/challenge").json()["nonce"]
+    payload = {
+        "nonce": nonce,
+        "signature_b64": base64.b64encode(b"ignored-signature").decode(),
+        "certificate_pem": "not a valid PEM certificate",
+        "proof_version": 2,
+    }
+
+    first = client.post("/v1/device/config", json=payload)
+    assert first.status_code == 400
+    assert first.headers.get("cache-control") == "no-store"
+    assert "could not be parsed as pem" in first.json()["detail"].lower()
+
+    replay = client.post("/v1/device/config", json=payload)
+    assert replay.status_code == 400
+    assert replay.headers.get("cache-control") == "no-store"
+    assert "not recognized or was already used" in replay.json()["detail"].lower()

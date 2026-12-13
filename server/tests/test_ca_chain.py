@@ -272,3 +272,114 @@ def test_validate_ca_chain_and_proofs_reject_expired_or_not_yet_valid_ca(
     challenge = proofs.challenge()
     with pytest.raises(ProofConfigurationError, match="CA configuration"):
         _verify(proofs, challenge.nonce, _sign(key, challenge.nonce), leaf_pem)
+
+
+def _count_validate_ca_chain(monkeypatch) -> list[tuple]:
+    import muster.proof as proof_mod
+
+    calls: list[tuple] = []
+    real_validate = proof_mod.validate_ca_chain
+
+    def wrapped(certificates, now=None):
+        calls.append((certificates, now))
+        return real_validate(certificates, now=now)
+
+    monkeypatch.setattr(proof_mod, "validate_ca_chain", wrapped)
+    return calls
+
+
+def test_steady_state_proofs_verify_skips_validate_ca_chain_and_accepts_parsed_cert(
+    monkeypatch,
+):
+    authority, intermediate, root = _hierarchy("trusted root")
+    proofs = Proofs(
+        clock=Clock(), ca_certificate=intermediate, ca_chain=(intermediate, root)
+    )
+    key, leaf_pem = _issue(authority)
+    leaf_cert = x509.load_pem_x509_certificate(leaf_pem)
+
+    ca_calls = _count_validate_ca_chain(monkeypatch)
+    parse_calls = 0
+    real_load = x509.load_pem_x509_certificate
+
+    def counting_load(data):
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_load(data)
+
+    monkeypatch.setattr(x509, "load_pem_x509_certificate", counting_load)
+
+    first = proofs.challenge()
+    assert _verify(proofs, first.nonce, _sign(key, first.nonce), leaf_pem) is Verdict.OK
+    assert len(ca_calls) == 0
+    assert parse_calls == 1
+
+    second = proofs.challenge()
+    assert (
+        _verify(proofs, second.nonce, _sign(key, second.nonce), leaf_cert) is Verdict.OK
+    )
+    assert len(ca_calls) == 0
+    assert parse_calls == 1
+
+
+def test_mutating_ca_chain_to_list_or_untrusted_cert_triggers_revalidation(monkeypatch):
+    authority, intermediate, root = _hierarchy("trusted root")
+    _wrong_key, wrong_root = _make_ca("wrong root", path_length=1)
+    proofs = Proofs(
+        clock=Clock(), ca_certificate=intermediate, ca_chain=(intermediate, root)
+    )
+    key, leaf_pem = _issue(authority)
+    ca_calls = _count_validate_ca_chain(monkeypatch)
+
+    # Replacing ca_chain with a mutable list must revalidate on every verify call.
+    proofs.ca_chain = [intermediate, root]  # type: ignore[assignment]
+    for _ in range(2):
+        challenge = proofs.challenge()
+        assert (
+            _verify(proofs, challenge.nonce, _sign(key, challenge.nonce), leaf_pem)
+            is Verdict.OK
+        )
+    assert len(ca_calls) == 2
+
+    # In-place list mutation must still be caught.
+    proofs.ca_chain[1] = wrong_root  # type: ignore[index]
+    challenge = proofs.challenge()
+    with pytest.raises(ProofConfigurationError, match="CA configuration"):
+        _verify(proofs, challenge.nonce, _sign(key, challenge.nonce), leaf_pem)
+    assert len(ca_calls) == 3
+
+    # Replacing ca_chain with an untrusted tuple revalidates and fails without caching.
+    proofs.ca_chain = (intermediate, wrong_root)
+    challenge = proofs.challenge()
+    with pytest.raises(ProofConfigurationError, match="CA configuration"):
+        _verify(proofs, challenge.nonce, _sign(key, challenge.nonce), leaf_pem)
+    assert len(ca_calls) == 4
+
+
+def test_mutating_ca_certificate_revalidates_and_caches_new_valid_chain(monkeypatch):
+    _authority_a, intermediate_a, root_a = _hierarchy("trusted root A")
+    authority_b, intermediate_b, root_b = _hierarchy("trusted root B")
+    proofs = Proofs(
+        clock=Clock(),
+        ca_certificate=intermediate_a,
+        ca_chain=(intermediate_a, root_a),
+    )
+    key_b, leaf_b_pem = _issue(authority_b)
+    ca_calls = _count_validate_ca_chain(monkeypatch)
+
+    # Mismatched ca_certificate vs ca_chain[0] is rejected immediately.
+    proofs.ca_certificate = intermediate_b
+    mismatch = proofs.challenge()
+    with pytest.raises(ProofConfigurationError, match="CA configuration"):
+        _verify(proofs, mismatch.nonce, _sign(key_b, mismatch.nonce), leaf_b_pem)
+    assert len(ca_calls) == 0
+
+    # Updating both ca_certificate and ca_chain revalidates once, then caches.
+    proofs.ca_chain = (intermediate_b, root_b)
+    first = proofs.challenge()
+    assert _verify(proofs, first.nonce, _sign(key_b, first.nonce), leaf_b_pem) is Verdict.OK
+    assert len(ca_calls) == 1
+
+    second = proofs.challenge()
+    assert _verify(proofs, second.nonce, _sign(key_b, second.nonce), leaf_b_pem) is Verdict.OK
+    assert len(ca_calls) == 1
