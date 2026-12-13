@@ -229,7 +229,13 @@ class AdministratorMiddleware(BaseHTTPMiddleware):
                 tags=[f"reason:{why.split(':', 1)[0]}"],
             )
             return JSONResponse(
-                {"detail": "Refused: this request came from another origin."},
+                {
+                    "detail": (
+                        "Refused: this request came from another origin. Check "
+                        "MUSTER_BASE_URL and open the console from its "
+                        "configured origin."
+                    )
+                },
                 status_code=403,
             )
         actor = ANONYMOUS
@@ -527,7 +533,13 @@ def _register_sign_in_routes(app: FastAPI, state: "State") -> None:
         if error:
             # The provider refused before muster was ever involved - a cancelled
             # sign-in, or a client that is not allowed this redirect URL.
-            return _refusal(state, admin_module.Outcome.PROVIDER_REFUSED, error)
+            return _refusal(
+                state,
+                admin_module.Outcome.PROVIDER_REFUSED,
+                f"The identity provider refused sign-in ({error}). Check the "
+                "provider client settings or MUSTER_BASE_URL, then retry "
+                "sign-in.",
+            )
         try:
             person, tokens = await state.sign_in.finish(code, flow, sealed)
         except admin_module.Refused as refused:

@@ -261,6 +261,7 @@ def test_a_stranger_in_the_same_pool_is_not_an_administrator(provider):
     # The subject is in the message so one refused sign-in tells the operator
     # exactly what to put in MUSTER_ADMIN_SUBJECTS.
     assert STRANGER_SUBJECT in str(refused.value)
+    assert "MUSTER_ADMIN_SUBJECTS" in str(refused.value)
 
 
 def test_a_provider_that_refuses_the_exchange_keeps_its_body_to_itself(provider):
@@ -278,23 +279,35 @@ def test_a_provider_that_refuses_the_exchange_keeps_its_body_to_itself(provider)
     assert refused.value.outcome is Outcome.PROVIDER_REFUSED
     # The standard error code comes out; the description does not, because a
     # provider is free to echo the request into it.
-    assert "invalid_grant" in str(refused.value)
-    assert "sh-hhh" not in str(refused.value)
+    message = str(refused.value)
+    assert "400" in message
+    assert "invalid_grant" in message
+    assert "sh-hhh" not in message
+    assert "MUSTER_OIDC_CLIENT_ID" in message
+    assert "MUSTER_OIDC_CLIENT_SECRET" in message
+    assert "callback URL" in message
+    assert "retry sign-in" in message
 
 
-def test_a_provider_that_cannot_be_reached_is_its_own_refusal(provider):
+def test_a_provider_that_cannot_be_reached_is_its_own_refusal(provider, caplog):
     def refuse(request):
-        raise httpx.ConnectError("no route to host")
+        raise httpx.ConnectError("no route to host 192.0.2.10:8443")
 
     sign_in = provider.sign_in(transport=httpx.MockTransport(refuse))
     started = sign_in.start()
     code, state = provider.redeem(started.url)
 
-    with pytest.raises(Refused) as refused:
+    with caplog.at_level("WARNING"), pytest.raises(Refused) as refused:
         run(sign_in.finish(code, state, started.flow))
     # Distinct from every other no, because it is the one the operator cannot
     # fix by signing in again.
     assert refused.value.outcome is Outcome.PROVIDER_UNREACHABLE
+    message = str(refused.value)
+    assert "no route to host" not in message
+    assert "192.0.2.10" not in message
+    assert "MUSTER_OIDC_TOKEN_URL" in message
+    assert "retry" in message.lower()
+    assert any("ConnectError" in record.getMessage() for record in caplog.records)
 
 
 def test_a_grant_with_no_id_token_is_refused(provider):
@@ -334,6 +347,8 @@ def test_a_tampered_token_is_refused(provider, sign_in):
     with pytest.raises(Refused) as refused:
         run(sign_in.administrator_for(f"{header}.{swapped}.{signature}"))
     assert refused.value.outcome is Outcome.BAD_SIGNATURE
+    assert "MUSTER_OIDC_JWKS_URL" in str(refused.value)
+    assert "Signature verification failed" not in str(refused.value)
 
 
 def test_a_token_signed_by_a_key_the_provider_never_published_is_refused(
@@ -347,6 +362,8 @@ def test_a_token_signed_by_a_key_the_provider_never_published_is_refused(
     with pytest.raises(Refused) as refused:
         run(sign_in.administrator_for(token))
     assert refused.value.outcome is Outcome.BAD_SIGNATURE
+    assert "MUSTER_OIDC_JWKS_URL" in str(refused.value)
+    assert "Signature verification failed" not in str(refused.value)
 
 
 def test_an_unsigned_token_is_refused(provider, sign_in):
@@ -369,6 +386,16 @@ def test_an_unsigned_token_is_refused(provider, sign_in):
     with pytest.raises(Refused) as refused:
         run(sign_in.administrator_for(unsigned))
     assert refused.value.outcome is Outcome.MALFORMED
+    assert "sign in again" in str(refused.value).lower()
+    assert "The specified alg value is not allowed" not in str(refused.value)
+
+
+def test_an_unreadable_token_header_scrubs_pyjwt_error(sign_in):
+    with pytest.raises(Refused) as refused:
+        run(sign_in.administrator_for("not-a-jwt"))
+    assert refused.value.outcome is Outcome.MALFORMED
+    assert "sign in again" in str(refused.value).lower()
+    assert "Not enough segments" not in str(refused.value)
 
 
 def test_a_token_signed_with_the_published_key_as_a_password_is_refused(
@@ -465,12 +492,16 @@ def test_a_token_for_another_audience_is_refused(provider, sign_in):
     with pytest.raises(Refused) as refused:
         run(sign_in.administrator_for(provider.id_token(audience="some-other-service")))
     assert refused.value.outcome is Outcome.WRONG_AUDIENCE
+    assert "MUSTER_OIDC_CLIENT_ID" in str(refused.value)
+    assert "Invalid audience" not in str(refused.value)
 
 
 def test_a_token_from_another_issuer_is_refused(provider, sign_in):
     with pytest.raises(Refused) as refused:
         run(sign_in.administrator_for(provider.id_token(issuer="https://elsewhere")))
     assert refused.value.outcome is Outcome.WRONG_ISSUER
+    assert "MUSTER_OIDC_ISSUER" in str(refused.value)
+    assert "Invalid issuer" not in str(refused.value)
 
 
 def test_an_access_token_is_not_a_sign_in(provider, sign_in):
@@ -594,14 +625,38 @@ def test_an_unknown_key_does_not_let_a_stranger_hammer_the_provider(provider):
     assert provider.jwks_fetches == 1
 
 
-def test_keys_that_cannot_be_fetched_are_a_refusal_not_an_exception(provider):
+def test_keys_that_cannot_be_fetched_are_a_refusal_not_an_exception(provider, caplog):
     def refuse(request):
-        raise httpx.ConnectError("no route to host")
+        raise httpx.ConnectError("no route to host 192.0.2.20:443")
 
     sign_in = provider.sign_in(transport=httpx.MockTransport(refuse))
-    with pytest.raises(Refused) as refused:
+    with caplog.at_level("WARNING"), pytest.raises(Refused) as refused:
         run(sign_in.administrator_for(provider.id_token()))
     assert refused.value.outcome is Outcome.PROVIDER_UNREACHABLE
+    message = str(refused.value)
+    assert "no route to host" not in message
+    assert "192.0.2.20" not in message
+    assert "MUSTER_OIDC_JWKS_URL" in message
+    assert "retry" in message.lower()
+    assert any("ConnectError" in record.getMessage() for record in caplog.records)
+
+
+def test_malformed_jwk_scrubs_library_error_and_names_jwks_url(provider, caplog):
+    def broken_jwks(request):
+        return httpx.Response(
+            200,
+            json={"keys": [{"kid": provider.kid, "kty": "RSA", "n": "bad", "e": "bad"}]},
+        )
+
+    sign_in = provider.sign_in(transport=httpx.MockTransport(broken_jwks))
+    with caplog.at_level("WARNING"), pytest.raises(Refused) as refused:
+        run(sign_in.administrator_for(provider.id_token()))
+    assert refused.value.outcome is Outcome.MALFORMED
+    message = str(refused.value)
+    assert "MUSTER_OIDC_JWKS_URL" in message
+    assert "unusable signing key:" not in message
+    assert "Invalid" not in message
+    assert any("parsing OIDC signing key failed" in record.getMessage() for record in caplog.records)
 
 
 def test_a_provider_that_is_down_is_not_asked_again_every_two_seconds(provider):
@@ -964,25 +1019,30 @@ def test_failed_refresh_releases_shared_lease_for_next_replica(provider):
     assert tokens.session
 
 
-def test_unreachable_renewal_store_refuses_with_retryable_outcome(provider):
+def test_unreachable_renewal_store_refuses_with_retryable_outcome(provider, caplog):
     """An unreachable shared store must refuse with PROVIDER_UNREACHABLE so the
     middleware keeps the browser's cookies rather than signing the operator out
     or racing uncoordinated refresh exchanges."""
 
     class BrokenStore:
         def claim_renewal(self, *args, **kwargs):
-            raise RuntimeError("database down")
+            raise RuntimeError("database down at 192.0.2.30:5432")
 
         def complete_renewal(self, *args, **kwargs):
-            raise RuntimeError("database down")
+            raise RuntimeError("database down at 192.0.2.30:5432")
 
         def release_renewal(self, *args, **kwargs):
-            raise RuntimeError("database down")
+            raise RuntimeError("database down at 192.0.2.30:5432")
 
     sign_in = provider.sign_in(renewal_store=BrokenStore())
-    with pytest.raises(Refused) as refused:
+    with caplog.at_level("WARNING"), pytest.raises(Refused) as refused:
         run(sign_in.renew("refresh-v1"))
     assert refused.value.outcome is Outcome.PROVIDER_UNREACHABLE
+    message = str(refused.value)
+    assert "database down" not in message
+    assert "192.0.2.30" not in message
+    assert "retry" in message.lower()
+    assert any("RuntimeError" in record.getMessage() for record in caplog.records)
     assert provider.token_requests == []
 
 
