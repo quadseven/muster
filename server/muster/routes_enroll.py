@@ -380,6 +380,25 @@ def register(app: FastAPI, state: State, admin) -> None:
 
             return _issue(state, request_id, pending)
 
+    @app.post("/v1/enroll/requests/{request_id}/decline", dependencies=[admin])
+    def decline(request_id: str):
+        """Decline one pending request, removing it without issuing a certificate."""
+        try:
+            pending = state.enrollment.decline(request_id)
+        except CeremonyUnreachable as unreachable:
+            raise _store_down(state) from unreachable
+        except Refused as refused:
+            raise HTTPException(
+                status_code=_STATUS[refused.outcome], detail=str(refused)
+            ) from refused
+        telemetry.event(
+            "enrollment declined",
+            request_id=pending.request_id,
+            device_name=pending.device_name,
+        )
+        state.telemetry.count("enroll.declined")
+        return {"request_id": pending.request_id, "device_name": pending.device_name}
+
     # ---- device ----------------------------------------------------------
 
     @app.post("/v1/enroll/requests", status_code=202)

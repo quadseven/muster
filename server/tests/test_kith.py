@@ -1711,6 +1711,63 @@ def test_pending_rows_become_pending_requests():
     assert empty.get_pending("nope") is None
 
 
+def test_sweeping_pending_requests_is_one_parameterized_delete():
+    connection = FakeConnection()
+    records = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: connection
+    )
+    deleted = records.sweep_pending(90000.0, 86400.0)
+
+    delete = next(
+        sql for sql, _ in connection.log if "DELETE FROM ceremony_pending" in sql
+    )
+    assert "WHERE presented_at + %s <= %s" in delete
+    params = next(
+        params for sql, params in connection.log if "DELETE FROM ceremony_pending" in sql
+    )
+    assert params == (86400.0, 90000.0)
+    assert deleted == 1
+
+
+def test_memory_records_sweep_pending_deletes_only_expired():
+    from muster.enroll import Pending
+
+    records = MemoryRecords()
+    records.put_pending(
+        Pending(
+            request_id="old",
+            csr_der=b"csr",
+            public_key_der=b"pub",
+            device_name="old-dev",
+            presented_at=100.0,
+        )
+    )
+    records.put_pending(
+        Pending(
+            request_id="fresh",
+            csr_der=b"csr",
+            public_key_der=b"pub",
+            device_name="fresh-dev",
+            presented_at=50000.0,
+        )
+    )
+
+    deleted = records.sweep_pending(86500.0, 86400.0)
+    assert deleted == 1
+    assert records.get_pending("old") is None
+    assert records.get_pending("fresh") is not None
+
+
+def test_kith_schema_indexes_ceremony_pending_presented_at():
+    from pathlib import Path
+
+    schema = (Path(kith_store.__file__).parent / "sql" / "0001_kith.sql").read_text()
+    assert (
+        "CREATE INDEX IF NOT EXISTS ceremony_pending_presented_at"
+        " ON ceremony_pending (presented_at);"
+    ) in schema
+
+
 def test_a_stale_connection_is_retried_once_on_a_fresh_one():
     """The common case, because muster's one connection is almost always idle.
 

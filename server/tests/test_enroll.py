@@ -25,6 +25,7 @@ from muster.enroll import (
     MAX_ATTEMPTS,
     MAX_CODE_LENGTH,
     MAX_CODE_TTL_S,
+    PENDING_TTL_S,
     Enrollment,
     Outcome,
     Refused,
@@ -750,6 +751,66 @@ def test_sweeping_does_not_disturb_pending_requests(enroll):
     enroll.clock.advance(10_000.0)
     enroll.sweep()
     assert enroll.vouch(pending.request_id, pending.fingerprint).csr_der == CSR
+
+
+def test_pending_request_expires_after_ttl(enroll):
+    code = enroll.mint(ttl_s=300.0)
+    pending = _present(enroll, code)
+    enroll.clock.advance(PENDING_TTL_S)
+
+    assert not enroll.is_pending(pending.request_id)
+    assert enroll.list_pending() == []
+    with pytest.raises(Refused) as raised:
+        enroll.vouch(pending.request_id, pending.fingerprint)
+    assert raised.value.outcome is Outcome.NOT_PENDING
+    assert pending.request_id not in enroll.pending
+
+
+def test_sweep_deletes_expired_pending_requests(enroll):
+    first_code = enroll.mint(ttl_s=300.0)
+    expired = _present(enroll, first_code)
+    enroll.clock.advance(10_000.0)
+    enroll.sweep()
+
+    second_code = enroll.mint(ttl_s=300.0)
+    fresh = _present(enroll, second_code)
+    enroll.clock.advance(PENDING_TTL_S - 10_000.0)
+
+    # First pending request is now at PENDING_TTL_S; second is still live.
+    removed = enroll.sweep()
+    assert removed == 2  # second_code (past retention) + expired pending
+    assert expired.request_id not in enroll.pending
+    assert fresh.request_id in enroll.pending
+    assert enroll.is_pending(fresh.request_id)
+
+
+def test_decline_removes_pending_request(enroll):
+    code = enroll.mint(ttl_s=300.0)
+    pending = _present(enroll, code)
+
+    declined = enroll.decline(pending.request_id)
+    assert declined.request_id == pending.request_id
+    assert not enroll.is_pending(pending.request_id)
+    assert enroll.list_pending() == []
+
+    with pytest.raises(Refused) as vouch_err:
+        enroll.vouch(pending.request_id, pending.fingerprint)
+    assert vouch_err.value.outcome is Outcome.NOT_PENDING
+
+    with pytest.raises(Refused) as decline_err:
+        enroll.decline(pending.request_id)
+    assert decline_err.value.outcome is Outcome.NOT_PENDING
+
+
+def test_decline_refuses_expired_pending_request(enroll):
+    code = enroll.mint(ttl_s=300.0)
+    pending = _present(enroll, code)
+    enroll.clock.advance(PENDING_TTL_S)
+
+    with pytest.raises(Refused) as raised:
+        enroll.decline(pending.request_id)
+    assert raised.value.outcome is Outcome.NOT_PENDING
+    assert pending.request_id not in enroll.pending
 
 
 # ---- roles (muster#70) ---------------------------------------------------
