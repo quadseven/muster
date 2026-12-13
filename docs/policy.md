@@ -821,10 +821,12 @@ key; it is not where the scheme lives.
 The three things a second client actually needs, none of which is a code change
 here:
 
-- **A P-256 key and a CSR.** `openssl ecparam -genkey` and `openssl req -new`
-  are enough. `ca.py` refuses anything that is not an EC key, so an Ed25519
-  library - `libsodium`, `pynacl` - cannot be substituted, which is worth
-  knowing before planning around one that is already installed.
+- **A P-256 key and a CSR.** `openssl ecparam -name prime256v1 -genkey` and
+  `openssl req -new` are enough. `ca.py` refuses anything that is not an ECDSA
+  P-256 (`SECP256R1`) key with HTTP 422 - not only non-EC keys like RSA or
+  Ed25519 (`libsodium`, `pynacl`), but also other EC curves such as P-384 or
+  `secp192r1` - which is worth knowing before planning around a key type or
+  library that is already installed.
 - **A signature over the nonce's bytes with nothing appended.** `proof.verify`
   calls `public_key.verify(sig, nonce.encode(), ECDSA(SHA256))`. Every naive
   `echo "$nonce" | openssl dgst -sign` appends a newline, signs a different
@@ -835,6 +837,10 @@ here:
   Cloudflare** before the request reaches this server, while the identical
   request with any other User-Agent is answered 201. muster's logs show nothing
   either way, because muster never saw it.
+
+For the complete non-Android HTTP wire protocol (enrollment, polling,
+challenge/verify, renewal, status codes, and copy-pasteable `openssl`/`curl`
+examples), see [docs/device-protocol.md](device-protocol.md).
 
 Not because it makes a client easy - because it is the reason `proof.py` exists.
 A scheme that depended on the transport would have had to be reimplemented for
