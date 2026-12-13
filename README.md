@@ -118,7 +118,9 @@ Live for one household. The control plane runs as one replica on a Kubernetes
 cluster, and `/readyz` on 2026-11-01 reported the Postgres kith, policy and
 assets as ok. Open work: [goal issue](https://github.com/quadseven/muster/issues/124).
 
-- Agent: Android only. Other devices use the same HTTPS protocol directly.
+- Agent: Android only. Other devices use the same HTTPS protocol directly;
+  see [docs/device-protocol.md](docs/device-protocol.md) and
+  [docs/policy.md](docs/policy.md).
 - Google Play: `app.muster.agent` is registered, per the operator. The public
   listing returned 404 on 2026-11-01, and no device installs from Play.
 - Wipe: deployed, never exercised as of 2026-09-01. Unverified since.
@@ -165,6 +167,10 @@ A merge deploys nothing today, to the server or to the site.
 - [CONTEXT.md](CONTEXT.md): the five nouns. Read first.
 - [docs/quickstart.md](docs/quickstart.md): local CA setup, server boot, and
   enrolling a first test device.
+- [docs/device-protocol.md](docs/device-protocol.md): non-Android device HTTP
+  wire protocol for enrollment, proof of possession, and renewal.
+- [docs/policy.md](docs/policy.md): policy scopes, configuration delivery, and
+  non-Android client caveats.
 - [docs/state-of-play.md](docs/state-of-play.md): dated live state.
 - [docs/what-is-deployed.md](docs/what-is-deployed.md): how to recreate the
   deployment. Parts are stale.

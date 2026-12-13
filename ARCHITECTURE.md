@@ -190,8 +190,9 @@ So issuance reads the public key out and **builds the subject itself**, from the
 name the administrator vouched for. Everything else is discarded by construction
 rather than by a list of fields somebody has to remember to strip. It refuses a
 request whose self-signature does not verify (the sender does not hold the key
-they want certified, which is the entire claim), anything on the wrong curve,
-and garbage. Certificates are client-auth only and cannot sign other
+they want certified, which is the entire claim), anything that is not an ECDSA
+P-256 (`SECP256R1`) key (including RSA, Ed25519, and other EC curves), and
+garbage. Certificates are client-auth only and cannot sign other
 certificates - without that constraint, a certificate issued to a phone is
 equally usable to impersonate the server to another device.
 
@@ -264,14 +265,14 @@ proxy wrote. That is a different trust model wearing mutual TLS's clothes.
 So possession is proven at the application layer:
 
 ```
-  device                              muster
-    |--- GET  /v1/auth/challenge ------>|   (unauthenticated by necessity:
-    |<-- nonce -------------------------|    the thing being authenticated
-    |                                   |    is the ANSWER)
-    |--- POST nonce, signature, cert -->|
-    |                                   |   verify the signature against the
-    |                                   |   certificate MUSTER ISSUED
-    |<-- ok / a specific refusal -------|
+  device                                  muster
+    |--- POST /v1/auth/challenge ---------->|   (unauthenticated by necessity:
+    |<-- 201 {nonce, ttl_s} ----------------|    the thing being authenticated
+    |                                       |    is the ANSWER)
+    |--- POST /v1/auth/verify ------------->|
+    |    {nonce, signature_b64,             |   verify the signature against the
+    |     certificate_pem}                  |   certificate MUSTER ISSUED
+    |<-- 200 {verdict: "ok"} / refusal -----|
 ```
 
 The proof survives the edge, the tunnel and anything else in the path, because
