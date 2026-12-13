@@ -90,6 +90,7 @@ class Verdict(str, Enum):
     # so a replay is NO_SUCH_NONCE and a "used" verdict was unreachable.
     BAD_SIGNATURE = "bad-signature"
     CERT_EXPIRED = "cert-expired"
+    CERT_UNREADABLE = "cert-unreadable"
     CERT_NOT_OURS = "cert-not-ours"
 
 
@@ -111,6 +112,16 @@ class ChallengesUnreachable(Exception):
     so the device's next request fails with a verdict that blames the device.
     The routes answer this with a 503 and an instruction to retry, the same
     rule the kith and the ceremony follow: reads raise, never lie.
+    """
+
+
+class ProofConfigurationError(Exception):
+    """The server's CA chain configuration is invalid, so proofs cannot be verified.
+
+    NOT a verdict on the device's certificate. If `ca_chain` is empty, does not
+    start with the configured issuer, or fails chain validation, returning
+    CERT_NOT_OURS would blame the device for a server configuration fault.
+    Routes answer this with HTTP 503 so operators inspect the server CA chain.
     """
 
 
@@ -253,8 +264,23 @@ class Proofs:
 
         try:
             cert = x509.load_pem_x509_certificate(certificate_pem)
-        except Exception:  # noqa: BLE001 - unparseable is just not ours
-            return Verdict.CERT_NOT_OURS
+        except Exception:  # noqa: BLE001 - unparseable PEM is malformed input
+            return Verdict.CERT_UNREADABLE
+
+        # Proofs is mutable for compatibility with its in-memory test and
+        # service setup. Revalidate its configured path at the trust
+        # boundary so replacing a parent after construction cannot make an
+        # issuer certificate trusted by name alone.
+        if not self.ca_chain or self.ca_chain[0] != self.ca_certificate:
+            raise ProofConfigurationError(
+                "proof CA chain is invalid; check the server CA configuration"
+            )
+        try:
+            validate_ca_chain(self.ca_chain)
+        except ValueError as exc:
+            raise ProofConfigurationError(
+                "proof CA chain is invalid; check the server CA configuration"
+            ) from exc
 
         # Issued by US, checked with the library's own routine rather than a
         # hand-rolled issuer-plus-signature comparison. Comparing issuer names
@@ -263,13 +289,6 @@ class Proofs:
         # getting the hash algorithm out of the certificate, which is Optional
         # and would be a TypeError on the one input designed to be hostile.
         try:
-            # Proofs is mutable for compatibility with its in-memory test and
-            # service setup. Revalidate its configured path at the trust
-            # boundary so replacing a parent after construction cannot make an
-            # issuer certificate trusted by name alone.
-            if not self.ca_chain or self.ca_chain[0] != self.ca_certificate:
-                return Verdict.CERT_NOT_OURS
-            validate_ca_chain(self.ca_chain)
             cert.verify_directly_issued_by(self.ca_chain[0])
         except (InvalidSignature, ValueError, TypeError):
             return Verdict.CERT_NOT_OURS

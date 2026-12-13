@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 from muster.ca import Authority
-from muster.proof import Proofs, Verdict
+from muster.proof import ProofConfigurationError, Proofs, Verdict
 
 
 NOW = dt.datetime(2026, 10, 28, 12, tzinfo=dt.timezone.utc)
@@ -199,6 +199,5 @@ def test_proofs_refuse_a_leaf_when_its_intermediate_parent_is_untrusted():
     key, leaf_pem = _issue(authority)
     challenge = proofs.challenge()
 
-    assert proofs.verify(
-        challenge.nonce, _sign(key, challenge.nonce), leaf_pem
-    ) is Verdict.CERT_NOT_OURS
+    with pytest.raises(ProofConfigurationError, match="CA configuration"):
+        proofs.verify(challenge.nonce, _sign(key, challenge.nonce), leaf_pem)
