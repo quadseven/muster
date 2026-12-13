@@ -1786,8 +1786,11 @@ class PostgresRecords:
             if held.used or held.attempts >= MAX_ATTEMPTS or held.expired_at(now):
                 return held, False
             cursor.execute(
-                "UPDATE ceremony_code SET used = true WHERE code = %s", (code,)
+                "UPDATE ceremony_code SET used = true WHERE code = %s AND NOT used",
+                (code,),
             )
+            if cursor.rowcount == 0:
+                return replace(held, used=True), False
             return replace(held, used=True), True
 
         return self._run(work)
