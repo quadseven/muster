@@ -429,9 +429,10 @@ def register(app: FastAPI, state: State, admin) -> None:
                 status_code=_STATUS[refused.outcome], detail=str(refused)
             ) from refused
 
-        # The fingerprint goes back to the DEVICE so it can show it on its own
-        # screen. That display is half of the comparison the vouch depends on -
-        # without it the administrator has nothing to check the console against.
+        # The fingerprint in the HTTP 202 response below is retained only for
+        # backward compatibility with older clients and must not be trusted by
+        # the device; current agents compute the fingerprint locally from their
+        # own keystore public key so an intermediary cannot spoof both screens.
         telemetry.event(
             "device presented",
             request_id=pending.request_id,

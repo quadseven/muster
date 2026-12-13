@@ -113,6 +113,21 @@ class EnrollmentFlowTest {
         assertEquals(1, keys.generated)
     }
 
+    @Test
+    fun theDisplayedFingerprintComesFromTheLocalKeyNotTheServer() {
+        // An active intermediary that rewrites csr_pem in transit could also
+        // return its own fingerprint in HTTP 202. The handset must ignore the
+        // server field and display the digest of its own keystore public key.
+        val replies = mutableListOf(accepted(fingerprint = "DEAD BEEF CAFE BABE"))
+        val (subject, keys, _) = flow(replies)
+
+        val outcome = subject.present("714908") as EnrollmentFlow.Step.AwaitingVouch
+        assertEquals(
+            CertificateRequest.fingerprint(keys.ensure().publicKey),
+            outcome.fingerprint,
+        )
+    }
+
     // ---- the happy path --------------------------------------------------
 
     @Test
