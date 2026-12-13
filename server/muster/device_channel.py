@@ -1291,29 +1291,7 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         # renewals for one key cannot pass the check together while different
         # devices continue to renew in parallel.
         with _renewal_guard(state, proven):
-            if armed is None:
-                with refusing(
-                    state,
-                    kith_store.Unreachable,
-                    detail="the kith store is unreachable, so muster cannot tell "
-                           "when this device last renewed. Retry.",
-                ):
-                    last = state.kith.latest_issued(proven, state.kith.now())
-                if last is not None and state.kith.now() - last < RENEWAL_SPACING:
-                    again = last + RENEWAL_SPACING
-                    state.telemetry.count(
-                        "device.renew.refused", tags=["reason:recently-issued"]
-                    )
-                    telemetry.event(
-                        "renewal refused as recently issued",
-                        key_id=proven, old_serial=f"{current.serial_number:X}",
-                        last_issued=last.isoformat(), trigger=said,
-                    )
-                    raise HTTPException(
-                        status_code=409,
-                        detail=f"a certificate was issued to this device recently; "
-                               f"renew again from {again.isoformat()}",
-                    )
+            _enforce_renewal_spacing(state, proven, current, said, armed)
 
             identity = _issue_renewal(
                 state, proven, csr.public_bytes(serialization.Encoding.DER),
@@ -1420,6 +1398,44 @@ def _renewal_guard(state: State, key_id: str):
                 state.renewal_locks[key_id] = (current_lock, left)
             else:
                 del state.renewal_locks[key_id]
+
+
+def _enforce_renewal_spacing(
+    state: State,
+    proven: str,
+    current: x509.Certificate,
+    said: str,
+    armed: short_renewal.Armed | None,
+) -> None:
+    """Enforce `RENEWAL_SPACING` unless an administrator armed a short renewal.
+
+    Fails closed with 503 if kith cannot report the latest issuance, and refuses
+    with 409 when a certificate was issued for this key within `RENEWAL_SPACING`.
+    """
+    if armed is not None:
+        return
+    with refusing(
+        state,
+        kith_store.Unreachable,
+        detail="the kith store is unreachable, so muster cannot tell "
+               "when this device last renewed. Retry.",
+    ):
+        last = state.kith.latest_issued(proven, state.kith.now())
+    if last is not None and state.kith.now() - last < RENEWAL_SPACING:
+        again = last + RENEWAL_SPACING
+        state.telemetry.count(
+            "device.renew.refused", tags=["reason:recently-issued"]
+        )
+        telemetry.event(
+            "renewal refused as recently issued",
+            key_id=proven, old_serial=f"{current.serial_number:X}",
+            last_issued=last.isoformat(), trigger=said,
+        )
+        raise HTTPException(
+            status_code=409,
+            detail=f"a certificate was issued to this device recently; "
+                   f"renew again from {again.isoformat()}",
+        )
 
 
 # What a device may say started its renewal. Anything else is logged as

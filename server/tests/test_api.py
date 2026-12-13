@@ -7516,19 +7516,9 @@ def test_the_spacing_bound_fails_closed_when_the_kith_cannot_answer(state, monke
     assert response.status_code == 503, response.text
 
 
-def test_concurrent_renewals_inside_the_spacing_bound_mint_one_certificate(
-    state, monkeypatch
-):
-    """Concurrent renewals for one device inside the spacing bound must mint
-    a single certificate, refusing the rest with 409 and cleaning up the
-    per-device lock registry afterward."""
+def _pause_first_issuance(state, monkeypatch):
+    """Wrap `state.authority.issue` so the first call pauses until released."""
     import threading
-    import time
-
-    client = _proof_client(state)
-    key, identity, key_id_ = _enrolled(state, record=True)
-    _past_renew_after(state, monkeypatch, identity)
-    before = len(state.kith.history(key_id_))
 
     in_issue = threading.Event()
     release_issue = threading.Event()
@@ -7549,6 +7539,28 @@ def test_concurrent_renewals_inside_the_spacing_bound_mint_one_certificate(
         return real_issue(*args, **kwargs)
 
     monkeypatch.setattr(state.authority, "issue", issue_pausing_first)
+    return in_issue, release_issue
+
+
+def _wait_for_renewal_waiters(state, key_id_, target, timeout=2.0):
+    """Wait until `target` renewal requests are registered for `key_id_`."""
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with state.renewal_lock:
+            entry = state.renewal_locks.get(key_id_)
+            waiters = entry[1] if entry is not None else 0
+        if waiters >= target:
+            return
+        time.sleep(0.01)
+
+
+def _run_concurrent_renewals(
+    state, client, key, identity, key_id_, in_issue, release_issue, total=5
+):
+    """Send one renewal that pauses in signing, then `total - 1` concurrent ones."""
+    import threading
 
     responses = []
     responses_lock = threading.Lock()
@@ -7563,30 +7575,41 @@ def test_concurrent_renewals_inside_the_spacing_bound_mint_one_certificate(
     first.start()
     assert in_issue.wait(timeout=5)
 
-    others = [threading.Thread(target=send_renewal) for _ in range(4)]
+    others = [threading.Thread(target=send_renewal) for _ in range(total - 1)]
     for thread in others:
         thread.start()
 
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
-        with state.renewal_lock:
-            entry = state.renewal_locks.get(key_id_)
-            waiters = entry[1] if entry is not None else 0
-        if waiters >= 5:
-            break
-        time.sleep(0.01)
-
+    _wait_for_renewal_waiters(state, key_id_, target=total)
     release_issue.set()
-    first.join(timeout=5)
-    for thread in others:
-        thread.join(timeout=5)
-    assert not first.is_alive()
-    assert all(not thread.is_alive() for thread in others)
 
+    all_threads = [first, *others]
+    for thread in all_threads:
+        thread.join(timeout=5)
+    assert all(not thread.is_alive() for thread in all_threads)
+    return responses
+
+
+def test_concurrent_renewals_inside_the_spacing_bound_mint_one_certificate(
+    state, monkeypatch
+):
+    """Concurrent renewals for one device inside the spacing bound must mint
+    a single certificate, refusing the rest with 409 and cleaning up the
+    per-device lock registry afterward."""
+    client = _proof_client(state)
+    key, identity, key_id_ = _enrolled(state, record=True)
+    _past_renew_after(state, monkeypatch, identity)
+    before = len(state.kith.history(key_id_))
+
+    in_issue, release_issue = _pause_first_issuance(state, monkeypatch)
+    responses = _run_concurrent_renewals(
+        state, client, key, identity, key_id_, in_issue, release_issue, total=5
+    )
+
+    statuses = [r.status_code for r in responses]
     created = [r for r in responses if r.status_code == 201]
     refused = [r for r in responses if r.status_code == 409]
-    assert len(created) == 1, [r.status_code for r in responses]
-    assert len(refused) == 4, [r.status_code for r in responses]
+    assert len(created) == 1, statuses
+    assert len(refused) == 4, statuses
     assert all("recently" in r.json()["detail"] for r in refused), [
         r.text for r in refused
     ]
