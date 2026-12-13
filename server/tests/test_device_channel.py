@@ -33,6 +33,7 @@ from tests.test_api import (
     Clock,
     _enrolled,
     _past_renew_after,
+    _policy_root,
     _proof_client,
 )
 
@@ -187,23 +188,6 @@ def test_an_unreachable_store_during_the_proof_keeps_its_explanation(
     assert _count(state, "proof.revocation.unreachable:1|c")
 
 
-def test_config_with_an_unreachable_role_keeps_its_explanation(state, monkeypatch):
-    client = _proof_client(state)
-    key, identity, _ = _enrolled(state, record=True)
-    _unreachable_after(state, monkeypatch, "member")
-
-    response = _signed(client, key, identity, "/v1/device/config")
-
-    assert response.status_code == 503
-    assert response.json()["detail"] == (
-        "the kith store cannot be read. The device keeps the configuration it "
-        "already has: muster refuses to answer rather than answering with a "
-        "scope it cannot confirm."
-    )
-    assert response.headers["Cache-Control"] == "no-store"
-    assert _count(state, "kith.read.refused:1|c")
-
-
 def test_config_with_no_policy_source_keeps_its_explanation(state):
     client = _proof_client(state)
     key, identity, _ = _enrolled(state, record=True)
@@ -241,16 +225,17 @@ def test_a_report_the_store_cannot_keep_keeps_its_explanation(state, monkeypatch
     assert _count(state, "device.report.refused:1|c|#reason:unreachable")
 
 
-@pytest.mark.parametrize("path,noun", [
-    ("/v1/device/wipe", "wipe"),
-    ("/v1/device/reboot", "reboot"),
+@pytest.mark.parametrize("path,noun,arm,write_method", [
+    ("/v1/device/wipe", "wipe", "set_wipe_pending", "acknowledged_wipe"),
+    ("/v1/device/reboot", "reboot", "set_reboot_requested", "acknowledged_reboot"),
 ])
-def test_an_acknowledgement_the_store_cannot_read_keeps_its_explanation(
-    state, monkeypatch, path, noun
+def test_an_acknowledgement_the_store_cannot_record_keeps_its_explanation(
+    state, monkeypatch, path, noun, arm, write_method
 ):
     client = _proof_client(state)
-    key, identity, _ = _enrolled(state, record=True)
-    _unreachable_after(state, monkeypatch, "member")
+    key, identity, key_id = _enrolled(state, record=True)
+    assert getattr(state.kith, arm)(key_id, True)
+    _unreachable_after(state, monkeypatch, write_method, calls=0)
 
     response = _signed(client, key, identity, path)
 
@@ -268,7 +253,7 @@ def test_a_renewal_the_store_cannot_confirm_keeps_its_explanation(
     state, monkeypatch, path
 ):
     client = _proof_client(state)
-    key, identity, _ = _enrolled(state, record=True)
+    key, identity, _ = _enrolled(state, record=False)
     _unreachable_after(state, monkeypatch, "member")
 
     response = _signed(client, key, identity, path, csr_pem=_csr_pem(key))
@@ -389,3 +374,71 @@ def test_the_refusal_helper_maps_an_outage_to_an_uncached_503(state):
     assert refused.value.headers == {"Cache-Control": "no-store"}
     assert refused.value.__cause__ is outage
     assert _count(state, "kith.read.refused:1|c")
+
+
+@pytest.mark.parametrize("route", [
+    "/v1/device/config",
+    "/v1/device/wipe",
+    "/v1/device/reboot",
+    "/v1/enroll/renew",
+    "/v1/device/renew",
+])
+def test_device_routes_query_member_once_per_enrolled_request(
+    state, tmp_path, monkeypatch, route
+):
+    """`_proven_device` returns the member it already read so routes do not re-query."""
+    state.policies = _policy_root(tmp_path)
+    (tmp_path / "kith.restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+    client = _proof_client(state)
+    key, identity, key_id = _enrolled(state, record=True)
+    if route == "/v1/device/wipe":
+        assert state.kith.set_wipe_pending(key_id, True)
+    elif route == "/v1/device/reboot":
+        assert state.kith.set_reboot_requested(key_id, True)
+    elif route in ("/v1/enroll/renew", "/v1/device/renew"):
+        _past_renew_after(state, monkeypatch, identity)
+
+    real_member = state.kith.member
+    member_calls = 0
+
+    def counting_member(target_key_id):
+        nonlocal member_calls
+        member_calls += 1
+        return real_member(target_key_id)
+
+    monkeypatch.setattr(state.kith, "member", counting_member)
+
+    extra = (
+        {"csr_pem": _csr_pem(key)}
+        if route in ("/v1/enroll/renew", "/v1/device/renew")
+        else {}
+    )
+    response = _signed(client, key, identity, route, **extra)
+
+    expected_status = 201 if route in ("/v1/enroll/renew", "/v1/device/renew") else 200
+    assert response.status_code == expected_status, response.text
+    assert member_calls == 1, f"{route} issued {member_calls} state.kith.member calls"
+
+
+def test_renewal_recovers_unrecorded_certificate_with_fallback_member_read(
+    state, monkeypatch
+):
+    """When `_proven_device` sees no row and queues `_record_presented`, renewal drains it."""
+    client = _proof_client(state)
+    key, identity, _ = _enrolled(state, record=False)
+    _past_renew_after(state, monkeypatch, identity)
+
+    real_member = state.kith.member
+    member_calls = 0
+
+    def counting_member(target_key_id):
+        nonlocal member_calls
+        member_calls += 1
+        return real_member(target_key_id)
+
+    monkeypatch.setattr(state.kith, "member", counting_member)
+
+    response = _signed(client, key, identity, "/v1/enroll/renew", csr_pem=_csr_pem(key))
+
+    assert response.status_code == 201, response.text
+    assert member_calls == 2
