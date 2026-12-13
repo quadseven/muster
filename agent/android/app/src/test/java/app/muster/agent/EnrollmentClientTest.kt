@@ -132,7 +132,34 @@ class EnrollmentClientTest {
         val transport = FakeTransport(throwing = java.net.UnknownHostException("muster.invalid"))
         val outcome = EnrollmentClient(transport).present("1", "c", "d")
         assertTrue(outcome is EnrollmentClient.Presented.Unreachable)
-        assertTrue((outcome as EnrollmentClient.Presented.Unreachable).detail.contains("muster.invalid"))
+        val detail = (outcome as EnrollmentClient.Presented.Unreachable).detail
+        assertEquals("UnknownHostException", detail)
+        assertFalse(detail.contains("muster.invalid"))
+    }
+
+    @Test
+    fun aNetworkFailureDuringCollectDoesNotLeakRequestId() {
+        val secretRequestId = "req-secret-96bit-bearer-token"
+        val transport = FakeTransport(
+            throwing = java.io.IOException(
+                "GET https://enroll.muster.example/v1/enroll/requests/$secretRequestId/identity failed"
+            )
+        )
+        val outcome = EnrollmentClient(transport).collect(secretRequestId)
+        assertTrue(outcome is EnrollmentClient.Collected.Unreachable)
+        val detail = (outcome as EnrollmentClient.Collected.Unreachable).detail
+        assertEquals("IOException", detail)
+        assertFalse(detail.contains(secretRequestId))
+    }
+
+    @Test
+    fun anAnonymousExceptionFallsBackToFixedName() {
+        val anonymous = object : Exception("sensitive message") {}
+        val presented = EnrollmentClient(FakeTransport(throwing = anonymous)).present("1", "c", "d")
+        assertEquals("Exception", (presented as EnrollmentClient.Presented.Unreachable).detail)
+
+        val collected = EnrollmentClient(FakeTransport(throwing = anonymous)).collect("req-secret")
+        assertEquals("Exception", (collected as EnrollmentClient.Collected.Unreachable).detail)
     }
 
     // ---- collecting ------------------------------------------------------

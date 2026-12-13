@@ -1,7 +1,9 @@
 package app.muster.agent
 
 import app.muster.agent.ProvisioningPolicy.Mode
+import app.muster.agent.ProvisioningPolicy.PairingCode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -153,5 +155,48 @@ class ProvisioningPolicyTest {
             ProvisioningPolicy.MAX_PAIRING_CODE,
             ProvisioningPolicy.pairingCode("x".repeat(ProvisioningPolicy.MAX_PAIRING_CODE))?.length,
         )
+    }
+
+    @Test
+    fun parsePairingCodeDistinguishesAbsentFromValid() {
+        assertEquals(PairingCode.Absent, ProvisioningPolicy.parsePairingCode(null))
+        assertEquals(PairingCode.Absent, ProvisioningPolicy.parsePairingCode(""))
+        assertEquals(PairingCode.Absent, ProvisioningPolicy.parsePairingCode("   \t\n"))
+
+        assertEquals(PairingCode.Valid("482913"), ProvisioningPolicy.parsePairingCode("482913"))
+        assertEquals(PairingCode.Valid("482913"), ProvisioningPolicy.parsePairingCode("  482913\n"))
+        val scanned = "kM7-xQ2fPl9aB3cD4eF5gH6iJ7kL8mN0oPqRsTuVwXy"
+        assertEquals(PairingCode.Valid(scanned), ProvisioningPolicy.parsePairingCode(scanned))
+        val maxLen = "x".repeat(ProvisioningPolicy.MAX_PAIRING_CODE)
+        assertEquals(PairingCode.Valid(maxLen), ProvisioningPolicy.parsePairingCode(maxLen))
+    }
+
+    @Test
+    fun parsePairingCodeMarksOversizedInputMalformedWithoutLeakingValue() {
+        val oversized = "z".repeat(ProvisioningPolicy.MAX_PAIRING_CODE + 1)
+        val result = ProvisioningPolicy.parsePairingCode(oversized)
+        assertTrue(result is PairingCode.Malformed)
+        val reason = (result as PairingCode.Malformed).reason
+        assertTrue(reason.isNotBlank())
+        assertFalse(reason.contains(oversized))
+    }
+
+    @Test
+    fun parsePairingCodeMarksWhitespaceAndControlCharsMalformedWithoutLeakingValue() {
+        val badInputs = listOf(
+            "482 913",
+            "482\t913",
+            "48\n2913",
+            "48\u00002913",
+            "48\u007F2913",
+            "48\u00E92913",
+        )
+        for (raw in badInputs) {
+            val result = ProvisioningPolicy.parsePairingCode(raw)
+            assertTrue("expected Malformed for input", result is PairingCode.Malformed)
+            val reason = (result as PairingCode.Malformed).reason
+            assertTrue(reason.isNotBlank())
+            assertFalse(reason.contains(raw))
+        }
     }
 }
