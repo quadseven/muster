@@ -1186,68 +1186,74 @@ def test_report_freshness_uses_report_time_not_last_seen(state, monkeypatch):
     assert_freshness("stale")
 
 
-def test_roll_uses_report_summaries_and_matches_full_report_payload_byte_for_byte(
-    state, monkeypatch
-):
-    """GET /v1/kith reads summaries without changing its JSON payload or detail route."""
-    import json
+_INSTALL_OK_STEPS = [{"name": "install-apps", "outcome": "ok", "concerns": []}]
 
+
+def _roll_world(state, monkeypatch):
+    """Three enrolled devices: a full report, a report with null fields, no report."""
     from muster import routes_kith
 
     now = [dt.datetime.now(dt.timezone.utc)]
     state.kith = kith_store.Kith(kith_store.MemoryRecords(), clock=lambda: now[0])
     monkeypatch.setattr(routes_kith, "CHECK_IN_STALE_AFTER_PERIODS", 2)
     client = _proof_client(state)
-
     key_full, id_full, dev_full = _enrolled(state, record=True)
     key_nulls, id_nulls, dev_nulls = _enrolled(state, record=True)
     _, _, dev_none = _enrolled(state, record=True)
 
-    assert (
-        _send_report(
-            client,
-            key_nulls,
-            id_nulls,
-            steps=[{"name": "install-apps", "outcome": "ok", "concerns": []}],
-            packages=[{"package": "app.example.companion", "version_code": 78}],
-            security_patch=None,
-            build_id=None,
-            pending_update=None,
-        ).status_code
-        == 202
+    nulls = _send_report(
+        client, key_nulls, id_nulls, steps=_INSTALL_OK_STEPS,
+        packages=[{"package": "app.example.companion", "version_code": 78}],
+        security_patch=None, build_id=None, pending_update=None,
     )
+    assert nulls.status_code == 202
     now[0] += dt.timedelta(seconds=2000)
-    assert (
-        _send_report(
-            client,
-            key_full,
-            id_full,
-            steps=[{"name": "install-apps", "outcome": "ok", "concerns": []}],
-            packages=[{"package": "app.example.companion", "version_code": 152}],
-            security_patch="2026-10-05",
-            build_id="TQ3A.230901.001",
-            pending_update=False,
-        ).status_code
-        == 202
+    full = _send_report(
+        client, key_full, id_full, steps=_INSTALL_OK_STEPS,
+        packages=[{"package": "app.example.companion", "version_code": 152}],
+        security_patch="2026-10-05", build_id="TQ3A.230901.001", pending_update=False,
     )
+    assert full.status_code == 202
     now[0] += dt.timedelta(seconds=1)
     state.kith.seen(dev_full, interval_s=900)
     state.kith.seen(dev_nulls, interval_s=900)
     state.kith.flush()
+    return client, now[0], dev_full, dev_nulls, dev_none
+
+
+def _expected_roll_body(state, now):
+    """The roll as the full-report path serialises it, for a byte comparison."""
+    import json
+
+    from muster import routes_kith
 
     full_reports = state.kith.reports()
-    members = state.kith.roll()
-    expected_body = json.dumps(
+    return json.dumps(
         {
             "store": state.kith.status(),
             "devices": [
-                routes_kith._member(m, full_reports.get(m.device.key_id), now[0])
-                for m in members
+                routes_kith._member(m, full_reports.get(m.device.key_id), now)
+                for m in state.kith.roll()
             ],
             "unrecorded": [],
         },
         separators=(",", ":"),
     ).encode()
+
+
+def _assert_roll_row(row, security_patch, build_id, pending_update, freshness):
+    assert row["security_patch"] == security_patch
+    assert row["build_id"] == build_id
+    assert row["pending_update"] is pending_update
+    assert row["report_freshness"] == freshness
+
+
+def test_roll_uses_report_summaries_and_matches_full_report_payload_byte_for_byte(
+    state, monkeypatch
+):
+    """GET /v1/kith reads summaries without changing its JSON payload or detail route."""
+    client, now, dev_full, dev_nulls, dev_none = _roll_world(state, monkeypatch)
+    expected_body = _expected_roll_body(state, now)
 
     def _forbid_full_reports():
         raise AssertionError("GET /v1/kith must call report_summaries(), not reports()")
@@ -1259,27 +1265,14 @@ def test_roll_uses_report_summaries_and_matches_full_report_payload_byte_for_byt
     assert roll_response.content == expected_body
 
     by_id = {d["key_id"]: d for d in roll_response.json()["devices"]}
-    assert by_id[dev_full]["security_patch"] == "2026-10-05"
-    assert by_id[dev_full]["build_id"] == "TQ3A.230901.001"
-    assert by_id[dev_full]["pending_update"] is False
-    assert by_id[dev_full]["report_freshness"] == "fresh"
-
-    assert by_id[dev_nulls]["security_patch"] is None
-    assert by_id[dev_nulls]["build_id"] is None
-    assert by_id[dev_nulls]["pending_update"] is None
-    assert by_id[dev_nulls]["report_freshness"] == "stale"
-
-    assert by_id[dev_none]["security_patch"] is None
-    assert by_id[dev_none]["build_id"] is None
-    assert by_id[dev_none]["pending_update"] is None
-    assert by_id[dev_none]["report_freshness"] == "unknown"
+    _assert_roll_row(by_id[dev_full], "2026-10-05", "TQ3A.230901.001", False, "fresh")
+    _assert_roll_row(by_id[dev_nulls], None, None, None, "stale")
+    _assert_roll_row(by_id[dev_none], None, None, None, "unknown")
 
     detail_response = client.get(f"/v1/kith/{dev_full}", cookies=ADMIN)
     assert detail_response.status_code == 200
     detail = detail_response.json()
-    assert detail["report"]["steps"] == [
-        {"name": "install-apps", "outcome": "ok", "concerns": []}
-    ]
+    assert detail["report"]["steps"] == _INSTALL_OK_STEPS
     assert detail["report"]["packages"] == [
         {"package": "app.example.companion", "version_code": 152}
     ]
