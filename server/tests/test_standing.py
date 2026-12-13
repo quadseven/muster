@@ -34,6 +34,7 @@ from muster import kith as kith_store
 from muster import policy
 from muster.enroll import fingerprint, key_id
 from muster.kith import Certificate, Device, Kith, MemoryRecords
+from muster.proof import payload_digest, signing_message
 from tests.test_api import (
     ADMIN,
     _collect_identity,
@@ -277,23 +278,25 @@ def enrolled(tmp_path):
     return Enrolled(client, key, device_key, _collect_identity(client, state), clock)
 
 
-def _proof(enrolled: Enrolled) -> dict:
+def _proof(enrolled: Enrolled, path: str) -> dict:
     nonce = enrolled.client.post("/v1/auth/challenge", json={}).json()["nonce"]
+    message = signing_message(nonce, "POST", path, payload_digest({}))
     return {
         "nonce": nonce,
         "signature_b64": base64.b64encode(
-            enrolled.device_key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
+            enrolled.device_key.sign(message, ec.ECDSA(hashes.SHA256()))
         ).decode(),
         "certificate_pem": enrolled.identity.certificate_pem.decode(),
+        "proof_version": 2,
     }
 
 
 def _on_route(enrolled: Enrolled, verb: str):
     client = enrolled.client
     if verb == "ack_wipe":
-        return client.post("/v1/device/wipe", json=_proof(enrolled))
+        return client.post("/v1/device/wipe", json=_proof(enrolled, "/v1/device/wipe"))
     if verb == "ack_reboot":
-        return client.post("/v1/device/reboot", json=_proof(enrolled))
+        return client.post("/v1/device/reboot", json=_proof(enrolled, "/v1/device/reboot"))
     path, body = {
         "revoke": ("revoke", {"revoked": True}),
         "readmit": ("revoke", {"revoked": False}),

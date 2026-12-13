@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 from muster.ca import Authority
-from muster.proof import Proofs, Verdict
+from muster.proof import Proofs, Verdict, payload_digest, signing_message
 
 
 class Clock:
@@ -65,8 +65,41 @@ def _enrolled(ca, name="pixel-6a-new", valid_days=90):
     return key, identity.certificate_pem
 
 
-def _sign(key, nonce: str) -> bytes:
-    return key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
+_DEFAULT_METHOD = "POST"
+_DEFAULT_PATH = "/v1/auth/verify"
+_EMPTY_DIGEST = payload_digest({})
+
+
+def _sign(
+    key,
+    nonce: str,
+    method: str = _DEFAULT_METHOD,
+    path: str = _DEFAULT_PATH,
+    digest: str = _EMPTY_DIGEST,
+) -> bytes:
+    message = signing_message(nonce, method, path, digest)
+    return key.sign(message, ec.ECDSA(hashes.SHA256()))
+
+
+def _verify(
+    proofs: Proofs,
+    nonce: str,
+    signature: bytes,
+    cert_pem: bytes,
+    method: str = _DEFAULT_METHOD,
+    path: str = _DEFAULT_PATH,
+    digest: str = _EMPTY_DIGEST,
+    proof_version: int | None = 2,
+) -> Verdict:
+    return proofs.verify(
+        nonce,
+        signature,
+        cert_pem,
+        method=method,
+        path=path,
+        payload_sha256=digest,
+        proof_version=proof_version,
+    )
 
 
 # ---- the happy path ------------------------------------------------------
@@ -75,7 +108,7 @@ def _sign(key, nonce: str) -> bytes:
 def test_an_enrolled_device_proves_possession(proofs, ca):
     key, cert_pem = _enrolled(ca)
     challenge = proofs.challenge()
-    assert proofs.verify(challenge.nonce, _sign(key, challenge.nonce), cert_pem) is Verdict.OK
+    assert _verify(proofs, challenge.nonce, _sign(key, challenge.nonce), cert_pem) is Verdict.OK
 
 
 def test_the_nonce_is_unguessable_and_unique(proofs):
@@ -94,8 +127,8 @@ def test_a_nonce_cannot_be_replayed(proofs, ca):
     challenge = proofs.challenge()
     signature = _sign(key, challenge.nonce)
 
-    assert proofs.verify(challenge.nonce, signature, cert_pem) is Verdict.OK
-    assert proofs.verify(challenge.nonce, signature, cert_pem) is Verdict.NO_SUCH_NONCE
+    assert _verify(proofs, challenge.nonce, signature, cert_pem) is Verdict.OK
+    assert _verify(proofs, challenge.nonce, signature, cert_pem) is Verdict.NO_SUCH_NONCE
 
 
 def test_a_failed_attempt_also_consumes_the_nonce(proofs, ca):
@@ -104,8 +137,48 @@ def test_a_failed_attempt_also_consumes_the_nonce(proofs, ca):
     _key, cert_pem = _enrolled(ca)
     challenge = proofs.challenge()
 
-    assert proofs.verify(challenge.nonce, b"rubbish", cert_pem) is Verdict.BAD_SIGNATURE
-    assert proofs.verify(challenge.nonce, b"rubbish", cert_pem) is Verdict.NO_SUCH_NONCE
+    assert _verify(proofs, challenge.nonce, b"rubbish", cert_pem) is Verdict.BAD_SIGNATURE
+    assert _verify(proofs, challenge.nonce, b"rubbish", cert_pem) is Verdict.NO_SUCH_NONCE
+
+
+def test_bound_proof_rejects_wrong_path_method_or_payload_digest(proofs, ca):
+    """A v2 proof binds method, path, nonce, and canonical payload digest."""
+    key, cert_pem = _enrolled(ca)
+    digest = payload_digest({"name": "wallpaper.png"})
+    other_digest = payload_digest({"name": "other.apk"})
+
+    cases = [
+        ("POST", "/v1/device/config", digest),
+        ("GET", "/v1/auth/verify", digest),
+        ("POST", "/v1/auth/verify", other_digest),
+    ]
+    for method, path, checked_digest in cases:
+        challenge = proofs.challenge()
+        sig = _sign(key, challenge.nonce, "POST", "/v1/auth/verify", digest)
+        verdict = _verify(
+            proofs, challenge.nonce, sig, cert_pem, method, path, checked_digest
+        )
+        assert verdict is Verdict.BAD_SIGNATURE
+        # Failed verification consumes the nonce.
+        replay = _verify(
+            proofs, challenge.nonce, sig, cert_pem, "POST", "/v1/auth/verify", digest
+        )
+        assert replay is Verdict.NO_SUCH_NONCE
+
+
+def test_bound_proof_rejects_missing_binding_or_unknown_version(proofs, ca):
+    """Missing binding fields or unsupported proof_version fail closed."""
+    key, cert_pem = _enrolled(ca)
+    for kwargs in (
+        {"method": None, "path": "/v1/auth/verify", "payload_sha256": _EMPTY_DIGEST, "proof_version": 2},
+        {"method": "POST", "path": None, "payload_sha256": _EMPTY_DIGEST, "proof_version": 2},
+        {"method": "POST", "path": "/v1/auth/verify", "payload_sha256": None, "proof_version": 2},
+        {"method": "POST", "path": "/v1/auth/verify", "payload_sha256": _EMPTY_DIGEST, "proof_version": 3},
+        {"method": "POST", "path": "/v1/auth/verify", "payload_sha256": _EMPTY_DIGEST, "proof_version": None},
+    ):
+        challenge = proofs.challenge()
+        sig = _sign(key, challenge.nonce)
+        assert proofs.verify(challenge.nonce, sig, cert_pem, **kwargs) is Verdict.BAD_SIGNATURE
 
 
 def test_a_self_signed_certificate_is_refused(proofs):
@@ -311,7 +384,7 @@ def test_a_nonce_is_spent_once_when_two_instances_verify_it_together(ca):
             replica, nonce=challenge.nonce, signed=signature, gate=start, out=verdicts
         ):
             gate.wait()
-            out.append(replica.verify(nonce, signed, cert_pem))
+            out.append(_verify(replica, nonce, signed, cert_pem))
 
         threads = [threading.Thread(target=answer, args=(r,)) for r in replicas]
         for thread in threads:
@@ -368,7 +441,7 @@ def test_challenge_cap_enforced_and_recovers_after_consumption_or_expiry(clock, 
         proofs.challenge()
 
     # Consuming one nonce frees a slot immediately.
-    assert proofs.verify(first.nonce, _sign(key, first.nonce), cert_pem) is Verdict.OK
+    assert _verify(proofs, first.nonce, _sign(key, first.nonce), cert_pem) is Verdict.OK
     proofs.challenge()
     with pytest.raises(ChallengesFull):
         proofs.challenge()

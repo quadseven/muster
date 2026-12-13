@@ -40,7 +40,7 @@ from muster.enroll import (
     Enrollment,
     fingerprint,
 )
-from muster.proof import Proofs
+from muster.proof import Proofs, payload_digest, signing_message
 from muster.revocation import CLOCK_SKEW, FRESHNESS
 from tests.conftest import FakeProvider
 
@@ -321,12 +321,19 @@ def _device_holding(authority):
     return key, identity.certificate_pem.decode()
 
 
-def _signed_answer(key, certificate_pem, nonce):
-    signature = key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
+def _signed_answer(
+    key, certificate_pem, nonce, path="/v1/auth/verify", method="POST", **extra
+):
+    digest = payload_digest(extra)
+    signature = key.sign(
+        signing_message(nonce, method, path, digest), ec.ECDSA(hashes.SHA256())
+    )
     return {
         "nonce": nonce,
         "signature_b64": base64.b64encode(signature).decode(),
         "certificate_pem": certificate_pem,
+        "proof_version": 2,
+        **extra,
     }
 
 
@@ -812,12 +819,10 @@ def test_a_device_proves_possession_over_http(state):
     identity = state.authority.issue(csr.public_bytes(serialization.Encoding.DER), "pixel")
 
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    signature = key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-    response = client.post("/v1/auth/verify", json={
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(signature).decode(),
-        "certificate_pem": identity.certificate_pem.decode(),
-    })
+    response = client.post(
+        "/v1/auth/verify",
+        json=_signed_answer(key, identity.certificate_pem.decode(), nonce),
+    )
     assert response.status_code == 200
     assert response.json()["verdict"] == "ok"
 
@@ -840,12 +845,10 @@ def test_an_unrecognised_certificate_is_401_not_403(state):
     ).public_bytes(serialization.Encoding.PEM)
 
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    signature = key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-    response = client.post("/v1/auth/verify", json={
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(signature).decode(),
-        "certificate_pem": selfsigned.decode(),
-    })
+    response = client.post(
+        "/v1/auth/verify",
+        json=_signed_answer(key, selfsigned.decode(), nonce),
+    )
     assert response.status_code == 401
 
 
@@ -1025,33 +1028,26 @@ def _collect_identity(client, state, request_id=None):
 
 def _fetch_config(client, key, identity):
     """The whole exchange a device makes: challenge, sign, fetch."""
-    import base64
-
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    signature = key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
     return client.post(
         "/v1/device/config",
-        json={
-            "nonce": nonce,
-            "signature_b64": base64.b64encode(signature).decode(),
-            "certificate_pem": identity.certificate_pem.decode(),
-        },
+        json=_signed_answer(
+            key, identity.certificate_pem.decode(), nonce, path="/v1/device/config"
+        ),
     )
 
 
 def _send_diagnostics(client, key, identity, diagnostics):
-    import base64
-
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    signature = key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
     return client.post(
         "/v1/device/diagnostics",
-        json={
-            "nonce": nonce,
-            "signature_b64": base64.b64encode(signature).decode(),
-            "certificate_pem": identity.certificate_pem.decode(),
-            "diagnostics": diagnostics,
-        },
+        json=_signed_answer(
+            key,
+            identity.certificate_pem.decode(),
+            nonce,
+            path="/v1/device/diagnostics",
+            diagnostics=diagnostics,
+        ),
     )
 
 
@@ -1142,26 +1138,26 @@ def _send_report(
     client, key, identity, steps, packages,
     security_patch=None, build_id=None, pending_update=None,
 ):
-    import base64
-
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    signature = key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-    body = {
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(signature).decode(),
-        "certificate_pem": identity.certificate_pem.decode(),
+    extra = {
         "steps": steps,
         "packages": packages,
     }
     if security_patch is not None:
-        body["security_patch"] = security_patch
+        extra["security_patch"] = security_patch
     if build_id is not None:
-        body["build_id"] = build_id
+        extra["build_id"] = build_id
     if pending_update is not None:
-        body["pending_update"] = pending_update
+        extra["pending_update"] = pending_update
     return client.post(
         "/v1/device/report",
-        json=body,
+        json=_signed_answer(
+            key,
+            identity.certificate_pem.decode(),
+            nonce,
+            path="/v1/device/report",
+            **extra,
+        ),
     )
 
 
@@ -1288,6 +1284,119 @@ def test_report_freshness_uses_report_time_not_last_seen(state, monkeypatch):
     state.kith.seen(device_id, interval_s=900)
     state.kith.flush()
     assert_freshness("stale")
+
+
+_INSTALL_OK_STEPS = [{"name": "install-apps", "outcome": "ok", "concerns": []}]
+
+
+def _roll_world(state, monkeypatch):
+    """Three enrolled devices: a full report, a report with null fields, no report."""
+    from muster import routes_kith
+
+    now = [dt.datetime.now(dt.timezone.utc)]
+    state.kith = kith_store.Kith(kith_store.MemoryRecords(), clock=lambda: now[0])
+    monkeypatch.setattr(routes_kith, "CHECK_IN_STALE_AFTER_PERIODS", 2)
+    client = _proof_client(state)
+    key_full, id_full, dev_full = _enrolled(state, record=True)
+    key_nulls, id_nulls, dev_nulls = _enrolled(state, record=True)
+    _, _, dev_none = _enrolled(state, record=True)
+
+    nulls = _send_report(
+        client, key_nulls, id_nulls, steps=_INSTALL_OK_STEPS,
+        packages=[{"package": "app.example.companion", "version_code": 78}],
+        security_patch=None, build_id=None, pending_update=None,
+    )
+    assert nulls.status_code == 202
+    now[0] += dt.timedelta(seconds=2000)
+    full = _send_report(
+        client, key_full, id_full, steps=_INSTALL_OK_STEPS,
+        packages=[{"package": "app.example.companion", "version_code": 152}],
+        security_patch="2026-10-05", build_id="TQ3A.230901.001", pending_update=False,
+    )
+    assert full.status_code == 202
+    now[0] += dt.timedelta(seconds=1)
+    state.kith.seen(dev_full, interval_s=900)
+    state.kith.seen(dev_nulls, interval_s=900)
+    state.kith.flush()
+    return client, now[0], dev_full, dev_nulls, dev_none
+
+
+def _expected_roll_body(state, now):
+    """The roll as the full-report path serialises it, for a byte comparison."""
+    import json
+
+    from muster import routes_kith
+
+    full_reports = state.kith.reports()
+    return json.dumps(
+        {
+            "store": state.kith.status(),
+            "devices": [
+                routes_kith._member(m, full_reports.get(m.device.key_id), now)
+                for m in state.kith.roll()
+            ],
+            "unrecorded": [],
+        },
+        separators=(",", ":"),
+    ).encode()
+
+
+def _assert_roll_row(row, security_patch, build_id, pending_update, freshness):
+    assert row["security_patch"] == security_patch
+    assert row["build_id"] == build_id
+    assert row["pending_update"] is pending_update
+    assert row["report_freshness"] == freshness
+
+
+def test_roll_uses_report_summaries_and_matches_full_report_payload_byte_for_byte(
+    state, monkeypatch
+):
+    """GET /v1/kith reads summaries without changing its JSON payload or detail route."""
+    client, now, dev_full, dev_nulls, dev_none = _roll_world(state, monkeypatch)
+    expected_body = _expected_roll_body(state, now)
+
+    def _forbid_full_reports():
+        raise AssertionError("GET /v1/kith must call report_summaries(), not reports()")
+
+    monkeypatch.setattr(state.kith, "reports", _forbid_full_reports)
+
+    roll_response = client.get("/v1/kith", cookies=ADMIN)
+    assert roll_response.status_code == 200
+    assert roll_response.content == expected_body
+
+    by_id = {d["key_id"]: d for d in roll_response.json()["devices"]}
+    _assert_roll_row(by_id[dev_full], "2026-10-05", "TQ3A.230901.001", False, "fresh")
+    _assert_roll_row(by_id[dev_nulls], None, None, None, "stale")
+    _assert_roll_row(by_id[dev_none], None, None, None, "unknown")
+
+    detail_response = client.get(f"/v1/kith/{dev_full}", cookies=ADMIN)
+    assert detail_response.status_code == 200
+    detail = detail_response.json()
+    assert detail["report"]["steps"] == _INSTALL_OK_STEPS
+    assert detail["report"]["packages"] == [
+        {"package": "app.example.companion", "version_code": 152}
+    ]
+    assert isinstance(detail["drift"], dict)
+    assert "known" in detail["drift"]
+
+
+def test_roll_returns_503_when_report_summaries_is_unreachable(monkeypatch):
+    """A store failure on report_summaries() returns 503 even if roll() succeeded."""
+    from tests.test_kith import Breakable
+
+    records = Breakable()
+    state, _ = _kith_state(records=records)
+    client = TestClient(create_app(state))
+    _enroll(client, name="Pixel 6a")
+
+    def _fail_summaries():
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(records, "report_summaries", _fail_summaries)
+
+    response = client.get("/v1/kith", cookies=ADMIN)
+    assert response.status_code == 503
+    assert "unreachable" in response.json()["detail"]
 
 
 def test_a_device_that_never_reported_shows_no_report_rather_than_an_empty_one(state):
@@ -1619,12 +1728,10 @@ def test_a_device_that_cannot_prove_itself_gets_no_configuration(state, tmp_path
     ).public_bytes(serialization.Encoding.PEM)
 
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    signature = key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-    response = client.post("/v1/device/config", json={
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(signature).decode(),
-        "certificate_pem": selfsigned.decode(),
-    })
+    response = client.post(
+        "/v1/device/config",
+        json=_signed_answer(key, selfsigned.decode(), nonce, path="/v1/device/config"),
+    )
 
     assert response.status_code == 401
     assert "DISALLOW_SAFE_BOOT" not in response.text
@@ -1648,13 +1755,9 @@ def test_a_nonce_cannot_be_replayed_to_fetch_twice(state, tmp_path):
     key, identity, _ = _enrolled(state)
 
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    body = {
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(
-            key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-        ).decode(),
-        "certificate_pem": identity.certificate_pem.decode(),
-    }
+    body = _signed_answer(
+        key, identity.certificate_pem.decode(), nonce, path="/v1/device/config"
+    )
     assert client.post("/v1/device/config", json=body).status_code == 200
     assert client.post("/v1/device/config", json=body).status_code == 400
 
@@ -2990,13 +3093,10 @@ def test_a_proof_of_possession_moves_last_seen():
         .public_bytes(serialization.Encoding.DER),
         "Pixel 6a",
     )
-    verified = client.post("/v1/auth/verify", json={
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(
-            key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-        ).decode(),
-        "certificate_pem": certificate.certificate_pem.decode(),
-    })
+    verified = client.post(
+        "/v1/auth/verify",
+        json=_signed_answer(key, certificate.certificate_pem.decode(), nonce),
+    )
     assert verified.json()["verdict"] == "ok"
 
     after = client.get("/v1/kith", cookies=ADMIN).json()["devices"][0]
@@ -4067,18 +4167,16 @@ def test_a_provider_with_nobody_allowed_refuses_to_start(monkeypatch, tmp_path):
 
 def _fetch_asset(client, key, identity, name):
     """The whole exchange a device makes for one asset."""
-    import base64
-
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    signature = key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
     return client.post(
         "/v1/device/asset",
-        json={
-            "nonce": nonce,
-            "signature_b64": base64.b64encode(signature).decode(),
-            "certificate_pem": identity.certificate_pem.decode(),
-            "name": name,
-        },
+        json=_signed_answer(
+            key,
+            identity.certificate_pem.decode(),
+            nonce,
+            path="/v1/device/asset",
+            name=name,
+        ),
     )
 
 
@@ -4333,14 +4431,13 @@ def test_a_device_cannot_choose_its_own_role(state, tmp_path):
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
     served = client.post(
         "/v1/device/config",
-        json={
-            "nonce": nonce,
-            "signature_b64": base64.b64encode(
-                key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-            ).decode(),
-            "certificate_pem": identity.certificate_pem.decode(),
-            "role": "zippie",
-        },
+        json=_signed_answer(
+            key,
+            identity.certificate_pem.decode(),
+            nonce,
+            path="/v1/device/config",
+            role="zippie",
+        ),
     ).json()["files"]
     assert "app-config" not in served, "a device talked its way into a role"
 
@@ -4599,13 +4696,12 @@ def test_a_kith_outage_does_not_500_the_device_config_route(state, tmp_path, mon
     monkeypatch.setattr(state.kith, "member", unreadable)
 
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    response = client.post("/v1/device/config", json={
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(
-            key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-        ).decode(),
-        "certificate_pem": identity.certificate_pem.decode(),
-    })
+    response = client.post(
+        "/v1/device/config",
+        json=_signed_answer(
+            key, identity.certificate_pem.decode(), nonce, path="/v1/device/config"
+        ),
+    )
 
     assert response.status_code == 503, (
         f"expected a deliberate 503, got {response.status_code} - a kith outage "
@@ -4667,13 +4763,12 @@ def _fetch_config(client, key, identity):
     import base64
 
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    return client.post("/v1/device/config", json={
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(
-            key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-        ).decode(),
-        "certificate_pem": identity.certificate_pem.decode(),
-    })
+    return client.post(
+        "/v1/device/config",
+        json=_signed_answer(
+            key, identity.certificate_pem.decode(), nonce, path="/v1/device/config"
+        ),
+    )
 
 
 def test_a_wipe_pending_device_is_served_the_wipe_rather_than_refused(
@@ -4778,13 +4873,12 @@ def _acknowledge_wipe(client, key, identity):
     import base64
 
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    return client.post("/v1/device/wipe", json={
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(
-            key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-        ).decode(),
-        "certificate_pem": identity.certificate_pem.decode(),
-    })
+    return client.post(
+        "/v1/device/wipe",
+        json=_signed_answer(
+            key, identity.certificate_pem.decode(), nonce, path="/v1/device/wipe"
+        ),
+    )
 
 
 def test_calling_off_an_erase_puts_a_revoked_device_back_to_revoked(
@@ -4891,13 +4985,12 @@ def test_an_unreachable_store_refuses_a_wipe_acknowledgement_rather_than_crashin
         ),
     ):
         nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-        response = client.post("/v1/device/wipe", json={
-            "nonce": nonce,
-            "signature_b64": base64.b64encode(
-                key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-            ).decode(),
-            "certificate_pem": identity.certificate_pem.decode(),
-        })
+        response = client.post(
+            "/v1/device/wipe",
+            json=_signed_answer(
+                key, identity.certificate_pem.decode(), nonce, path="/v1/device/wipe"
+            ),
+        )
 
     assert calls["n"] == 1, (
         "expected exactly one state.kith.member call (_proven_device reused by "
@@ -5046,13 +5139,12 @@ def test_a_reboot_requested_device_can_acknowledge_it(state, tmp_path):
     client, key, identity, key_id = _reboot_requested_device(state, tmp_path)
 
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    response = client.post("/v1/device/reboot", json={
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(
-            key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-        ).decode(),
-        "certificate_pem": identity.certificate_pem.decode(),
-    })
+    response = client.post(
+        "/v1/device/reboot",
+        json=_signed_answer(
+            key, identity.certificate_pem.decode(), nonce, path="/v1/device/reboot"
+        ),
+    )
 
     assert response.status_code == 200
     assert response.json() == {"key_id": key_id, "reboot_acknowledged": True}
@@ -5067,13 +5159,12 @@ def test_acknowledging_a_reboot_that_was_never_requested_is_a_409(state, tmp_pat
     identity = _collect_identity(client, state)
 
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    response = client.post("/v1/device/reboot", json={
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(
-            key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-        ).decode(),
-        "certificate_pem": identity.certificate_pem.decode(),
-    })
+    response = client.post(
+        "/v1/device/reboot",
+        json=_signed_answer(
+            key, identity.certificate_pem.decode(), nonce, path="/v1/device/reboot"
+        ),
+    )
 
     assert response.status_code == 409
     assert "reboot" in response.json()["detail"]
@@ -5097,16 +5188,20 @@ def test_a_revoked_device_is_refused_on_every_route_it_can_reach(
     client, key, identity, _key_id = _revoked_device(state, tmp_path)
 
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    response = client.request(method, path, json={
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(
-            key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-        ).decode(),
-        "certificate_pem": identity.certificate_pem.decode(),
-        "diagnostics": [],
-        "steps": [],
-        "packages": [],
-    })
+    response = client.request(
+        method,
+        path,
+        json=_signed_answer(
+            key,
+            identity.certificate_pem.decode(),
+            nonce,
+            path=path,
+            method=method,
+            diagnostics=[],
+            steps=[],
+            packages=[],
+        ),
+    )
 
     assert response.status_code == 403, (
         f"{method} {path} answered {response.status_code} to a revoked device"
@@ -5131,9 +5226,19 @@ def test_a_revoked_device_holds_a_certificate_that_is_still_perfectly_valid(
     client, key, identity, _key_id = _revoked_device(state, tmp_path)
 
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    signature = key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
+    digest = payload_digest({})
+    signature = key.sign(
+        signing_message(nonce, "POST", "/v1/auth/verify", digest),
+        ec.ECDSA(hashes.SHA256()),
+    )
     assert state.proofs.verify(
-        nonce, signature, identity.certificate_pem
+        nonce,
+        signature,
+        identity.certificate_pem,
+        method="POST",
+        path="/v1/auth/verify",
+        payload_sha256=digest,
+        proof_version=2,
     ) is Verdict.OK
 
 
@@ -5340,12 +5445,10 @@ def test_a_device_with_no_kith_row_yet_is_still_answered(state, tmp_path):
 def _prove(client, key, certificate_pem: bytes):
     """One proof of possession, the way a device makes it at boot."""
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    signature = key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-    return client.post("/v1/auth/verify", json={
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(signature).decode(),
-        "certificate_pem": certificate_pem.decode(),
-    })
+    return client.post(
+        "/v1/auth/verify",
+        json=_signed_answer(key, certificate_pem.decode(), nonce),
+    )
 
 
 def _reissued(authority, key, name="pixel"):
@@ -6265,15 +6368,17 @@ def _renew(client, key, identity, csr_key=None, path="/v1/enroll/renew", **extra
         .sign(signing, hashes.SHA256())
     )
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    return client.post(path, json={
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(
-            key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-        ).decode(),
-        "certificate_pem": identity.certificate_pem.decode(),
-        "csr_pem": csr.public_bytes(serialization.Encoding.PEM).decode(),
-        **extra,
-    })
+    fields = {"csr_pem": csr.public_bytes(serialization.Encoding.PEM).decode(), **extra}
+    return client.post(
+        path,
+        json=_signed_answer(
+            key,
+            identity.certificate_pem.decode(),
+            nonce,
+            path=path,
+            **fields,
+        ),
+    )
 
 
 def _past_renew_after(state, monkeypatch, identity):
@@ -6481,15 +6586,18 @@ def test_other_proof_routes_keep_the_unchanged_expiry_refusal(
     state, monkeypatch
 ):
     """Only renewal overrides expiry detail; other proof routes use the default actionable message."""
-    from fastapi import HTTPException
+    from fastapi import HTTPException, Request
 
     from muster.device_channel import _proven_device
     from muster.proof import Verdict
 
     _proof_client(state)
-    monkeypatch.setattr(state.proofs, "verify", lambda *_: Verdict.CERT_EXPIRED)
+    monkeypatch.setattr(state.proofs, "verify", lambda *_, **__: Verdict.CERT_EXPIRED)
+    fake_request = Request(
+        {"type": "http", "method": "POST", "path": "/v1/auth/verify", "headers": []}
+    )
     with pytest.raises(HTTPException) as refused:
-        _proven_device(state, "nonce", "c2ln", "certificate")
+        _proven_device(state, fake_request, "nonce", "c2ln", "certificate")
 
     assert refused.value.status_code == 409
     assert refused.value.detail == "device certificate has expired; renew or re-enroll this device"
@@ -6642,16 +6750,19 @@ def _fetch_config_reporting(client, key, identity, interval):
     import base64
 
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    body = {
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(
-            key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-        ).decode(),
-        "certificate_pem": identity.certificate_pem.decode(),
-    }
+    extra = {}
     if interval is not None:
-        body["check_in_interval_s"] = interval
-    return client.post("/v1/device/config", json=body)
+        extra["check_in_interval_s"] = interval
+    return client.post(
+        "/v1/device/config",
+        json=_signed_answer(
+            key,
+            identity.certificate_pem.decode(),
+            nonce,
+            path="/v1/device/config",
+            **extra,
+        ),
+    )
 
 
 def test_a_device_reports_how_often_it_checks_in(state, tmp_path):
@@ -7303,13 +7414,12 @@ def test_a_stored_role_that_is_not_a_role_is_a_503_not_a_500(state, tmp_path, mo
     monkeypatch.setattr(state.kith, "member", member_with_a_bad_role)
 
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    response = client.post("/v1/device/config", json={
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(
-            key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-        ).decode(),
-        "certificate_pem": identity.certificate_pem.decode(),
-    })
+    response = client.post(
+        "/v1/device/config",
+        json=_signed_answer(
+            key, identity.certificate_pem.decode(), nonce, path="/v1/device/config"
+        ),
+    )
 
     assert response.status_code == 503
     assert "DISALLOW_SAFE_BOOT" not in response.text
@@ -7388,15 +7498,18 @@ def test_revocation_artifacts_and_the_apk_are_never_gzipped(
     assert json_route.headers.get("content-encoding") == "gzip"
 
 
-def _signed_proof(client, key, identity) -> dict:
+def _signed_proof(
+    client, key, identity, path="/v1/auth/verify", method="POST", **extra
+) -> dict:
     nonce = client.post("/v1/auth/challenge", json={}).json()["nonce"]
-    return {
-        "nonce": nonce,
-        "signature_b64": base64.b64encode(
-            key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
-        ).decode(),
-        "certificate_pem": identity.certificate_pem.decode(),
-    }
+    return _signed_answer(
+        key,
+        identity.certificate_pem.decode(),
+        nonce,
+        path=path,
+        method=method,
+        **extra,
+    )
 
 
 def _assert_revoked_in_pki(client, state, certificate_pem: str, serial: int) -> None:
@@ -7452,7 +7565,7 @@ def test_wipe_pending_device_is_refused_everywhere_except_wipe_delivery_and_ack(
     ]
     for path, extra in refused_requests:
         response = client.post(
-            path, json={**_signed_proof(client, key, identity), **extra}
+            path, json=_signed_proof(client, key, identity, path=path, **extra)
         )
         assert response.status_code == 403, f"{path} returned {response.status_code}"
         assert response.headers.get("cache-control") == "no-store", path

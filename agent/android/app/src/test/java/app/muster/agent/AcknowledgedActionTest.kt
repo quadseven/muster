@@ -82,7 +82,7 @@ class AcknowledgedActionTest {
         run(transport)
 
         assertEquals(
-            setOf("nonce", "signature_b64", "certificate_pem"),
+            setOf("nonce", "signature_b64", "certificate_pem", "proof_version"),
             JSONObject(transport.bodies.last()).keys().asSequence().toSet(),
         )
     }

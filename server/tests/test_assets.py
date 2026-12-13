@@ -347,7 +347,7 @@ def test_a_wedged_listing_is_reported_as_unavailable_not_as_no_store(
     try:
         started = time.monotonic()
         with pytest.raises(assets.Unavailable):
-            store.fetch("wall.png")
+            store.fetch("missing.png")
         assert time.monotonic() - started < 5, "muster waited on a wedged store"
     finally:
         release.set()
@@ -520,3 +520,104 @@ def test_an_apk_sized_asset_is_servable(tmp_path):
     asset = store.fetch("agent.apk")
     assert len(asset.content) == len(big)
     assert asset.media_type == "application/vnd.android.package-archive"
+
+
+def _populate_store(root: pathlib.Path, count: int) -> assets.Assets:
+    for i in range(count):
+        (root / f"asset_{i:03d}.png").write_bytes(b"payload")
+    return assets.Assets(root=root, configured=str(root))
+
+
+def _count_storage_calls(monkeypatch) -> dict[str, int]:
+    counts = {"bounded": 0, "scandir": 0, "stat": 0}
+    real_bounded = assets._bounded
+    real_scandir = assets.os.scandir
+    real_stat = assets.os.stat
+
+    def counting_bounded(*args, **kwargs):
+        counts["bounded"] += 1
+        return real_bounded(*args, **kwargs)
+
+    def counting_scandir(*args, **kwargs):
+        counts["scandir"] += 1
+        return real_scandir(*args, **kwargs)
+
+    def counting_stat(*args, **kwargs):
+        counts["stat"] += 1
+        return real_stat(*args, **kwargs)
+
+    monkeypatch.setattr(assets, "_bounded", counting_bounded)
+    monkeypatch.setattr(assets.os, "scandir", counting_scandir)
+    monkeypatch.setattr(assets.os, "stat", counting_stat)
+    return counts
+
+
+def test_status_uses_one_bounded_scandir_without_per_file_stat(tmp_path, monkeypatch):
+    store = _populate_store(tmp_path, 100)
+    counts = _count_storage_calls(monkeypatch)
+
+    status = store.status()
+
+    assert status == {
+        "directory": str(tmp_path),
+        "readable": True,
+        "assets": 100,
+    }
+    assert counts["bounded"] == 1
+    assert counts["scandir"] == 1
+    assert counts["stat"] == 0
+
+
+def test_fetch_uses_one_bounded_touch_and_constant_stat_calls(tmp_path, monkeypatch):
+    store = _populate_store(tmp_path, 100)
+    counts = _count_storage_calls(monkeypatch)
+
+    asset = store.fetch("asset_042.png")
+
+    assert asset.content == b"payload"
+    assert counts["bounded"] == 1
+    assert counts["scandir"] == 0
+    assert counts["stat"] == 1
+
+
+def test_fetch_invalid_name_skips_storage_io(store, monkeypatch):
+    counts = _count_storage_calls(monkeypatch)
+
+    with pytest.raises(assets.Unknown):
+        store.fetch("../secret")
+
+    assert counts["bounded"] == 0
+    assert counts["scandir"] == 0
+    assert counts["stat"] == 0
+
+
+@pytest.mark.parametrize(
+    "error",
+    [assets.Unavailable("timed out"), OSError("share unreachable")],
+)
+def test_status_failure_emits_telemetry_once(tmp_path, monkeypatch, error):
+    store = assets.Assets(root=tmp_path, configured=str(tmp_path))
+    events = []
+
+    def failing_list(_root):
+        raise error
+
+    def record_event(message, **fields):
+        events.append((message, fields))
+
+    monkeypatch.setattr(assets, "_list_names", failing_list)
+    monkeypatch.setattr(assets.telemetry, "event", record_event)
+
+    status = store.status()
+
+    assert status == {
+        "directory": str(tmp_path),
+        "readable": False,
+        "assets": 0,
+    }
+    assert events == [
+        (
+            "asset store did not answer",
+            {"detail": str(error), "seconds": assets.STORAGE_TIMEOUT_S},
+        )
+    ]

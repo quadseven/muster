@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 from muster.ca import Authority
-from muster.proof import ProofConfigurationError, Proofs, Verdict
+from muster.proof import ProofConfigurationError, Proofs, Verdict, payload_digest, signing_message
 
 
 NOW = dt.datetime(2026, 10, 28, 12, tzinfo=dt.timezone.utc)
@@ -71,7 +71,20 @@ def _issue(authority: Authority):
 
 
 def _sign(key, nonce: str) -> bytes:
-    return key.sign(nonce.encode(), ec.ECDSA(hashes.SHA256()))
+    message = signing_message(nonce, "POST", "/v1/auth/verify", payload_digest({}))
+    return key.sign(message, ec.ECDSA(hashes.SHA256()))
+
+
+def _verify(proofs: Proofs, nonce: str, signature: bytes, cert_pem: bytes) -> Verdict:
+    return proofs.verify(
+        nonce,
+        signature,
+        cert_pem,
+        method="POST",
+        path="/v1/auth/verify",
+        payload_sha256=payload_digest({}),
+        proof_version=2,
+    )
 
 
 def test_authority_loads_and_publishes_the_intermediate_chain(tmp_path):
@@ -102,8 +115,8 @@ def test_authority_loads_and_publishes_the_intermediate_chain(tmp_path):
         ca_chain=loaded.certificate_chain,
     )
     challenge = proofs.challenge()
-    assert proofs.verify(
-        challenge.nonce, _sign(key, challenge.nonce), leaf_pem
+    assert _verify(
+        proofs, challenge.nonce, _sign(key, challenge.nonce), leaf_pem
     ) is Verdict.OK
 
 
@@ -156,7 +169,7 @@ def test_proofs_accept_a_leaf_from_the_trusted_intermediate():
     key, leaf_pem = _issue(authority)
     challenge = proofs.challenge()
 
-    assert proofs.verify(challenge.nonce, _sign(key, challenge.nonce), leaf_pem) is Verdict.OK
+    assert _verify(proofs, challenge.nonce, _sign(key, challenge.nonce), leaf_pem) is Verdict.OK
 
 
 def test_proofs_refuse_a_leaf_from_a_different_parent_with_the_same_name():
@@ -170,8 +183,8 @@ def test_proofs_refuse_a_leaf_from_a_different_parent_with_the_same_name():
     key, leaf_pem = _issue(rogue)
     challenge = proofs.challenge()
 
-    assert proofs.verify(
-        challenge.nonce, _sign(key, challenge.nonce), leaf_pem
+    assert _verify(
+        proofs, challenge.nonce, _sign(key, challenge.nonce), leaf_pem
     ) is Verdict.CERT_NOT_OURS
 
 
@@ -200,4 +213,4 @@ def test_proofs_refuse_a_leaf_when_its_intermediate_parent_is_untrusted():
     challenge = proofs.challenge()
 
     with pytest.raises(ProofConfigurationError, match="CA configuration"):
-        proofs.verify(challenge.nonce, _sign(key, challenge.nonce), leaf_pem)
+        _verify(proofs, challenge.nonce, _sign(key, challenge.nonce), leaf_pem)

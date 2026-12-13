@@ -60,7 +60,11 @@ class ReportClientTest {
         assertEquals(listOf(ProvenPost.CHALLENGE_PATH, ReportClient.REPORT_PATH), transport.paths)
         val body = sent(transport)
         assertEquals("challenge", body.getString("nonce"))
-        assertEquals("signature over challenge", body.getString("signature_b64"))
+        val signedPrefix = "signature over muster-proof-v2\nPOST\n${ReportClient.REPORT_PATH}\nchallenge\n"
+        assertTrue(
+            body.getString("signature_b64"),
+            body.getString("signature_b64").startsWith(signedPrefix),
+        )
         val reported = body.getJSONArray("steps")
         assertEquals(2, reported.length())
         assertEquals("install-apps", reported.getJSONObject(1).getString("name"))
@@ -171,7 +175,7 @@ class ReportClientTest {
 
         val keys = sent(transport).keys().asSequence().toSet()
         assertEquals(
-            setOf("nonce", "signature_b64", "certificate_pem", "steps", "packages"),
+            setOf("nonce", "signature_b64", "certificate_pem", "proof_version", "steps", "packages"),
             keys,
         )
         assertTrue(sent(transport).get("steps") is JSONArray)
