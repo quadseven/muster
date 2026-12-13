@@ -826,14 +826,15 @@ def test_the_bar_is_two_rows_on_a_phone():
 
 def test_each_device_row_says_when_it_last_checked_in():
     """The first question an operator asks of a device list. `last_seen` has
-    been in the kith payload all along; the row now shows it, with the exact
-    time on hover, and marks the fifteen-minute cycle without calling any
-    device offline (docs/brand.md)."""
+    been in the kith payload all along; the row shows relative time inline and
+    exposes the exact time in the keyboard-operable Details disclosure, marking
+    the check-in cycle without calling any device offline (docs/brand.md)."""
     html = _console_html()
     assert "'Checked in ' + sinceText(device.last_seen)" in html
-    assert "checked.title = exactTime(device.last_seen)" in html
+    assert "entries.push(['Last check-in', exactTime(device.last_seen)]);" in html
+    assert "checked.title =" not in html
     assert "const seconds = device.check_in_interval_s;" in html, (
-        "the window must come from what the device reported (muster#77)"
+        "the window must come from what the device reported"
     )
     assert "CHECK_IN_WINDOW_MIN" not in html, "a page-wide constant is back"
 
@@ -911,8 +912,10 @@ def test_row_action_buttons_use_device_scoped_accessible_names():
     assert "actionButton('Arm short renewal', name, 'action'" in html
     verb_fn = html.split("function verbButton(", 1)[1].split("function deviceStatus(", 1)[0]
     assert verb_fn.count("actionButton(") == 2
-    assert "button.disabled = true;" in verb_fn
-    assert "button.title = idleTitle;" in verb_fn
+    assert "button.setAttribute('aria-disabled', 'true');" in verb_fn
+    assert "button.setAttribute('aria-describedby', reasonEl.id);" in verb_fn
+    assert "button.disabled = true;" not in verb_fn
+    assert "button.title =" not in verb_fn
 
 
 # ---- keyed in-place reconciliation for polled lists -----------------------
@@ -937,7 +940,7 @@ def test_polled_lists_reconcile_keyed_rows_in_place():
 
 
 def test_in_place_row_updates_keep_button_names_state_and_payloads_current():
-    """Reused buttons read the latest row payload and keep aria-label, title, and disabled synced."""
+    """Reused buttons read the latest row payload and keep aria-label, aria-disabled, and aria-describedby synced."""
     html = _console_html()
     assert "function syncActionButton(button, label, targetName)" in html
     assert "function syncVerbButton(button, row, offered)" in html
@@ -947,9 +950,10 @@ def test_in_place_row_updates_keep_button_names_state_and_payloads_current():
     assert "const verb = event.currentTarget._verb;" in html
     sync_verb_fn = html.split("function syncVerbButton(", 1)[1].split("function verbButton(", 1)[0]
     assert "syncActionButton(button," in sync_verb_fn
-    assert "button.disabled = true;" in sync_verb_fn
-    assert "button.disabled = false;" in sync_verb_fn
-    assert "button.removeAttribute('title');" in sync_verb_fn
+    assert "button.setAttribute('aria-disabled', 'true');" in sync_verb_fn
+    assert "button.setAttribute('aria-describedby', button._reasonEl.id);" in sync_verb_fn
+    assert "button.removeAttribute('aria-disabled');" in sync_verb_fn
+    assert "button.removeAttribute('aria-describedby');" in sync_verb_fn
 
 
 def test_focus_fallback_handles_removed_rows_and_disabled_controls():
@@ -961,6 +965,80 @@ def test_focus_fallback_handles_removed_rows_and_disabled_controls():
     fallback_fn = html.split("function focusFallback(", 1)[1].split("function reconcileList(", 1)[0]
     assert "focus({ preventScroll: true })" in fallback_fn
     assert "target.tabIndex = -1;" in fallback_fn
+
+
+# ---- live regions, inline alert banner, and accessible metadata -----------
+
+
+def test_console_has_shared_status_announcer_and_inline_alert_banner():
+    """Status updates use a polite live region and refusals use a dismissible alert banner without window.alert()."""
+    html = _console_html()
+    assert (
+        '<div id="status-announcer" class="sr-only" role="status" '
+        'aria-live="polite" aria-atomic="true"></div>'
+    ) in html
+    assert (
+        '<div class="panel alert-banner" id="alert-banner" '
+        'role="alert" aria-live="assertive" hidden>'
+    ) in html
+    assert 'id="alert-banner-dismiss"' in html
+    assert "function announceStatus(text)" in html
+    assert "function showAlert(text)" in html
+    assert "function clearAlert()" in html
+    assert "announceStatus('Pairing code generated: ' + data.code);" in html
+    assert "showAlert('That vouch was refused: '" in html
+    assert "showAlert('That action was refused: '" in html
+    assert not re.search(r"\b(?:window\.)?alert\(", html)
+    show_fn = html.split("function show(name)", 1)[1].split("$('nav').onclick", 1)[0]
+    assert "clearAlert();" in show_fn
+
+
+def test_qr_countdown_stays_silent_and_alerts_once_on_expiry():
+    """Per-second countdown ticks stay out of live regions; draw and expiry transitions announce once."""
+    html = _console_html()
+    pairing_fn = html.split("function describePairing(", 1)[1].split("function fact(", 1)[0]
+    assert "announceStatus(" in pairing_fn
+    assert "showAlert('Provisioning QR pairing code expired." in pairing_fn
+    assert "aria-live" not in pairing_fn
+
+
+def test_device_fetch_errors_announce_once_per_distinct_error():
+    """Device list fetch failures render in a role=alert element and deduplicate across 2-second polls."""
+    html = _console_html()
+    assert "let lastDevicesError = '';" in html
+    devices_fn = html.split("async function refreshDevices()", 1)[1].split("function fleetNewestPatch(", 1)[0]
+    assert "if (error.message !== lastDevicesError)" in devices_fn
+    assert "showListAlert($('devices'), error.message);" in devices_fn
+    assert "lastDevicesError = '';" in devices_fn
+    alert_fn = html.split("function showListAlert(target, text)", 1)[1].split("function firstEnabledControl(", 1)[0]
+    assert "alertNode.setAttribute('role', 'alert');" in alert_fn
+
+
+def test_device_rows_expose_metadata_in_native_details_without_hover_titles():
+    """All device metadata lives in a keyboard-operable <details> disclosure whose open state survives polling."""
+    html = _console_html()
+    assert "const expandedDeviceDetails = new Set();" in html
+    assert "detailsEl.addEventListener('toggle'" in html
+    assert "const shouldBeOpen = expandedDeviceDetails.has(String(device.key_id));" in html
+    details_fn = html.split("function syncDeviceDetails(", 1)[1].split("function updateDeviceRow(", 1)[0]
+    for label in (
+        "Check-in status",
+        "Device-reported name",
+        "Last check-in",
+        "Build ID",
+        "Certificates",
+        "Enrolled",
+    ):
+        assert f"'{label}'" in details_fn
+    # No hover-only metadata title assignments remain anywhere in the script.
+    script = html.split("<script ", 1)[1]
+    assert ".title =" not in script
+    assert ".title !==" not in script
+    assert "getAttribute('title')" not in script
+    assert "removeAttribute('title')" not in script
+    # Unavailable verb buttons guard activation against aria-disabled.
+    verb_fn = html.split("function verbButton(", 1)[1].split("function deviceStatus(", 1)[0]
+    assert "event.currentTarget.getAttribute('aria-disabled') === 'true'" in verb_fn
 
 
 # ---- cross-origin requests (muster#227) -----------------------------------
