@@ -9,6 +9,8 @@ and the device acts on that difference by withdrawing what it was enforcing.
 """
 from __future__ import annotations
 
+import pathlib
+
 import pytest
 
 from muster import policy
@@ -1123,3 +1125,112 @@ def test_private_dns_is_served_at_every_scope_and_the_nearest_wins(tmp_path):
     assert policies.for_device(B).files["private-dns"] == "host kith.provider.example\n"
     assert "private-dns" in policy.ROLE_FILES
     assert "private-dns" in policy.SHARED_FILES
+
+
+# ---- short-circuiting directory emptiness checks -------------------------
+
+
+def test_for_device_and_install_apps_shadowed_short_circuit_directory_scan(
+    tmp_path, monkeypatch
+):
+    """`for_device` and `install_apps_shadowed` only need to know whether the
+    directory holds at least one managed file, so they stop iterating `iterdir`
+    on the first managed entry while `files_held` and `status` still return the
+    exact count."""
+    _shared(tmp_path, "restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+    _shared(tmp_path, "install-apps").write_text(KITH_APPS)
+    for index in range(18):
+        key_id = f"{index:064x}"
+        _own(tmp_path, key_id, "restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+
+    visited = 0
+    real_iterdir = pathlib.Path.iterdir
+
+    def counting_iterdir(self):
+        nonlocal visited
+        for entry in real_iterdir(self):
+            if self == tmp_path:
+                visited += 1
+            yield entry
+
+    monkeypatch.setattr(pathlib.Path, "iterdir", counting_iterdir)
+    policies = policy.Policies(root=tmp_path)
+
+    served = policies.for_device(A)
+    assert served.files["restrictions"] == "DISALLOW_SAFE_BOOT\n"
+    assert visited == 1
+
+    visited = 0
+    assert policies.install_apps_shadowed(A, role="") == []
+    assert visited == 1
+
+    visited = 0
+    assert policies.files_held() == 20
+    assert visited == 20
+
+    visited = 0
+    assert policies.status()["files"] == 20
+    assert visited == 20
+
+
+def test_stray_only_directory_still_refuses_with_no_source(tmp_path):
+    """Directories containing only non-managed files or subdirectories still
+    scan all entries and raise NoSource for both check-in and shadowing."""
+    (tmp_path / "old.restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+    _shared(tmp_path, "wipe").write_text("wipe\n")
+    _shared(tmp_path, "reboot").write_text("reboot\n")
+    _shared(tmp_path, "wifi").write_text(_WIFI)
+    _role(tmp_path, "relay", "wifi").write_text(_WIFI)
+    (tmp_path / "kith.restrictions").mkdir()
+    policies = policy.Policies(root=tmp_path)
+
+    assert policies.files_held() == 0
+    with pytest.raises(policy.NoSource):
+        policies.for_device(A)
+    with pytest.raises(policy.NoSource):
+        policies.install_apps_shadowed(A, role="")
+
+
+def test_unreadable_directory_refuses_with_no_source(tmp_path, monkeypatch):
+    """An OSError while listing the policy directory is treated the same as an
+    empty directory: files_held returns 0 and callers raise NoSource."""
+    _shared(tmp_path, "restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+    real_iterdir = pathlib.Path.iterdir
+
+    def failing_iterdir(self):
+        if self == tmp_path:
+            raise PermissionError("permission denied")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(pathlib.Path, "iterdir", failing_iterdir)
+    policies = policy.Policies(root=tmp_path)
+
+    assert policies.files_held() == 0
+    with pytest.raises(policy.NoSource):
+        policies.for_device(A)
+    with pytest.raises(policy.NoSource):
+        policies.install_apps_shadowed(A, role="")
+
+
+def test_files_held_counts_only_managed_files_across_mixed_entries(tmp_path):
+    """Mixed managed and stray entries still produce the exact managed count."""
+    _shared(tmp_path, "restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+    _role(tmp_path, "relay", "visible-apps").write_text("app.muster.agent\n")
+    _own(tmp_path, A, "app-config").write_text("set app.example key val\n")
+    _own(tmp_path, A, "wifi").write_text(_WIFI)
+
+    (tmp_path / "old.restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+    (tmp_path / "nodot").write_text("ignored\n")
+    (tmp_path / "kith.restrictions.bak").write_text("ignored\n")
+    _shared(tmp_path, "wipe").write_text("wipe\n")
+    _shared(tmp_path, "reboot").write_text("reboot\n")
+    _own(tmp_path, A, "wipe").write_text("wipe\n")
+    _own(tmp_path, A, "reboot").write_text("reboot\n")
+    _shared(tmp_path, "wifi").write_text(_WIFI)
+    _role(tmp_path, "relay", "wifi").write_text(_WIFI)
+    (tmp_path / "kith.telephony").mkdir()
+
+    policies = policy.Policies(root=tmp_path)
+
+    assert policies.files_held() == 4
+    assert policies.status()["files"] == 4
