@@ -82,5 +82,20 @@ class RenewalClient(
         const val CHALLENGE_PATH = ProvenExchange.CHALLENGE_PATH
         const val RENEW_PATH = "/v1/enroll/renew"
         const val REFUSAL_DETAIL_CHARS = ProvenExchange.REFUSAL_DETAIL_CHARS
+
+        /**
+         * What this client expects each renewal HTTP status and machine `code`
+         * to mean, exported so CI can compare it symmetrically against
+         * `server/muster/device_channel.py:RENEWAL_STATUS_CODES`.
+         */
+        val RENEWAL_STATUS_CODES: Map<Int, List<String>> = mapOf(
+            400 to listOf("cert-unreadable", "malformed-request", "no-such-nonce"),
+            401 to listOf("bad-signature", "cert-not-ours"),
+            403 to listOf("device-revoked", "key-mismatch", "not-enrolled"),
+            408 to listOf("nonce-expired"),
+            409 to listOf("cert-expired", "renewal-recently-issued", "renewal-too-early"),
+            422 to listOf("untrusted-csr"),
+            503 to listOf("service-unavailable"),
+        )
     }
 }

@@ -405,4 +405,54 @@ class ProvenPostTest {
             send(FakeTransport(), FakeIdentity(signingThrows = IllegalStateException())),
         )
     }
+
+    @Test
+    fun parseErrorReadsStructuredCodeAndDetailAndValidationArrays() {
+        val structured = ProvenExchange.parseError(
+            """{"code":"renewal-too-early","detail":"too early to renew","retryable":false}"""
+        )
+        assertEquals("renewal-too-early", structured.code)
+        assertEquals("too early to renew", structured.detail)
+
+        val validation = ProvenExchange.parseError(
+            """{"code":"validation-error","detail":[{"loc":["body","nonce"],"msg":"Field required"}]}"""
+        )
+        assertEquals("validation-error", validation.code)
+        assertEquals("nonce: Field required", validation.detail)
+
+        val codeOnly = ProvenExchange.parseError("""{"code":"service-unavailable"}""")
+        assertEquals("service-unavailable", codeOnly.code)
+        assertEquals("service unavailable", codeOnly.detail)
+    }
+
+    @Test
+    fun forbidden403UsesStructuredCodeBeforeLegacyProseFallback() {
+        val revokedByCode = ProvenExchange(
+            FakeTransport(
+                answer = reply(403, """{"code":"device-revoked","detail":"access cut off"}""")
+            ),
+            FakeIdentity(),
+        ).post(path, JSONObject())
+        assertEquals(ProvenExchange.Outcome.Revoked("access cut off"), revokedByCode)
+
+        val keyMismatch = ProvenExchange(
+            FakeTransport(
+                answer = reply(
+                    403,
+                    """{"code":"key-mismatch","detail":"not revoked; key differs"}""",
+                )
+            ),
+            FakeIdentity(),
+        ).post(path, JSONObject())
+        assertEquals(
+            ProvenExchange.Outcome.Forbidden("not revoked; key differs"),
+            keyMismatch,
+        )
+
+        val legacyRevoked = ProvenExchange(
+            FakeTransport(answer = reply(403, """{"detail":"this device was revoked"}""")),
+            FakeIdentity(),
+        ).post(path, JSONObject())
+        assertEquals(ProvenExchange.Outcome.Revoked("this device was revoked"), legacyRevoked)
+    }
 }
