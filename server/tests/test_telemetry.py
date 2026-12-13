@@ -279,6 +279,24 @@ def test_opt_in_recording_rejects_non_positive_limit(bad_limit):
         telemetry.Telemetry(record=True, max_recorded=bad_limit)
 
 
+def _drain_udp(sock: socket.socket, first_timeout: float = 1.0) -> int:
+    """Wait briefly for the first UDP datagram, then drain any queued ones."""
+    received = 0
+    sock.settimeout(first_timeout)
+    try:
+        sock.recvfrom(4096)
+        received += 1
+    except TimeoutError:
+        return 0
+    sock.setblocking(False)
+    while True:
+        try:
+            sock.recvfrom(4096)
+            received += 1
+        except BlockingIOError:
+            return received
+
+
 def test_unauthenticated_verify_flood_does_not_grow_telemetry_history():
     """Sustained unauthenticated requests must not retain emitted metrics."""
     import datetime as dt
@@ -291,19 +309,11 @@ def test_unauthenticated_verify_flood_does_not_grow_telemetry_history():
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("127.0.0.1", 0))
-    sock.setblocking(False)
     _, udp_port = sock.getsockname()
 
-    def drain_udp() -> int:
-        received = 0
-        while True:
-            try:
-                sock.recvfrom(4096)
-                received += 1
-            except BlockingIOError:
-                return received
+    def clock() -> float:
+        return 1000.0
 
-    clock = lambda: 1000.0  # noqa: E731
     authority = Authority.create(
         "muster test CA",
         clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
@@ -329,11 +339,36 @@ def test_unauthenticated_verify_flood_does_not_grow_telemetry_history():
     udp_received = 0
     try:
         for _ in range(2):
-            for _ in range(2500):
+            for _ in range(5):
                 response = client.post("/v1/auth/verify", json=payload)
                 assert response.status_code == 400
-            udp_received += drain_udp()
+            udp_received += _drain_udp(sock)
             assert len(state.telemetry.sent) == 0
+        assert udp_received > 0
+    finally:
+        emitter.close()
+        sock.close()
+
+
+def test_high_volume_count_burst_does_not_grow_telemetry_history():
+    """High-volume metric emission with record=False never retains history."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    _, udp_port = sock.getsockname()
+    emitter = telemetry.Telemetry(
+        host="127.0.0.1",
+        port=udp_port,
+        extra_tags=["env:prod", "service:muster"],
+        record=False,
+    )
+
+    udp_received = 0
+    try:
+        for _ in range(10):
+            for _ in range(500):
+                emitter.count("proof.refused", tags=["verdict:unknown_nonce"])
+            udp_received += _drain_udp(sock)
+            assert len(emitter.sent) == 0
         assert udp_received > 0
     finally:
         emitter.close()
