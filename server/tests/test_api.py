@@ -1290,6 +1290,119 @@ def test_report_freshness_uses_report_time_not_last_seen(state, monkeypatch):
     assert_freshness("stale")
 
 
+_INSTALL_OK_STEPS = [{"name": "install-apps", "outcome": "ok", "concerns": []}]
+
+
+def _roll_world(state, monkeypatch):
+    """Three enrolled devices: a full report, a report with null fields, no report."""
+    from muster import routes_kith
+
+    now = [dt.datetime.now(dt.timezone.utc)]
+    state.kith = kith_store.Kith(kith_store.MemoryRecords(), clock=lambda: now[0])
+    monkeypatch.setattr(routes_kith, "CHECK_IN_STALE_AFTER_PERIODS", 2)
+    client = _proof_client(state)
+    key_full, id_full, dev_full = _enrolled(state, record=True)
+    key_nulls, id_nulls, dev_nulls = _enrolled(state, record=True)
+    _, _, dev_none = _enrolled(state, record=True)
+
+    nulls = _send_report(
+        client, key_nulls, id_nulls, steps=_INSTALL_OK_STEPS,
+        packages=[{"package": "app.example.companion", "version_code": 78}],
+        security_patch=None, build_id=None, pending_update=None,
+    )
+    assert nulls.status_code == 202
+    now[0] += dt.timedelta(seconds=2000)
+    full = _send_report(
+        client, key_full, id_full, steps=_INSTALL_OK_STEPS,
+        packages=[{"package": "app.example.companion", "version_code": 152}],
+        security_patch="2026-10-05", build_id="TQ3A.230901.001", pending_update=False,
+    )
+    assert full.status_code == 202
+    now[0] += dt.timedelta(seconds=1)
+    state.kith.seen(dev_full, interval_s=900)
+    state.kith.seen(dev_nulls, interval_s=900)
+    state.kith.flush()
+    return client, now[0], dev_full, dev_nulls, dev_none
+
+
+def _expected_roll_body(state, now):
+    """The roll as the full-report path serialises it, for a byte comparison."""
+    import json
+
+    from muster import routes_kith
+
+    full_reports = state.kith.reports()
+    return json.dumps(
+        {
+            "store": state.kith.status(),
+            "devices": [
+                routes_kith._member(m, full_reports.get(m.device.key_id), now)
+                for m in state.kith.roll()
+            ],
+            "unrecorded": [],
+        },
+        separators=(",", ":"),
+    ).encode()
+
+
+def _assert_roll_row(row, security_patch, build_id, pending_update, freshness):
+    assert row["security_patch"] == security_patch
+    assert row["build_id"] == build_id
+    assert row["pending_update"] is pending_update
+    assert row["report_freshness"] == freshness
+
+
+def test_roll_uses_report_summaries_and_matches_full_report_payload_byte_for_byte(
+    state, monkeypatch
+):
+    """GET /v1/kith reads summaries without changing its JSON payload or detail route."""
+    client, now, dev_full, dev_nulls, dev_none = _roll_world(state, monkeypatch)
+    expected_body = _expected_roll_body(state, now)
+
+    def _forbid_full_reports():
+        raise AssertionError("GET /v1/kith must call report_summaries(), not reports()")
+
+    monkeypatch.setattr(state.kith, "reports", _forbid_full_reports)
+
+    roll_response = client.get("/v1/kith", cookies=ADMIN)
+    assert roll_response.status_code == 200
+    assert roll_response.content == expected_body
+
+    by_id = {d["key_id"]: d for d in roll_response.json()["devices"]}
+    _assert_roll_row(by_id[dev_full], "2026-10-05", "TQ3A.230901.001", False, "fresh")
+    _assert_roll_row(by_id[dev_nulls], None, None, None, "stale")
+    _assert_roll_row(by_id[dev_none], None, None, None, "unknown")
+
+    detail_response = client.get(f"/v1/kith/{dev_full}", cookies=ADMIN)
+    assert detail_response.status_code == 200
+    detail = detail_response.json()
+    assert detail["report"]["steps"] == _INSTALL_OK_STEPS
+    assert detail["report"]["packages"] == [
+        {"package": "app.example.companion", "version_code": 152}
+    ]
+    assert isinstance(detail["drift"], dict)
+    assert "known" in detail["drift"]
+
+
+def test_roll_returns_503_when_report_summaries_is_unreachable(monkeypatch):
+    """A store failure on report_summaries() returns 503 even if roll() succeeded."""
+    from tests.test_kith import Breakable
+
+    records = Breakable()
+    state, _ = _kith_state(records=records)
+    client = TestClient(create_app(state))
+    _enroll(client, name="Pixel 6a")
+
+    def _fail_summaries():
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(records, "report_summaries", _fail_summaries)
+
+    response = client.get("/v1/kith", cookies=ADMIN)
+    assert response.status_code == 503
+    assert "unreachable" in response.json()["detail"]
+
+
 def test_a_device_that_never_reported_shows_no_report_rather_than_an_empty_one(state):
     """An empty report would read as "every step fine, nothing installed"."""
     client = _proof_client(state)

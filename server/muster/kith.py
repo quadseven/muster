@@ -325,6 +325,21 @@ class Report:
     pending_update: bool | None = None
 
 
+@dataclass(frozen=True)
+class ReportSummary:
+    """Summary fields of a device's latest report, for the roll.
+
+    Carries only the columns `GET /v1/kith` renders, omitting `steps` and
+    `packages` so console polling does not fetch or deserialize full report
+    bodies for every device.
+    """
+
+    received_at: dt.datetime
+    security_patch: str | None = None
+    build_id: str | None = None
+    pending_update: bool | None = None
+
+
 class Records(Protocol):
     """Somewhere to put the kith. Two implementations: memory, and Postgres.
 
@@ -360,6 +375,8 @@ class Records(Protocol):
     def report(self, key_id: str) -> Report | None: ...
 
     def reports(self) -> dict[str, Report]: ...
+
+    def report_summaries(self) -> dict[str, ReportSummary]: ...
 
     def roll(self) -> list[Member]: ...
 
@@ -627,6 +644,17 @@ class MemoryRecords:
 
     def reports(self) -> dict[str, Report]:
         return dict(self._reports)
+
+    def report_summaries(self) -> dict[str, ReportSummary]:
+        return {
+            key_id: ReportSummary(
+                received_at=report.received_at,
+                security_patch=report.security_patch,
+                build_id=report.build_id,
+                pending_update=report.pending_update,
+            )
+            for key_id, report in self._reports.items()
+        }
 
     def roll(self) -> list[Member]:
         members = [self._member(device) for device in self._devices.values()]
@@ -1447,6 +1475,25 @@ class PostgresRecords:
 
         rows = self._run(work)
         return {row[0]: _report_from_row(row[1:]) for row in rows}
+
+    def report_summaries(self) -> dict[str, ReportSummary]:
+        def work(cursor):
+            cursor.execute(
+                "SELECT key_id, received_at, security_patch, build_id, pending_update"
+                " FROM kith_report"
+            )
+            return cursor.fetchall()
+
+        rows = self._run(work)
+        return {
+            row[0]: ReportSummary(
+                received_at=row[1],
+                security_patch=row[2],
+                build_id=row[3],
+                pending_update=row[4],
+            )
+            for row in rows
+        }
 
     # ---- reads -----------------------------------------------------------
 
@@ -2531,8 +2578,12 @@ class Kith:
         return self._read(lambda records: records.report(key_id))
 
     def reports(self) -> dict[str, Report]:
-        """Latest reports keyed by device key_id, for the roll."""
+        """Latest reports keyed by device key_id."""
         return self._read(lambda records: records.reports())
+
+    def report_summaries(self) -> dict[str, ReportSummary]:
+        """Summary fields of latest reports keyed by device key_id, for the roll."""
+        return self._read(lambda records: records.report_summaries())
 
     def _write_now(self, do):
         """A write that must NOT be deferred, with a caller waiting on it.
