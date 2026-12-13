@@ -5628,6 +5628,30 @@ def test_a_revoked_device_presenting_an_unrecorded_certificate_puts_it_on_the_cr
     assert status is not None and status.revoked_at is not None
 
 
+def test_a_revoked_device_presenting_an_unrecorded_certificate_with_trailing_nul_puts_it_on_the_crl(
+    state,
+):
+    """Trailing NUL bytes in caller PEM are stripped to canonical PEM before storage.
+
+    x509.load_pem_x509_certificate ignores trailing bytes, so storing raw
+    caller PEM would put a NUL byte into kith_certificate.certificate_pem and
+    poison the deferred database write, keeping the serial off the CRL.
+    """
+    client = _proof_client(state)
+    key, _first, key_id = _enrolled(state, record=True)
+    assert client.post(
+        f"/v1/kith/{key_id}/revoke", json={"revoked": True}, cookies=ADMIN
+    ).status_code == 200
+    unrecorded = _reissued(state.authority, key)
+
+    assert _prove(client, key, unrecorded.certificate_pem + b"\x00").status_code == 403
+
+    status = state.kith.certificate_status(f"{unrecorded.serial:X}")
+    assert status is not None and status.revoked_at is not None
+    assert "\x00" not in status.certificate.certificate_pem
+    assert status.certificate.certificate_pem == unrecorded.certificate_pem.decode("ascii")
+
+
 def test_a_device_recorded_by_its_proof_can_renew(state, monkeypatch):
     """Renewal needs a row, and the proof that opens renewal writes one."""
     client = _proof_client(state)
