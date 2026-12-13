@@ -56,6 +56,8 @@ class EnrollmentFlow(
         object Enrolled : Step
         /** Tell the operator, in these words. Enrollment has stopped. */
         data class Stopped(val reason: String) : Step
+        /** Waiting for an administrator to approve this device. Not a failure. */
+        data class Waiting(val afterSeconds: Long) : Step
         /** Try again after this many seconds. */
         data class Retry(val afterSeconds: Long, val detail: String) : Step
     }
@@ -86,45 +88,57 @@ class EnrollmentFlow(
         // one can only be told so. Refused before the keystore is even
         // touched, let alone the network.
         if (store.hasIdentity()) return Step.Enrolled
-        val material = keys.ensure()
-        val csr = CertificateRequest.toPem(
-            CertificateRequest.build(deviceName, material.publicKey, material.signer)
-        )
-        // Compute from the device's own key rather than trusting the server's
-        // HTTP 202 fingerprint field: an active intermediary that rewrites
-        // csr_pem in transit could otherwise echo its own fingerprint back so
-        // both screens appear to match.
-        val localFingerprint = CertificateRequest.fingerprint(material.publicKey)
-
-        return when (val outcome = client.present(code, csr, deviceName)) {
-            is EnrollmentClient.Presented.Accepted -> {
-                failures = 0
-                Step.AwaitingVouch(outcome.requestId, localFingerprint)
-            }
-            is EnrollmentClient.Presented.WrongCode ->
-                Step.Stopped("That code was not recognized. Check it and try again.")
-            is EnrollmentClient.Presented.CodeExpired ->
-                Step.Stopped("That code has expired. Generate a new one and try again.")
-            is EnrollmentClient.Presented.CodeAlreadyUsed ->
-                Step.Stopped("That code has already been used. Generate a new one.")
-            is EnrollmentClient.Presented.TooManyAttempts ->
-                Step.Stopped("Too many attempts on that code. Generate a new one.")
-            is EnrollmentClient.Presented.MalformedRequest ->
-                // Our CSR, our bug. Saying "check the code" would send the
-                // operator hunting something that is not wrong.
-                Step.Stopped("This device built a request the server could not read.")
-            is EnrollmentClient.Presented.Unreachable -> {
-                failures += 1
-                Step.Retry(IdentityLifecycle.backoffSeconds(failures), outcome.detail)
-            }
-            is EnrollmentClient.Presented.Unexpected -> {
-                failures += 1
-                Step.Retry(
-                    IdentityLifecycle.backoffSeconds(failures),
-                    "unexpected status ${outcome.status}",
-                )
-            }
+        val (csr, localFingerprint) = try {
+            val material = keys.ensure()
+            val csrPem = CertificateRequest.toPem(
+                CertificateRequest.build(deviceName, material.publicKey, material.signer)
+            )
+            // Compute from the device's own key rather than trusting the server's
+            // HTTP 202 fingerprint field: an active intermediary that rewrites
+            // csr_pem in transit could otherwise echo its own fingerprint back so
+            // both screens appear to match.
+            csrPem to CertificateRequest.fingerprint(material.publicKey)
+        } catch (e: Exception) {
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            return Step.Stopped("Could not prepare the device key for enrollment ($detail).")
         }
+
+        return mapPresented(client.present(code, csr, deviceName), localFingerprint)
+    }
+
+    private fun mapPresented(
+        outcome: EnrollmentClient.Presented,
+        localFingerprint: String,
+    ): Step = when (outcome) {
+        is EnrollmentClient.Presented.Accepted -> {
+            failures = 0
+            Step.AwaitingVouch(outcome.requestId, localFingerprint)
+        }
+        is EnrollmentClient.Presented.WrongCode ->
+            Step.Stopped("That code was not recognized. Check it and try again.")
+        is EnrollmentClient.Presented.CodeExpired ->
+            Step.Stopped("That code has expired. Generate a new one and try again.")
+        is EnrollmentClient.Presented.CodeAlreadyUsed ->
+            Step.Stopped("That code has already been used. Generate a new one.")
+        is EnrollmentClient.Presented.TooManyAttempts ->
+            Step.Stopped("Too many attempts on that code. Generate a new one.")
+        is EnrollmentClient.Presented.MalformedRequest ->
+            // Our CSR, our bug. Saying "check the code" would send the
+            // operator hunting something that is not wrong.
+            Step.Stopped("This device built a request the server could not read.")
+        is EnrollmentClient.Presented.UnacceptableCsr ->
+            Step.Stopped(
+                "The server rejected this device's certificate request. " +
+                    "Generate a new code and try again."
+            )
+        is EnrollmentClient.Presented.NotConfigured ->
+            Step.Stopped(NOT_CONFIGURED_MESSAGE)
+        is EnrollmentClient.Presented.ServiceUnavailable ->
+            retryWithBackoff(SERVICE_UNAVAILABLE_MESSAGE)
+        is EnrollmentClient.Presented.Unreachable ->
+            retryWithBackoff(outcome.detail)
+        is EnrollmentClient.Presented.Unexpected ->
+            retryWithBackoff(formatUnexpected(outcome.status, outcome.reason))
     }
 
     /**
@@ -142,34 +156,41 @@ class EnrollmentFlow(
         // after enrollment cannot overwrite "Enrolled" with "this enrollment
         // is no longer available".
         if (store.hasIdentity()) return Step.Enrolled
-        return when (val outcome = client.collect(requestId)) {
-            is EnrollmentClient.Collected.Issued -> {
-                store.save(
-                    outcome.certificatePem,
-                    outcome.caPem,
-                    outcome.notAfter,
-                    outcome.renewAfter,
-                )
-                failures = 0
-                Step.Enrolled
-            }
-            is EnrollmentClient.Collected.Waiting ->
-                Step.Retry(POLL_INTERVAL_S, "waiting for an administrator to vouch")
-            is EnrollmentClient.Collected.Gone ->
-                Step.Stopped("This enrollment is no longer available. Start again with a new code.")
-            is EnrollmentClient.Collected.Unreachable -> {
-                failures += 1
-                Step.Retry(IdentityLifecycle.backoffSeconds(failures), outcome.detail)
-            }
-            is EnrollmentClient.Collected.Unexpected -> {
-                failures += 1
-                Step.Retry(
-                    IdentityLifecycle.backoffSeconds(failures),
-                    "unexpected status ${outcome.status}",
-                )
-            }
-        }
+        return mapCollected(client.collect(requestId))
     }
+
+    private fun mapCollected(outcome: EnrollmentClient.Collected): Step = when (outcome) {
+        is EnrollmentClient.Collected.Issued -> {
+            store.save(
+                outcome.certificatePem,
+                outcome.caPem,
+                outcome.notAfter,
+                outcome.renewAfter,
+            )
+            failures = 0
+            Step.Enrolled
+        }
+        is EnrollmentClient.Collected.Waiting ->
+            Step.Waiting(POLL_INTERVAL_S)
+        is EnrollmentClient.Collected.Gone ->
+            Step.Stopped("This enrollment is no longer available. Start again with a new code.")
+        is EnrollmentClient.Collected.NotConfigured ->
+            Step.Stopped(NOT_CONFIGURED_MESSAGE)
+        is EnrollmentClient.Collected.ServiceUnavailable ->
+            retryWithBackoff(SERVICE_UNAVAILABLE_MESSAGE)
+        is EnrollmentClient.Collected.Unreachable ->
+            retryWithBackoff(outcome.detail)
+        is EnrollmentClient.Collected.Unexpected ->
+            retryWithBackoff(formatUnexpected(outcome.status, outcome.reason))
+    }
+
+    private fun retryWithBackoff(detail: String): Step.Retry {
+        failures += 1
+        return Step.Retry(IdentityLifecycle.backoffSeconds(failures), detail)
+    }
+
+    private fun formatUnexpected(status: Int, reason: String?): String =
+        if (reason != null) "unexpected status $status ($reason)" else "unexpected status $status"
 
     companion object {
         /**
@@ -180,5 +201,12 @@ class EnrollmentFlow(
          * device rather than the other way round.
          */
         const val POLL_INTERVAL_S = 3L
+
+        private const val NOT_CONFIGURED_MESSAGE =
+            "No muster server URL is configured on this device."
+
+        private const val SERVICE_UNAVAILABLE_MESSAGE =
+            "The muster server is temporarily unavailable; waiting to retry - " +
+                "do not start a new enrollment"
     }
 }

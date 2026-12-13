@@ -217,6 +217,21 @@ class HandsFreeEnrollmentTest {
     }
 
     @Test
+    fun anUnacceptableCsrStopsAndForgetsTheSpentCode() {
+        val handover = Handover(code = "spent-on-bad-csr")
+        val (hands, _transport, _built) = subject(
+            mutableListOf(EnrollmentClient.Transport.Reply(422, "")), handover,
+        )
+
+        val move = hands.advance()
+
+        assertTrue(move is HandsFreeEnrollment.Move.Stopped)
+        assertTrue((move as HandsFreeEnrollment.Move.Stopped).reason.contains("certificate request"))
+        assertNull(handover.pairingCode())
+        assertEquals(1, handover.forgotten)
+    }
+
+    @Test
     fun anUnreachableServerKeepsTheCodeForTheNextTry() {
         // The opposite of a refusal, and the distinction is a wiped phone. A
         // device provisioning in a house whose uplink is down has a perfectly

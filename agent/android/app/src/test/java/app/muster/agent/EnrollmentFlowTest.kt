@@ -169,6 +169,103 @@ class EnrollmentFlowTest {
         assertTrue(outcome.reason.contains("This device"))
     }
 
+    @Test
+    fun anUnacceptableCsrStopsAndAsksForANewCode() {
+        val (subject, _, _) = flow(mutableListOf(EnrollmentClient.Transport.Reply(422, "{}")))
+        val outcome = subject.present("714908") as EnrollmentFlow.Step.Stopped
+        assertTrue(outcome.reason.contains("certificate request"))
+        assertTrue(outcome.reason.contains("new code"))
+    }
+
+    @Test
+    fun aServiceUnavailableReplyBacksOffAndTellsOperatorNotToReEnroll() {
+        val replies = mutableListOf(
+            EnrollmentClient.Transport.Reply(503, "{}"),
+            EnrollmentClient.Transport.Reply(503, "{}"),
+        )
+        val (subject, _, _) = flow(replies)
+
+        val first = subject.present("714908") as EnrollmentFlow.Step.Retry
+        val second = subject.collect("req-1") as EnrollmentFlow.Step.Retry
+        assertTrue("backoff must grow", second.afterSeconds > first.afterSeconds)
+        assertTrue(first.detail.contains("do not start a new enrollment"))
+        assertTrue(second.detail.contains("do not start a new enrollment"))
+    }
+
+    @Test
+    fun aMalformedReplyIncludesTheReasonInRetryDetail() {
+        val html = "<html>sign in</html>"
+        val (subject, _, _) = flow(
+            mutableListOf(
+                EnrollmentClient.Transport.Reply(202, html),
+                EnrollmentClient.Transport.Reply(200, html),
+            )
+        )
+
+        val presentRetry = subject.present("714908") as EnrollmentFlow.Step.Retry
+        assertTrue(presentRetry.detail.contains(EnrollmentClient.MALFORMED))
+
+        val collectRetry = subject.collect("req-1") as EnrollmentFlow.Step.Retry
+        assertTrue(collectRetry.detail.contains(EnrollmentClient.MALFORMED))
+    }
+
+    @Test
+    fun aBlankServerUrlStopsImmediatelyInsteadOfRetrying() {
+        val subject = EnrollmentFlow(
+            CountingKeys(),
+            EnrollmentClient(HttpTransport("")),
+            RecordingStore(),
+            "pixel-6a-new",
+        )
+
+        val presented = subject.present("714908") as EnrollmentFlow.Step.Stopped
+        assertTrue(presented.reason.contains("server URL"))
+
+        val collected = subject.collect("req-1") as EnrollmentFlow.Step.Stopped
+        assertTrue(collected.reason.contains("server URL"))
+    }
+
+    @Test
+    fun aKeystoreFailureStopsInsteadOfCrashing() {
+        val brokenKeys = object : EnrollmentFlow.DeviceKeys {
+            override fun ensure(): EnrollmentFlow.DeviceKeys.Material {
+                error("keystore unavailable")
+            }
+        }
+        val subject = EnrollmentFlow(
+            brokenKeys,
+            EnrollmentClient(ScriptedTransport(mutableListOf())),
+            RecordingStore(),
+            "pixel-6a-new",
+        )
+
+        val outcome = subject.present("714908") as EnrollmentFlow.Step.Stopped
+        assertTrue(outcome.reason.contains("device key"))
+        assertTrue(outcome.reason.contains("keystore unavailable"))
+    }
+
+    @Test
+    fun aCsrBuildFailureStopsInsteadOfCrashing() {
+        val uninitializedSignerKeys = object : EnrollmentFlow.DeviceKeys {
+            override fun ensure(): EnrollmentFlow.DeviceKeys.Material {
+                val pair = KeyPairGenerator.getInstance("EC").apply {
+                    initialize(ECGenParameterSpec("secp256r1"))
+                }.generateKeyPair()
+                val signer = Signature.getInstance(CertificateRequest.SIGNATURE_ALGORITHM)
+                return EnrollmentFlow.DeviceKeys.Material(pair.public, signer)
+            }
+        }
+        val subject = EnrollmentFlow(
+            uninitializedSignerKeys,
+            EnrollmentClient(ScriptedTransport(mutableListOf())),
+            RecordingStore(),
+            "pixel-6a-new",
+        )
+
+        val outcome = subject.present("714908") as EnrollmentFlow.Step.Stopped
+        assertTrue(outcome.reason.contains("device key"))
+    }
+
     // ---- polling ---------------------------------------------------------
 
     @Test
@@ -179,9 +276,13 @@ class EnrollmentFlowTest {
         val (subject, _, _) = flow(replies)
 
         repeat(5) {
-            val step = subject.collect("req-1") as EnrollmentFlow.Step.Retry
+            val step = subject.collect("req-1") as EnrollmentFlow.Step.Waiting
             assertEquals(EnrollmentFlow.POLL_INTERVAL_S, step.afterSeconds)
         }
+
+        // Empty script throws next; backoff must start at the first failure step.
+        val firstFailure = subject.collect("req-1") as EnrollmentFlow.Step.Retry
+        assertEquals(IdentityLifecycle.backoffSeconds(1), firstFailure.afterSeconds)
     }
 
     @Test

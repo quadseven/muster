@@ -18,7 +18,7 @@ import json
 import pathlib
 import sys
 
-from muster.routes_enroll import DEVICE_FACING, _STATUS
+from muster.routes_enroll import DEVICE_STATUS_MEANINGS
 
 
 def main(argv: list[str]) -> int:
@@ -32,24 +32,14 @@ def main(argv: list[str]) -> int:
         return 1
 
     agent = {int(k): v for k, v in json.loads(path.read_text()).items()}
-
-    # Only the DEVICE-FACING half. The server reuses 409 across two endpoints -
-    # CODE_USED for a device, FINGERPRINT_MISMATCH for an administrator - so a
-    # naive inversion of _STATUS silently keeps whichever came last and then
-    # reports a disagreement that is not one. That is exactly what happened the
-    # first time this ran.
-    server = {
-        _STATUS[outcome]: outcome.value
-        for outcome in _STATUS
-        if outcome in DEVICE_FACING
-    }
+    server = dict(DEVICE_STATUS_MEANINGS)
 
     problems = []
 
     # Every code the SERVER can return for an enrollment refusal must be one the
     # agent understands. A code the agent does not know falls into its
     # `Unexpected` branch, where it has no idea whether to retry.
-    for status, meaning in server.items():
+    for status, meaning in sorted(server.items()):
         if status not in agent:
             problems.append(f"server returns {status} ({meaning}); agent does not know it")
         elif agent[status] != meaning:
@@ -58,9 +48,9 @@ def main(argv: list[str]) -> int:
             )
 
     # And the reverse: a code the agent handles which the server never sends is
-    # dead branch, which is harmless but usually means one side was edited.
-    for status, meaning in agent.items():
-        if status not in server and meaning != "malformed-request":
+    # a dead branch, which usually means one side was edited without the other.
+    for status, meaning in sorted(agent.items()):
+        if status not in server:
             problems.append(
                 f"agent handles {status} ({meaning}); server never returns it"
             )

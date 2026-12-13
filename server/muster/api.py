@@ -122,6 +122,7 @@ from muster.short_renewal import ShortRenewals
 # read from, including by tools/check_status_map.py before it moved.
 _STATUS = routes_enroll._STATUS
 DEVICE_FACING = routes_enroll.DEVICE_FACING
+DEVICE_STATUS_MEANINGS = routes_enroll.DEVICE_STATUS_MEANINGS
 
 
 CHECK_IN_METRIC_INTERVAL_S = float(

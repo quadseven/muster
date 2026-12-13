@@ -45,6 +45,12 @@ class EnrollmentClient(private val transport: Transport) {
         object TooManyAttempts : Presented
         /** Our own CSR was rejected as unreadable - a bug on this side. */
         object MalformedRequest : Presented
+        /** The CA refused the CSR after spending the code. Stop; mint a new code. */
+        object UnacceptableCsr : Presented
+        /** The enrollment or kith store is temporarily down. Retry with backoff. */
+        object ServiceUnavailable : Presented
+        /** No muster server URL is configured on this device. Stop. */
+        object NotConfigured : Presented
         /** Network, DNS, TLS. Retry with backoff. */
         data class Unreachable(val detail: String) : Presented
         /**
@@ -66,6 +72,10 @@ class EnrollmentClient(private val transport: Transport) {
         object Waiting : Collected
         /** Unknown, or already collected. Polling will not fix it. */
         object Gone : Collected
+        /** The enrollment or kith store is temporarily down. Retry with backoff. */
+        object ServiceUnavailable : Collected
+        /** No muster server URL is configured on this device. Stop. */
+        object NotConfigured : Collected
         data class Unreachable(val detail: String) : Collected
         /** As Presented.Unexpected. */
         data class Unexpected(val status: Int, val reason: String? = null) : Collected
@@ -80,46 +90,57 @@ class EnrollmentClient(private val transport: Transport) {
 
         val reply = try {
             transport.post("/v1/enroll/requests", body)
+        } catch (_: NotConfiguredException) {
+            return Presented.NotConfigured
         } catch (e: Exception) {
             return Presented.Unreachable(e.message ?: e.javaClass.simpleName)
         }
 
-        return when (reply.status) {
-            202 -> reply.readBody<Presented> { json ->
-                Presented.Accepted(
-                    requestId = json.getString("request_id"),
-                    fingerprint = json.getString("fingerprint"),
-                )
-            } ?: Presented.Unexpected(reply.status, MALFORMED)
-            400 -> Presented.MalformedRequest
-            403 -> Presented.WrongCode
-            409 -> Presented.CodeAlreadyUsed
-            410 -> Presented.CodeExpired
-            429 -> Presented.TooManyAttempts
-            else -> Presented.Unexpected(reply.status)
-        }
+        return mapPresentReply(reply)
+    }
+
+    private fun mapPresentReply(reply: Transport.Reply): Presented = when (reply.status) {
+        202 -> reply.readBody<Presented> { json ->
+            Presented.Accepted(
+                requestId = json.getString("request_id"),
+                fingerprint = json.getString("fingerprint"),
+            )
+        } ?: Presented.Unexpected(reply.status, MALFORMED)
+        400 -> Presented.MalformedRequest
+        403 -> Presented.WrongCode
+        409 -> Presented.CodeAlreadyUsed
+        410 -> Presented.CodeExpired
+        422 -> Presented.UnacceptableCsr
+        429 -> Presented.TooManyAttempts
+        503 -> Presented.ServiceUnavailable
+        else -> Presented.Unexpected(reply.status)
     }
 
     fun collect(requestId: String): Collected {
         val reply = try {
             transport.get("/v1/enroll/requests/$requestId/identity")
+        } catch (_: NotConfiguredException) {
+            return Collected.NotConfigured
         } catch (e: Exception) {
             return Collected.Unreachable(e.message ?: e.javaClass.simpleName)
         }
 
-        return when (reply.status) {
-            200 -> reply.readBody<Collected> { json ->
-                Collected.Issued(
-                    certificatePem = json.getString("certificate_pem"),
-                    caPem = json.getString("ca_pem"),
-                    notAfter = json.getString("not_after"),
-                    renewAfter = json.getString("renew_after"),
-                )
-            } ?: Collected.Unexpected(reply.status, MALFORMED)
-            202 -> Collected.Waiting
-            404 -> Collected.Gone
-            else -> Collected.Unexpected(reply.status)
-        }
+        return mapCollectReply(reply)
+    }
+
+    private fun mapCollectReply(reply: Transport.Reply): Collected = when (reply.status) {
+        200 -> reply.readBody<Collected> { json ->
+            Collected.Issued(
+                certificatePem = json.getString("certificate_pem"),
+                caPem = json.getString("ca_pem"),
+                notAfter = json.getString("not_after"),
+                renewAfter = json.getString("renew_after"),
+            )
+        } ?: Collected.Unexpected(reply.status, MALFORMED)
+        202 -> Collected.Waiting
+        404 -> Collected.Gone
+        503 -> Collected.ServiceUnavailable
+        else -> Collected.Unexpected(reply.status)
     }
 
     /**
@@ -154,7 +175,9 @@ class EnrollmentClient(private val transport: Transport) {
             403 to "no-such-code",
             409 to "code-used",
             410 to "code-expired",
+            422 to "untrusted-csr",
             429 to "too-many-attempts",
+            503 to "service-unavailable",
         )
     }
 }

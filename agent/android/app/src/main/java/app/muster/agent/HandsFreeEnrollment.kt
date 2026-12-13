@@ -145,6 +145,8 @@ class HandsFreeEnrollment(
             store.forget()
             Move.Stopped(step.reason)
         }
+        is EnrollmentFlow.Step.Waiting ->
+            Move.Retry(step.afterSeconds, "waiting for an administrator to vouch")
         is EnrollmentFlow.Step.Retry -> Move.Retry(step.afterSeconds, step.detail)
         is EnrollmentFlow.Step.Enrolled -> {
             store.forget()
@@ -165,6 +167,8 @@ class HandsFreeEnrollment(
             // Covers both "no human has vouched yet" and "the network is gone",
             // which are the same instruction to a caller with no screen: come
             // back later. EnrollmentFlow already chose the interval for each.
+            is EnrollmentFlow.Step.Waiting ->
+                Move.Retry(step.afterSeconds, "waiting for an administrator to vouch")
             is EnrollmentFlow.Step.Retry -> Move.Retry(step.afterSeconds, step.detail)
             is EnrollmentFlow.Step.AwaitingVouch -> Move.Presented(step.fingerprint)
         }

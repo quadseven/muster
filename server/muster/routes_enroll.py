@@ -71,6 +71,21 @@ DEVICE_FACING = frozenset(
     }
 )
 
+# THE FULL DEVICE-FACING STATUS MAP, including HTTP-layer refusals that do not
+# originate as an enroll.Outcome (400 on unreadable input, 422 when the CA
+# refuses a self-vouched CSR, and 503 when a backing store is unreachable).
+# Compared symmetrically against EnrollmentClient.STATUS_MEANINGS in CI.
+DEVICE_STATUS_MEANINGS: dict[int, str] = {
+    400: "malformed-request",
+    **{
+        _STATUS[outcome]: outcome.value
+        for outcome in _STATUS
+        if outcome in DEVICE_FACING
+    },
+    422: "untrusted-csr",
+    503: "service-unavailable",
+}
+
 
 @dataclass
 class Issued:

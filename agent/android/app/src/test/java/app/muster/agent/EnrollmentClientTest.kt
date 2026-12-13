@@ -105,6 +105,29 @@ class EnrollmentClientTest {
     }
 
     @Test
+    fun anUnacceptableCsrIsModelledRatherThanRetried() {
+        // 422 means the CA refused the CSR after spending the code.
+        assertTrue(clientReplying(422).second.present("1", "c", "d")
+            is EnrollmentClient.Presented.UnacceptableCsr)
+    }
+
+    @Test
+    fun aServiceUnavailablePresentationIsModelledWithNoRawBody() {
+        val outcome = clientReplying(503, "<html>proxy outage</html>").second.present("1", "c", "d")
+        assertTrue(outcome is EnrollmentClient.Presented.ServiceUnavailable)
+        assertFalse(outcome.toString().contains("proxy outage"))
+    }
+
+    @Test
+    fun aMissingServerUrlIsNotConfiguredRatherThanUnreachable() {
+        val presentOutcome = EnrollmentClient(HttpTransport("")).present("1", "c", "d")
+        assertTrue(presentOutcome is EnrollmentClient.Presented.NotConfigured)
+
+        val collectOutcome = EnrollmentClient(HttpTransport("   ")).collect("abc")
+        assertTrue(collectOutcome is EnrollmentClient.Collected.NotConfigured)
+    }
+
+    @Test
     fun aNetworkFailureIsRetryableAndSaysWhy() {
         val transport = FakeTransport(throwing = java.net.UnknownHostException("muster.invalid"))
         val outcome = EnrollmentClient(transport).present("1", "c", "d")
@@ -148,10 +171,21 @@ class EnrollmentClientTest {
     }
 
     @Test
+    fun aServiceUnavailableCollectionIsModelledWithNoRawBody() {
+        val outcome = clientReplying(503, "<html>store down</html>").second.collect("abc")
+        assertTrue(outcome is EnrollmentClient.Collected.ServiceUnavailable)
+        assertFalse(outcome.toString().contains("store down"))
+    }
+
+    @Test
     fun anUnknownStatusIsSurfacedRatherThanGuessedAt() {
-        val outcome = clientReplying(503).second.collect("abc")
-        assertTrue(outcome is EnrollmentClient.Collected.Unexpected)
-        assertEquals(503, (outcome as EnrollmentClient.Collected.Unexpected).status)
+        val presented = clientReplying(502).second.present("1", "c", "d")
+        assertTrue(presented is EnrollmentClient.Presented.Unexpected)
+        assertEquals(502, (presented as EnrollmentClient.Presented.Unexpected).status)
+
+        val collected = clientReplying(502).second.collect("abc")
+        assertTrue(collected is EnrollmentClient.Collected.Unexpected)
+        assertEquals(502, (collected as EnrollmentClient.Collected.Unexpected).status)
     }
 
     // ---- replies that are not the JSON they claim to be (muster#229) ------
