@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import threading
 
 import pytest
 
@@ -1077,9 +1078,258 @@ def test_claiming_a_code_locks_the_row_and_spends_it():
 
     select = next(sql for sql, _ in connection.log if "FROM ceremony_code" in sql)
     assert "FOR UPDATE" in select
-    assert any("UPDATE ceremony_code SET used = true" in sql for sql, _ in connection.log)
+    update = next(
+        sql for sql, _ in connection.log if "UPDATE ceremony_code SET used = true" in sql
+    )
+    assert "AND NOT used" in update
     assert record.used is True
     assert spent is True
+
+
+def test_claiming_a_code_reports_unspent_when_update_changes_no_row():
+    class ZeroRowcountCursor(FakeCursor):
+        rowcount = 0
+
+    class ZeroRowcountConnection(FakeConnection):
+        def cursor(self):
+            self.cursor_calls += 1
+            return ZeroRowcountCursor(self.log, self.rows)
+
+    connection = ZeroRowcountConnection(rows=[_code_row()])
+    records = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: connection
+    )
+    record, spent = records.claim_code("123456", 1100.0)
+
+    assert record is not None
+    assert record.used is True
+    assert spent is False
+
+
+def test_concurrent_claim_code_calls_do_not_overlap_or_double_spend():
+    """Two worker threads claiming the same scanned pairing code share one
+    PostgresRecords connection and must serialize so only one spends it."""
+
+    class StatefulCodeConnection:
+        def __init__(self) -> None:
+            self._state_lock = threading.Lock()
+            self.used = False
+            self.active_tx = 0
+            self.overlapped = False
+            self.closed = False
+            self._selects = 0
+            self.first_selected = threading.Event()
+            self.second_entered = threading.Event()
+
+        def cursor(self):
+            conn = self
+
+            class _Cursor:
+                def __init__(self) -> None:
+                    self.rowcount = 1
+                    self._row = None
+                    self._schema_cursor = False
+
+                def __enter__(self):
+                    with conn._state_lock:
+                        conn.active_tx += 1
+                        if conn.active_tx > 1:
+                            conn.overlapped = True
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+                def execute(self, sql, params=None):
+                    if "CREATE TABLE" in sql:
+                        self._schema_cursor = True
+                        return
+                    if "SELECT" in sql and "FROM ceremony_code" in sql:
+                        with conn._state_lock:
+                            current_used = conn.used
+                            if "FOR UPDATE" in sql:
+                                conn._selects += 1
+                                select_n = conn._selects
+                            else:
+                                select_n = 0
+                        self._row = (
+                            "scan-code-1",
+                            1000.0,
+                            300.0,
+                            current_used,
+                            0,
+                            "scanned",
+                            "",
+                        )
+                        if select_n == 1:
+                            conn.first_selected.set()
+                            conn.second_entered.wait(timeout=0.15)
+                        elif select_n >= 2:
+                            conn.second_entered.set()
+                        return
+                    if "UPDATE ceremony_code SET used = true" in sql:
+                        with conn._state_lock:
+                            if "AND NOT used" in sql and conn.used:
+                                self.rowcount = 0
+                            else:
+                                conn.used = True
+                                self.rowcount = 1
+
+                def fetchone(self):
+                    return self._row
+
+            return _Cursor()
+
+        def commit(self):
+            with self._state_lock:
+                self.active_tx = max(0, self.active_tx - 1)
+
+        def close(self):
+            with self._state_lock:
+                self.closed = True
+                self.active_tx = 0
+
+    connection = StatefulCodeConnection()
+    records = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: connection
+    )
+    # Warm up the shared connection so both threads contend on the open socket.
+    initial = records.find_code("scan-code-1")
+    assert initial is not None
+    assert initial.used is False
+
+    results: list[tuple[kith_store.PairingCode | None, bool]] = []
+    errors: list[Exception] = []
+    results_lock = threading.Lock()
+
+    def worker():
+        try:
+            outcome = records.claim_code("scan-code-1", 1100.0)
+            with results_lock:
+                results.append(outcome)
+        except Exception as exc:
+            with results_lock:
+                errors.append(exc)
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    assert connection.first_selected.wait(timeout=2.0)
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert not errors
+    assert not connection.overlapped
+    assert len(results) == 2
+    assert sorted(spent for _, spent in results) == [False, True]
+    assert all(rec is not None and rec.used is True for rec, _ in results)
+
+
+def test_concurrent_error_closes_connection_only_outside_active_transaction():
+    """An OSError in one thread's _attempt must not close the shared connection
+    while another thread is mid-transaction on it."""
+
+    class ConcurrentErrorConnection:
+        def __init__(self) -> None:
+            self._state_lock = threading.Lock()
+            self.in_query = False
+            self.closed = False
+            self.closed_during_query = False
+            self.query_started = threading.Event()
+            self.error_attempted = threading.Event()
+
+        def cursor(self):
+            conn = self
+
+            class _Cursor:
+                def __init__(self) -> None:
+                    self.rowcount = 1
+                    self._row = None
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+                def execute(self, sql, params=None):
+                    if "CREATE TABLE" in sql:
+                        return
+                    if "SELECT" in sql and "FROM ceremony_code" in sql:
+                        with conn._state_lock:
+                            conn.in_query = True
+                        conn.query_started.set()
+                        conn.error_attempted.wait(timeout=0.15)
+                        self._row = _code_row()
+                        return
+                    if "UPDATE kith_device" in sql:
+                        conn.error_attempted.set()
+                        raise OSError("connection reset by peer")
+
+                def fetchone(self):
+                    return self._row
+
+            return _Cursor()
+
+        def commit(self):
+            with self._state_lock:
+                if self.closed:
+                    raise RuntimeError("connection closed mid-transaction")
+                self.in_query = False
+
+        def close(self):
+            with self._state_lock:
+                if self.in_query:
+                    self.closed_during_query = True
+                self.closed = True
+
+    connections: list[object] = []
+
+    def connect(dsn, timeout):
+        conn = ConcurrentErrorConnection() if not connections else FakeConnection()
+        connections.append(conn)
+        return conn
+
+    records = kith_store.PostgresRecords("postgresql://x", connect=connect)
+    # Open and cache the first connection before starting concurrent threads.
+    assert records.find_code("warm") is not None
+
+    first_conn = connections[0]
+    assert isinstance(first_conn, ConcurrentErrorConnection)
+    first_conn.query_started.clear()
+    first_conn.error_attempted.clear()
+
+    query_result: list[kith_store.PairingCode | None] = []
+    query_errors: list[Exception] = []
+    write_errors: list[Exception] = []
+
+    def reader():
+        try:
+            query_result.append(records.find_code("123456"))
+        except Exception as exc:
+            query_errors.append(exc)
+
+    def failing_writer():
+        try:
+            records.record_seen("dev-1", START)
+        except Exception as exc:
+            write_errors.append(exc)
+
+    t_read = threading.Thread(target=reader)
+    t_write = threading.Thread(target=failing_writer)
+    t_read.start()
+    assert first_conn.query_started.wait(timeout=2.0)
+    t_write.start()
+    t_read.join(timeout=5.0)
+    t_write.join(timeout=5.0)
+
+    assert not query_errors
+    assert not write_errors
+    assert first_conn.closed is True
+    assert first_conn.closed_during_query is False
+    assert len(query_result) == 1 and query_result[0] is not None
+    assert len(connections) == 2
 
 
 def test_claiming_a_spent_code_spends_nothing():

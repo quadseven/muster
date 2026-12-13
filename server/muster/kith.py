@@ -999,6 +999,7 @@ class PostgresRecords:
         self._connect = connect
         self._timeout_s = timeout_s
         self._connection = None
+        self._lock = threading.RLock()
 
     def describe(self) -> str:
         return "postgres"
@@ -1090,13 +1091,14 @@ class PostgresRecords:
         failure is real and is reported as one - retrying that would just double
         the time an outage takes to be noticed.
         """
-        reused = self._connection is not None
-        try:
-            return self._attempt(work)
-        except Exception:
-            if not reused:
-                raise
-            return self._attempt(work)
+        with self._lock:
+            reused = self._connection is not None
+            try:
+                return self._attempt(work)
+            except Exception:
+                if not reused:
+                    raise
+                return self._attempt(work)
 
     def _attempt(self, work):
         """Run the work in one transaction, dropping the connection on error.
@@ -1715,8 +1717,11 @@ class PostgresRecords:
             if held.used or held.attempts >= MAX_ATTEMPTS or held.expired_at(now):
                 return held, False
             cursor.execute(
-                "UPDATE ceremony_code SET used = true WHERE code = %s", (code,)
+                "UPDATE ceremony_code SET used = true WHERE code = %s AND NOT used",
+                (code,),
             )
+            if cursor.rowcount == 0:
+                return replace(held, used=True), False
             return replace(held, used=True), True
 
         return self._run(work)
