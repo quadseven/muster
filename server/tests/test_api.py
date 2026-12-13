@@ -2229,10 +2229,10 @@ def test_the_provisioning_qr_carries_a_code_nobody_has_to_type(state, tmp_path):
     200, and the phone comes up unable to enroll.
     """
     client, apk = _published(state, tmp_path)
-    response = client.get("/v1/provision/qr.svg", cookies=ADMIN)
+    response = client.post("/v1/provision/qr", json={}, cookies=ADMIN)
 
     assert response.status_code == 200
-    assert response.text == _qr_for(state, apk, _minted(state).code)
+    assert response.json()["svg"] == _qr_for(state, apk, _minted(state).code)
 
 
 def test_the_code_in_the_qr_is_one_a_device_can_actually_present_with(
@@ -2246,7 +2246,7 @@ def test_the_code_in_the_qr_is_one_a_device_can_actually_present_with(
     approval that was already given when the QR was made.
     """
     client, _apk = _published(state, tmp_path)
-    client.get("/v1/provision/qr.svg", cookies=ADMIN)
+    client.post("/v1/provision/qr", json={}, cookies=ADMIN)
     csr, _key = _csr_pem()
 
     presented = client.post(
@@ -2274,7 +2274,7 @@ def test_a_qr_provisioned_device_can_present_after_measured_provisioning_time(
     the QR takes 332s. The scanned-path pairing code TTL must cover the measured
     332s duration with headroom, rather than refusing with 410 Gone at 300s."""
     client, _apk = _published(state, tmp_path)
-    client.get("/v1/provision/qr.svg", cookies=ADMIN)
+    client.post("/v1/provision/qr", json={}, cookies=ADMIN)
     csr, _key = _csr_pem()
 
     # Advance clock by the measured 332s duration of a Pixel 6a provisioning run
@@ -2350,24 +2350,78 @@ def test_a_qr_meant_to_be_printed_can_be_minted_without_a_code(state, tmp_path):
     assert state.enrollment.store.list_codes() == []
 
 
-def test_the_plain_qr_says_how_long_it_has_left(state, tmp_path):
-    """A header, because an image has nowhere else to put it and the POST beside
-    it says the same thing in JSON. A stale QR costs a wiped phone that
-    provisions and then cannot enroll, with nothing on the handset saying why."""
-    client, _apk = _published(state, tmp_path)
-    response = client.get("/v1/provision/qr.svg", cookies=ADMIN)
-    assert response.headers["x-muster-pairing-expires-in"] == "600"
+def test_the_plain_qr_is_read_only_and_post_says_how_long_it_has_left(state, tmp_path):
+    """GET /v1/provision/qr.svg is strictly read-only and never mints a code,
+    so it carries no pairing expiration header. POST /v1/provision/qr mints the
+    pairing code and reports its lifetime in JSON."""
+    client, apk = _published(state, tmp_path)
+    plain = client.get("/v1/provision/qr.svg", cookies=ADMIN)
+    assert plain.status_code == 200
+    assert plain.headers.get("cache-control") == "no-store"
+    assert "x-muster-pairing-expires-in" not in plain.headers
+    assert state.enrollment.store.list_codes() == []
+    assert plain.text == _qr_for(state, apk, "")
+
+    described = client.post("/v1/provision/qr", json={}, cookies=ADMIN)
+    assert described.status_code == 200
+    assert described.json()["pairing"]["expires_in_s"] == 600
 
 
 def test_choosing_hands_free_in_a_url_is_not_a_credential_in_a_url(state, tmp_path):
-    """The wifi parameters are refused in the query string because a password in
-    a URL is a password in three logs. A boolean is not that, and refusing it
-    would leave the plain GET unable to mint the QR somebody wants to print."""
+    """Explicitly passing hands_free=false on GET remains allowed because it
+    requests the same read-only QR without minting a code."""
     client, _apk = _published(state, tmp_path)
     assert (
         client.get("/v1/provision/qr.svg?hands_free=false", cookies=ADMIN).status_code
         == 200
     )
+    assert state.enrollment.store.list_codes() == []
+
+
+def test_cross_site_post_provision_qr_is_refused_and_mints_zero_codes(state, tmp_path):
+    """Cross-site POST /v1/provision/qr is blocked by AdministratorMiddleware's
+    CSRF check before reaching the handler, so zero pairing codes are minted."""
+    client, _apk = _published(state, tmp_path)
+    refused = client.post(
+        "/v1/provision/qr",
+        json={},
+        cookies=ADMIN,
+        headers={"Sec-Fetch-Site": "cross-site"},
+    )
+    assert refused.status_code == 403
+    assert state.enrollment.store.list_codes() == []
+
+
+def test_cross_site_get_provision_qr_mints_zero_codes_and_is_read_only(state, tmp_path):
+    """SameSite=Lax sends cookies on top-level cross-site GET navigations, so
+    GET /v1/provision/qr.svg must stay strictly read-only, mint zero codes, and
+    keep Cache-Control: no-store."""
+    client, apk = _published(state, tmp_path)
+    response = client.get(
+        "/v1/provision/qr.svg",
+        cookies=ADMIN,
+        headers={"Sec-Fetch-Site": "cross-site"},
+    )
+    assert response.status_code == 200
+    assert response.headers.get("cache-control") == "no-store"
+    assert "x-muster-pairing-expires-in" not in response.headers
+    assert state.enrollment.store.list_codes() == []
+    assert response.text == _qr_for(state, apk, "")
+
+
+def test_get_provision_qr_refuses_hands_free_true_and_role_parameters(state, tmp_path):
+    """Requesting a minted code or role via GET /v1/provision/qr.svg is refused
+    with HTTP 400 pointing callers to POST /v1/provision/qr, minting zero codes."""
+    client, _apk = _published(state, tmp_path)
+    for query in (
+        "/v1/provision/qr.svg?hands_free=true",
+        "/v1/provision/qr.svg?role=zippie",
+        "/v1/provision/qr.svg?role=",
+    ):
+        refused = client.get(query, cookies=ADMIN)
+        assert refused.status_code == 400, query
+        assert "POST /v1/provision/qr" in refused.json()["detail"], query
+    assert state.enrollment.store.list_codes() == []
 
 
 def test_the_qr_mints_a_code_that_cannot_be_guessed(state, tmp_path):
@@ -2379,7 +2433,7 @@ def test_the_qr_mints_a_code_that_cannot_be_guessed(state, tmp_path):
     that nothing has to read aloud is not constrained to six digits.
     """
     client, _apk = _published(state, tmp_path)
-    client.get("/v1/provision/qr.svg", cookies=ADMIN)
+    client.post("/v1/provision/qr", json={}, cookies=ADMIN)
     code = _minted(state).code
     assert not code.isdigit()
     assert len(code) >= 32
@@ -2393,7 +2447,7 @@ def test_a_stale_qr_and_a_replayed_one_are_told_apart(state, clock, tmp_path):
     client, _apk = _published(state, tmp_path)
     csr, _key = _csr_pem()
 
-    client.get("/v1/provision/qr.svg", cookies=ADMIN)
+    client.post("/v1/provision/qr", json={}, cookies=ADMIN)
     replayed = _minted(state).code
     client.post(
         "/v1/enroll/requests",
@@ -2408,7 +2462,7 @@ def test_a_stale_qr_and_a_replayed_one_are_told_apart(state, clock, tmp_path):
     # editing its stored record: the store is shared, and a test must not need
     # to reach into it to move time. The first code is spent by now, so the
     # one unused code in the store is the second QR's.
-    client.get("/v1/provision/qr.svg", cookies=ADMIN)
+    client.post("/v1/provision/qr", json={}, cookies=ADMIN)
     unused = [
         c for c in state.enrollment.store.list_codes() if not c.used
     ]
@@ -2506,7 +2560,7 @@ def test_a_qr_enrolled_device_lands_in_the_kith_without_anybody_clicking(
     nobody watches - would have forgotten.
     """
     client, _apk = _published(state, tmp_path)
-    client.get("/v1/provision/qr.svg", cookies=ADMIN)
+    client.post("/v1/provision/qr", json={}, cookies=ADMIN)
     csr, _key = _csr_pem()
     client.post(
         "/v1/enroll/requests",
@@ -2526,7 +2580,7 @@ def test_an_unsignable_csr_on_the_qr_path_fails_the_presentation(state, tmp_path
     against a spent code with nothing on the other end.
     """
     client, _apk = _published(state, tmp_path)
-    client.get("/v1/provision/qr.svg", cookies=ADMIN)
+    client.post("/v1/provision/qr", json={}, cookies=ADMIN)
 
     # An RSA CSR: parseable and self-signed, so it reaches the CA and is
     # refused there. Devices generate P-256; anything else did not come from
@@ -2563,7 +2617,7 @@ def test_a_scanned_qr_does_not_burn_a_typed_codes_budget_or_the_reverse(
     alone. Both halves, because getting either wrong is silent."""
     client, _apk = _published(state, tmp_path)
     typed = client.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
-    client.get("/v1/provision/qr.svg", cookies=ADMIN)
+    client.post("/v1/provision/qr", json={}, cookies=ADMIN)
     scanned = _minted(state).code
     csr, _key = _csr_pem()
 

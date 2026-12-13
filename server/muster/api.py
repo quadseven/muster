@@ -66,7 +66,7 @@ exposed and nobody is looking yet.
 
 TWO ENDPOINTS MINT PAIRING CODES, AND THEY MINT DIFFERENT ONES.
 `POST /v1/enroll/codes` returns six digits for a person to type;
-`GET /v1/provision/qr.svg` puts 192 bits into a QR that a wiped phone reads off
+`POST /v1/provision/qr` puts 192 bits into a QR that a wiped phone reads off
 a monitor, and never returns it as text. The shapes are not interchangeable and
 the reason is a security one - see enroll.py's module docstring and CONTEXT.md.
 The short version: with nobody holding the handset there is no second copy of

@@ -248,28 +248,29 @@ def _provision_qr(
     return buffer.getvalue().decode(), described
 
 
+def _apk_path(state: State) -> pathlib.Path:
+    if not state.agent_apk:
+        raise HTTPException(
+            status_code=503,
+            detail="no agent APK is published on this server",
+            headers=_NO_STORE,
+        )
+    path = pathlib.Path(state.agent_apk)
+    if not path.is_file():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "the configured agent APK is not on disk: verify the "
+                "server APK deployment and retry"
+            ),
+            headers=_NO_STORE,
+        )
+    return path
+
+
 def register(app: FastAPI, state: State, admin) -> None:
     """Serving the agent, and the QR that installs it. Same reasoning."""
     # ---- the agent, and the QR that installs it --------------------------
-
-    def _apk_path() -> pathlib.Path:
-        if not state.agent_apk:
-            raise HTTPException(
-                status_code=503,
-                detail="no agent APK is published on this server",
-                headers=_NO_STORE,
-            )
-        path = pathlib.Path(state.agent_apk)
-        if not path.is_file():
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "the configured agent APK is not on disk: verify the "
-                    "server APK deployment and retry"
-                ),
-                headers=_NO_STORE,
-            )
-        return path
 
     @app.get("/agent.apk")
     def agent_apk():
@@ -282,7 +283,7 @@ def register(app: FastAPI, state: State, admin) -> None:
         serving this openly gives an attacker a copy of an APK they could also
         have got by asking a phone, and nothing else.
         """
-        path = _apk_path()
+        path = _apk_path(state)
         # The ONLY signal a provisioning attempt began. The wizard fetches this
         # before the device has any identity, so if this never increments while
         # somebody is holding a wiped phone, the QR is the thing to look at.
@@ -321,7 +322,7 @@ def register(app: FastAPI, state: State, admin) -> None:
         describes whatever was true when it was cached.
         """
         response.headers["Cache-Control"] = "no-store"
-        path = _apk_path()
+        path = _apk_path(state)
         # `no-store` above is about the EDGE, not about this process: it stops a
         # proxy describing an APK that has since been replaced. Answering from
         # memory here is safe as long as the bytes have not changed, which is
@@ -363,12 +364,13 @@ def register(app: FastAPI, state: State, admin) -> None:
         return described
 
     @app.get("/v1/provision/qr.svg", dependencies=[admin])
-    def provision_qr(request: Request, hands_free: bool = True, role: str = ""):
-        """The six-tap provisioning QR, plain: the image and nothing else.
+    def provision_qr(request: Request, hands_free: bool = False, role: str = ""):
+        """The six-tap provisioning QR, plain and strictly read-only.
 
-        ADMIN-ONLY, and the reason is what this payload can carry: the network
-        password in clear text, and - since muster#48 - a pairing code. Either
-        one is a credential on a monitor for as long as the QR is on screen.
+        ADMIN-ONLY, and strictly non-minting: this route returns only a static
+        provisioning QR with no pairing code so that all pairing code minting
+        passes through POST /v1/provision/qr, where CSRF origin checks and
+        administrative action audit logging apply.
 
         WIFI CREDENTIALS DO NOT TRAVEL IN A URL, and this refuses rather than
         ignoring them. A query string is written to this server's access log, to
@@ -379,10 +381,10 @@ def register(app: FastAPI, state: State, admin) -> None:
         phone that will not join a network, and have nothing to read that says
         why.
 
-        `hands_free` IS ALLOWED IN THE QUERY, and the difference is the whole
-        point of the rule above: it is a boolean, not a credential. What it
-        chooses is whether a pairing code is minted INTO the QR - the code
-        itself never appears in the URL, the response body or the log.
+        `hands_free=true` AND `role` ARE ALSO REFUSED ON GET: minting a
+        self-vouching pairing code changes enrollment state, and a role only
+        travels on a minted code. Refusing them here directs callers to
+        POST /v1/provision/qr rather than silently ignoring the request.
         """
         offered = _WIFI_PARAMETERS & set(request.query_params)
         if offered:
@@ -395,29 +397,17 @@ def register(app: FastAPI, state: State, admin) -> None:
                     "use the console's Provisioning section."
                 ),
             )
-        # ROLE IS ALLOWED IN THE QUERY where the wifi password is not, and the
-        # difference is what the value is. A role is not a secret - it is the
-        # name of a policy scope, it is printed beside the QR on purpose, and an
-        # operator wanting a bookmarked URL for "a zippie android" should have
-        # one. A password in a query string is a password in an access log.
-        # A ROLE THAT IS NOT ONE IS A 400. `enroll.mint` raises ValueError, and
-        # without this that surfaces as a 500 with a traceback in the log of the
-        # process that holds the CA - for what is a typo in an operator's own
-        # request. The message from `mint` says exactly what a role may be, so
-        # it is passed through rather than replaced.
-        try:
-            svg, described = _provision_qr(
-                state, _apk_path(), hands_free=hands_free, role=role
-            )
-        except CeremonyUnreachable as unreachable:
-            state.telemetry.count("enroll.store.unreachable")
+        if hands_free or role or "role" in request.query_params:
             raise HTTPException(
-                status_code=503,
-                detail="the enrollment store is unreachable; retry - do not "
-                       "start a new enrollment",
-            ) from unreachable
-        except ValueError as unusable:
-            raise HTTPException(status_code=400, detail=str(unusable)) from unusable
+                status_code=400,
+                detail=(
+                    "GET /v1/provision/qr.svg is read-only and does not mint "
+                    "pairing codes or assign a role. POST /v1/provision/qr "
+                    "with hands_free or role in the body, or use the console's "
+                    "Provisioning section."
+                ),
+            )
+        svg, _described = _provision_qr(state, _apk_path(state), hands_free=False)
         # NEVER CACHED, for the reason /agent.apk beside it is never cached -
         # and this path is the same trap with the same shape. The edge in
         # front of this service caches by file extension when the origin says
@@ -425,24 +415,10 @@ def register(app: FastAPI, state: State, admin) -> None:
         # on /agent.apk has the measurement. A cached QR describes an agent
         # that may since have been replaced, and a checksum that no longer matches the
         # download is a handset that wipes itself and says "can't set up device".
-        #
-        # It is now ALSO a replayed single-use pairing code: the second device
-        # to scan an edge-cached QR is refused CODE_USED, which reads as an
-        # attack rather than as a proxy being helpful.
-        headers = {"Cache-Control": "no-store"}
-        if described["pairing"]["carries_code"]:
-            # A HEADER BECAUSE THIS ROUTE HAS NOWHERE ELSE TO PUT IT. The POST
-            # beside it answers with JSON and says the same thing in `pairing`;
-            # an image has no room, and somebody curling this endpoint would
-            # otherwise have no way to know the QR they just saved is already a
-            # few minutes from being useless.
-            headers["X-Muster-Pairing-Expires-In"] = str(
-                described["pairing"]["expires_in_s"]
-            )
         return Response(
             content=svg,
             media_type="image/svg+xml",
-            headers=headers,
+            headers=dict(_NO_STORE),
         )
 
     @app.post("/v1/provision/qr", dependencies=[admin])
@@ -481,7 +457,7 @@ def register(app: FastAPI, state: State, admin) -> None:
         try:
             svg, described = _provision_qr(
                 state,
-                _apk_path(),
+                _apk_path(state),
                 hands_free=hands_free,
                 role=role,
                 wifi_ssid=wifi_ssid,
