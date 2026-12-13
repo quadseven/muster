@@ -62,19 +62,26 @@ Have ready:
   from wherever the phone will sit
 - for Route B: a cable and the signer-verified APK from a successful
   `agent - android` build, published as `muster-agent-apk`
-- zippie's companion APK, if you want the phone to be a leg
+- any optional third-party APKs you want sideloaded alongside the Muster agent
+  (not required for provisioning)
+
+> **Reference household example (zippie):** If you are provisioning a phone as
+> a relay node ("leg") for the maintainer's companion app (`zippie`), also have
+> the `zippie` companion APK ready.
 
 ## 1. Free the device from its current owner
 
-Both routes need the same wiped device, so this step is shared.
+Both routes need the same wiped, unmanaged device, so this step is shared. If
+the phone is currently managed by an MDM that blocks local factory resets (for
+example via `userRestriction_no_factory_reset`, which hides the reset option in
+**Settings**), trigger the wipe or unenroll command from that MDM's console
+instead.
 
-The new Pixel is managed by a commercial MDM, which has set
-`userRestriction_no_factory_reset`, so **Settings will not offer a reset**. Use
-its own wipe or unenroll command from its console; that is free-tier, unlike
-installing an application.
-
-The old Pixel is managed by an open-source MDM and is a different job - and it
-is currently carrying household traffic, so do not start there.
+> **Reference household example (operator handsets):** In the maintainer's
+> fleet, the new Pixel was managed by a commercial MDM with
+> `userRestriction_no_factory_reset` set (unenrollable from its free-tier
+> console), while the older Pixel was managed by an open-source MDM and carried
+> live household traffic so it was left untouched during initial bring-up.
 
 ## Route A: the QR, no cable
 
@@ -169,6 +176,7 @@ QR, the network or DNS - not the agent. `observability.md` has the rest.
 Two failures look similar and are not:
 
     "App blocked to protect your device"    Play Protect refused the DPC
+                                            (Device Policy Controller)
     "Something went wrong / contact your    the agent failed to answer a
      IT admin", then a Reset button          provisioning intent
 
@@ -243,13 +251,14 @@ then:
 
 ```sh
 cd server
-uv run --group dev python -m muster.cli verify <serial> --package app.zippie.companion
+uv run --group dev python -m muster.cli verify <serial> --package <app.package.name>
 ```
 
-This is a check and not a provisioning step. It reports the owner and the
-version of each package **as the device reports them**, and exits non-zero if
-the phone is not what it should be. Run it a week later, after a reboot, after
-somebody else has touched it.
+Omit `--package <app.package.name>` if you only want to verify the Muster agent
+itself. This is a check and not a provisioning step. It reports the owner and
+the version of each package **as the device reports them**, and exits non-zero
+if the phone is not what it should be. Run it a week later, after a reboot,
+after somebody else has touched it.
 
 ## Route B: the cable
 
@@ -285,10 +294,15 @@ another factory reset.
 ```sh
 uv run --group dev python -m muster.cli provision <serial> \
     --apk /path/to/agent.apk \
-    --also-install /path/to/zippie-companion.apk \
-    --package app.zippie.companion \
     --server-url https://muster.example.invalid
 ```
+
+If you also want to sideload and verify an optional companion app during the
+same cable run, add `--also-install /path/to/extra-app.apk --package <app.package.name>`.
+
+> **Reference household example (zippie):** To sideload and verify the
+> maintainer's companion app at the same time, pass
+> `--also-install /path/to/zippie-companion.apk --package app.zippie.companion`.
 
 This preflights again, installs the agent, takes ownership, installs anything
 named by `--also-install` while the cable is still attached, and then **reads the
@@ -315,7 +329,8 @@ uv run --group dev python -m muster.cli asset ~/some.png
 
 That prints the image's SHA-256 digest and the policy stanza that names it.
 Upload the bytes with `PUT /v1/assets/{name}` from an administrator session,
-write the stanza into the `muster-policy` Secret as `kith.wallpaper` (or
+write the stanza into the `muster-policy` Secret as `kith.wallpaper` (the
+`kith.` prefix scopes a policy to every enrolled device in the kith; use
 `<key_id>.wallpaper` for one device), and the agent fetches the policy and the
 image over `POST /v1/device/config` once it has enrolled. It applies the image
 once, keyed on that digest.
@@ -341,10 +356,11 @@ route above.
 ### B4b. Restrictions, if this is an appliance
 
 Also published through the control plane: write the restrictions file into the
-`muster-policy` Secret as `kith.restrictions` (or `<key_id>.restrictions`), and
-the agent fetches it over `POST /v1/device/config` once it has enrolled.
-`muster restrictions` was retired in muster#90; running it exits 2 and names
-that route.
+`muster-policy` Secret as `kith.restrictions` (the `kith.` prefix applies the
+restrictions to every enrolled device in the kith; use `<key_id>.restrictions`
+for one device), and the agent fetches it over `POST /v1/device/config` once it
+has enrolled. `muster restrictions` was retired in #90; running it exits 2
+and names that route.
 
 One `DISALLOW_*` name per line. The agent reconciles at the next boot and names
 anything it refuses in `adb logcat -s muster` - an unrecognized name is refused
@@ -410,10 +426,18 @@ This is what turns an installed app into a contributing one: it pushes the
 credential a person would otherwise have to type into the phone, and grants the
 runtime permissions the app needs.
 
-    set       app.zippie.companion homeHost       192.0.2.11
-    set       app.zippie.companion announceToken  <the write token>
-    set-bool  app.zippie.companion autoStartRelay true
-    grant     app.zippie.companion android.permission.POST_NOTIFICATIONS
+    set       <app.package.name> serverHost     192.0.2.11
+    set       <app.package.name> writeToken     <the write token>
+    set-bool  <app.package.name> autoStart      true
+    grant     <app.package.name> android.permission.POST_NOTIFICATIONS
+
+> **Reference household example (zippie):** For the maintainer's `zippie`
+> companion app, the keys look like:
+>
+>     set       app.zippie.companion homeHost       192.0.2.11
+>     set       app.zippie.companion announceToken  <the write token>
+>     set-bool  app.zippie.companion autoStartRelay true
+>     grant     app.zippie.companion android.permission.POST_NOTIFICATIONS
 
 `policy.md` has the format, the merge rule the receiving app imposes, and why a
 blank value is refused rather than pushed.
@@ -452,13 +476,14 @@ enable wireless debugging.
 ### B6. Check it again later
 
 ```sh
-uv run --group dev python -m muster.cli verify <serial> --package app.zippie.companion
+uv run --group dev python -m muster.cli verify <serial> --package <app.package.name>
 ```
 
-Run this whenever you want the truth about a device - a week later, after a
-reboot, after somebody else has touched it. It reports the owner and the version
-of each package as the DEVICE reports them, and exits non-zero if the phone is
-not what it should be.
+Omit `--package <app.package.name>` if you only want to verify the Muster agent
+itself. Run this whenever you want the truth about a device - a week later,
+after a reboot, after somebody else has touched it. It reports the owner and the
+version of each package as the DEVICE reports them, and exits non-zero if the
+phone is not what it should be.
 
 ## Reaching a phone that is not on this network
 

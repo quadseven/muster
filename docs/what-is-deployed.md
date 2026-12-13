@@ -38,7 +38,7 @@ without it, deliberately: see `docs/administrator-sign-in.md`).
                 postgres-rw.databases.svc.cluster.local:5432, database muster
                 Live and reported ok on /readyz. Without MUSTER_DATABASE_URL,
                 muster falls back to an in-memory kith, says so at boot and
-                on /readyz, and keeps issuing. Step 7 below recreates it.
+                on /readyz, and keeps issuing. Step 6 below recreates it.
 
 ## Device certificate trust chain
 
@@ -49,73 +49,101 @@ This describes supported code, not the live deployment. This change does not sig
 ## The splash page's infrastructure, applied by hand and unmanaged
 
 `site/` ships a static page, and `site/README.md` says "Cloudflare Pages,
-serving this directory as the site root" and stops there. Three real pieces
-of infrastructure stand behind that sentence and none of them is Pulumi:
+serving this directory as the site root" and stops there.
 
-    Pages project    <pages-project>                 created by hand via the CF API
-    apex CNAME       muster.example                  -> <pages-project>.pages.dev, proxied
-    custom domain    muster.example attached to the Pages project, set by hand
-
-**Deliberately outside Pulumi, and this is worth stating plainly rather than
-discovering by absence.** The muster control plane's own tunnel routes
-(`enroll`, `crl`, `ocsp` on this same zone) WERE once exactly this kind of
-by-hand gap - added at the Cloudflare edge on 2026-09-01/02 while Pulumi's
-`tunnel_public_ingress` still declared only one unrelated route, which meant
-the next `pulumi up` on that path would have deleted all three and taken the
-control plane's public face down with them. That landmine was real and is now
-DEFUSED: infra#3132 absorbed all three into `tunnel_public_ingress` on
-2026-09-03, and they are IaC-managed today.
-
-**The apex CNAME and the Pages project were never part of that absorption,
-and infra's own Pulumi config says so directly** (`pulumi/cloudflare/
-Pulumi.prod.yaml`, the comment beside the `muster` zone entry): the apex is a
-hand-made CNAME to the Pages project's own `pages.dev` address, and "stays
-outside this stack" in that comment's own words. So the risk here is the
-opposite shape from the tunnel landmine - not "an
-unrelated apply deletes this," since it was never in the applied config to
-begin with, but "a future migration absorbs the tunnel routes, is declared
-complete, and nobody notices the splash page was never covered." Read
-infra#3132 before touching anything on this zone; it names exactly which
-three hostnames ARE IaC-managed now, which is precisely the list this splash
-page's own apex is not on.
-
-Moving the Pages project and the apex CNAME into Pulumi is a real option, and
-this stack already manages at least one other vendor-hosted static site's apex
-that way - but it is a decision an operator makes, not something to infer from
-this doc existing.
+> **Reference household deployment (Pulumi and splash page):** Three real pieces
+> of infrastructure stand behind that sentence in the maintainer's estate and
+> none of them is managed by Pulumi:
+>
+>     Pages project    <pages-project>                 created by hand via the CF API
+>     apex CNAME       muster.example                  -> <pages-project>.pages.dev, proxied
+>     custom domain    muster.example attached to the Pages project, set by hand
+>
+> **Deliberately outside Pulumi, and this is worth stating plainly rather than
+> discovering by absence.** The muster control plane's own tunnel routes
+> (`enroll`, `crl`, `ocsp` on this same zone) WERE once exactly this kind of
+> by-hand gap - added at the Cloudflare edge on 2026-09-01/02 while Pulumi's
+> `tunnel_public_ingress` still declared only one unrelated route, which meant
+> the next `pulumi up` on that path would have deleted all three and taken the
+> control plane's public face down with them. That landmine was real and is now
+> DEFUSED: the 2026-09-03 infrastructure stack change absorbed all three into
+> `tunnel_public_ingress`, and they are IaC-managed today.
+>
+> **The apex CNAME and the Pages project were never part of that absorption,
+> and the maintainer's Pulumi config says so directly** (`pulumi/cloudflare/
+> Pulumi.prod.yaml`, the comment beside the `muster` zone entry): the apex is a
+> hand-made CNAME to the Pages project's own `pages.dev` address, and "stays
+> outside this stack" in that comment's own words. So the risk here is the
+> opposite shape from the tunnel landmine - not "an unrelated apply deletes
+> this," since it was never in the applied config to begin with, but "a future
+> migration absorbs the tunnel routes, is declared complete, and nobody notices
+> the splash page was never covered." Check the 2026-09-03 infrastructure stack
+> record before touching anything on this zone; it names exactly which three
+> hostnames ARE IaC-managed now, which is precisely the list this splash page's
+> own apex is not on.
+>
+> Moving the Pages project and the apex CNAME into Pulumi is a real option, and
+> this stack already manages at least one other vendor-hosted static site's apex
+> that way - but it is a decision an operator makes, not something to infer from
+> this doc existing.
 
 ## The order it has to be done in
 
 **1. The CA, once and only once.**
 
+Generate a standalone CA key pair once (or sign an intermediate under an offline
+root following [docs/offline-root-ceremony.md](offline-root-ceremony.md)) and
+store the key and certificate in your secret manager outside the cluster:
+
 ```sh
-cd server && uv run --group dev --with boto3 python tools/bootstrap_ca.py
+cd server && uv run --python 3.12 python -m muster.cli init-ca --out-dir ./ca
 ```
 
-It REFUSES if `/infra/muster/ca/private_key` already exists. A second CA over
-the top of a live one does not fail - it silently orphans every device the first
-one ever issued to, and they only find out when their certificate expires.
+Never overwrite a live CA. A second CA over the top of a live one does not fail
+- it silently orphans every device the first one ever issued to, and they only
+find out when their certificate expires.
 
-**2. Secrets into the cluster.** The CA comes from SSM. Administrator sign-in
-(`muster-sign-in`, `docs/administrator-sign-in.md`) is no longer optional -
-the shared bootstrap token that used to stand in for it before that secret
-existed has been removed, so `app_from_env` refuses to start without it:
+> **Reference household deployment (SSM):** The maintainer generates and stores
+> the CA in AWS SSM (Systems Manager Parameter Store) at `/infra/muster/ca/`
+> using `cd server && uv run --group dev --with boto3 python tools/bootstrap_ca.py`,
+> which refuses to run if `/infra/muster/ca/private_key` already exists.
+
+**2. Secrets into the cluster.** Create the `muster` namespace and load the CA
+key pair (`muster-ca`) from your secret manager. Administrator sign-in
+(`muster-sign-in`, `docs/administrator-sign-in.md`) is no longer optional - the
+shared bootstrap token that used to stand in for it before that secret existed
+has been removed, so `app_from_env` refuses to start without it:
 
 ```sh
 kubectl create namespace muster
-KEY=$(aws ssm get-parameter --name /infra/muster/ca/private_key --with-decryption --query Parameter.Value --output text)
-CERT=$(aws ssm get-parameter --name /infra/muster/ca/certificate --query Parameter.Value --output text)
-kubectl -n muster create secret generic muster-ca --from-literal=ca.key="$KEY" --from-literal=ca.crt="$CERT"
-unset KEY CERT
+kubectl -n muster create secret generic muster-ca \
+  --from-file=ca.key=./ca/key.pem \
+  --from-file=ca.crt=./ca/cert.pem
 ```
 
+Create `muster-sign-in` using `--from-literal` as shown in
+`docs/administrator-sign-in.md` so no value picks up a trailing newline.
+
+> **Reference household deployment (SSM):** The maintainer pulls the CA from AWS
+> SSM into `muster-ca` rather than from local files:
+>
+> ```sh
+> KEY=$(aws ssm get-parameter --name /infra/muster/ca/private_key --with-decryption --query Parameter.Value --output text)
+> CERT=$(aws ssm get-parameter --name /infra/muster/ca/certificate --with-decryption --query Parameter.Value --output text)
+> kubectl -n muster create secret generic muster-ca --from-literal=ca.key="$KEY" --from-literal=ca.crt="$CERT"
+> unset KEY CERT
+> ```
+
 **3. The image pull secret.** The Git repository is public, while its GHCR
-container image package (`ghcr.io/quadseven/muster-server`) is private, so the
-cluster still needs the `ghcr` pull secret. The token needs `read:packages`:
+container image package (`ghcr.io/quadseven/muster-server`) is private, so a
+cluster pulling that image needs the `ghcr` pull secret (if you build and push
+your own image to your own registry, configure credentials for your registry
+instead, or omit this step for a public image). For GHCR, the token needs
+`read:packages`:
 
 ```sh
 kubectl -n muster create secret docker-registry ghcr \
-  --docker-server=ghcr.io --docker-username=quadseven --docker-password="$(gh auth token)"
+  --docker-server=ghcr.io --docker-username=<your-user> --docker-password="<your-token>"
 ```
 
 **4. The workload.**
@@ -131,18 +159,21 @@ contain - the manifest itself is intentionally not checked into this repo
 
 **5. The public route.**
 
-Point your ingress (a Cloudflare Tunnel, or whatever fronts your cluster) at
+Point your ingress, reverse proxy, or tunnel at
 `enroll.muster.example -> http://muster.muster.svc.cluster.local:80`, then add
-the DNS record for it.
+the DNS record for it. Route your plain-HTTP `crl` and `ocsp` hostnames to the
+same Service if you publish revocation endpoints.
 
-**6. Allowlist the domain in NextDNS**, or it is unreachable from the house.
-See below - this one is not optional and it does not look like DNS when it bites.
+> **Reference household deployment (Cloudflare Tunnel and NextDNS):** The
+> maintainer fronts the cluster with a Cloudflare Tunnel and runs NextDNS on
+> the household network. On that network, a newly registered domain must be
+> allowlisted in NextDNS or it resolves to `0.0.0.0` from every house device
+> (see "Things that cost time on the first run" below).
 
-**7. The kith store.** Active in production; everything above works without
+**6. The kith store.** Active in production; everything above works without
 this in memory, and what Postgres buys is muster remembering the devices it
-has issued to across a restart. These are the steps to recreate it. Each
-command is against the estate's existing CloudNativePG cluster, from
-a machine with `kubectl` on the tailnet.
+has issued to across a restart. These steps work against any Postgres cluster
+reachable from your Kubernetes pods.
 
 **Repin the image digest in your deployment manifest FIRST.** An old digest
 names a build from before the kith existed, and the manifest is pinned by
@@ -164,41 +195,28 @@ docker buildx imagetools inspect ghcr.io/<owner>/muster-server@sha256:<digest> \
 ```
 
 muster gets its OWN database rather than a schema inside an existing one. That
-is not tidiness: a different service in this estate once shared one database
-and one migration chain with a second app, and running the migration from the
-second app wedged that database for two days. A separate database makes that
-class of failure impossible rather than unlikely, and muster's whole schema is
-two tables.
+is not tidiness: a different service once shared one database and one migration
+chain with a second app, and running the migration from the second app wedged
+that database for two days. A separate database makes that class of failure
+impossible rather than unlikely, and muster's whole schema is two tables.
 
 ```sh
-# a) The role and the database, on the CNPG primary. The password is generated
-#    here and never written to a file - the DSN below is the only copy, and it
-#    goes straight to SSM.
-kubectl -n databases exec -it postgres-1 -- psql -c \
-  "CREATE ROLE muster LOGIN PASSWORD '<generated>'"
-kubectl -n databases exec -it postgres-1 -- psql -c \
-  "CREATE DATABASE muster OWNER muster"
+# a) Create a dedicated role and database on your Postgres primary.
+psql "$POSTGRES_ADMIN_URL" -c "CREATE ROLE muster LOGIN PASSWORD '<generated>'"
+psql "$POSTGRES_ADMIN_URL" -c "CREATE DATABASE muster OWNER muster"
 
-# b) The tables. The SAME file the server applies on every reconnect, so what
-#    was run by hand and what ships cannot disagree about what the tables are.
-kubectl -n databases exec -i postgres-1 -- psql -U muster -d muster \
-  < server/muster/sql/0001_kith.sql
+# b) Apply the schema. The SAME file the server applies on every reconnect, so
+#    what was run by hand and what ships cannot disagree about the tables.
+DSN='postgresql://muster:<generated>@<postgres-host>:5432/muster'
+psql "$DSN" < server/muster/sql/0001_kith.sql
 
-# c) The DSN into SSM, beside the CA. SSM is the record; the k8s Secret is a
-#    copy of it, and a cluster is not a backup.
-aws ssm put-parameter --name /infra/muster/database-url --type SecureString \
-  --value 'postgresql://muster:<generated>@postgres-rw.databases.svc.cluster.local:5432/muster'
-
-# d) The Secret. --from-literal, NOT --from-file: see the trailing-newline trap
-#    below, which cost real time once already on the admin token. The server
-#    .strip()s this too, so the trap cannot come back, but a command that plants
-#    it is a command the next person copies.
-DSN=$(aws ssm get-parameter --name /infra/muster/database-url --with-decryption \
-        --query Parameter.Value --output text)
+# c) Store the DSN in your secret manager outside the cluster, then create the
+#    Kubernetes Secret with --from-literal (NOT --from-file, to avoid trailing
+#    newlines).
 kubectl -n muster create secret generic muster-db --from-literal=MUSTER_DATABASE_URL="$DSN"
 unset DSN
 
-# e) Restart, and CHECK. The pod picks the store up at boot and nowhere else.
+# d) Restart, and CHECK. The pod picks the store up at boot and nowhere else.
 kubectl -n muster rollout restart deployment/muster
 kubectl -n muster exec deploy/muster -- wget -qO- localhost:8000/readyz
 #   {"status":"ok", ..., "kith":{"records":"postgres","state":"ok","deferred":0}}
@@ -206,6 +224,13 @@ kubectl -n muster exec deploy/muster -- wget -qO- localhost:8000/readyz
 #   optional in the manifest on purpose, so this is the check that replaces the
 #   crash you would otherwise get.
 ```
+
+> **Reference household deployment (CloudNativePG, tailnet, SSM):** The
+> maintainer runs these commands against their CloudNativePG cluster
+> (`kubectl -n databases exec -it postgres-1 -- psql ...`, service
+> `postgres-rw.databases.svc.cluster.local:5432`) from a machine on their
+> tailnet, and stores the DSN in AWS SSM at `/infra/muster/database-url` before
+> copying it into the `muster-db` Secret.
 
 The role needs CREATE on its own database, because the server re-applies
 `0001_kith.sql` every time it opens a connection. That is deliberate: a store
@@ -308,19 +333,20 @@ wallpaper had been withdrawn.
 
 ## Things that cost time on the first run
 
-**A new domain is dead on this network until it is allowlisted.** The NextDNS
-profile has `ddns` and `typosquatting` on, and a freshly registered domain on a
-cheap TLD trips one of them. It answers `0.0.0.0`, and the failure presents as
-"couldn't connect" rather than as anything mentioning DNS. Every device on the
-house network, including the phones muster is for, gets the same answer.
-
-```sh
-curl -X POST -H "X-Api-Key: $KEY" -H 'Content-Type: application/json' \
-  "https://api.nextdns.io/profiles/$CFG/allowlist" -d '{"id":"muster.example","active":true}'
-```
-
-macOS then holds the old answer in its own resolver cache for a while after the
-allowlist lands, which reads as the fix not having worked.
+> **Reference household deployment (NextDNS):** **A new domain is dead on this
+> network until it is allowlisted.** The NextDNS profile has `ddns` and
+> `typosquatting` on, and a freshly registered domain on a cheap TLD trips one
+> of them. It answers `0.0.0.0`, and the failure presents as "couldn't connect"
+> rather than as anything mentioning DNS. Every device on the house network,
+> including the phones muster is for, gets the same answer.
+>
+> ```sh
+> curl -X POST -H "X-Api-Key: $KEY" -H 'Content-Type: application/json' \
+>   "https://api.nextdns.io/profiles/$CFG/allowlist" -d '{"id":"muster.example","active":true}'
+> ```
+>
+> macOS then holds the old answer in its own resolver cache for a while after
+> the allowlist lands, which reads as the fix not having worked.
 
 **A trailing newline in the admin token locks the console out completely.**
 This one was live and cost real time. `print()` appends a newline,
@@ -370,14 +396,19 @@ swapping credentials. Renaming the `user` and `users` keys in
 
 Baked into the server image, not mounted beside it.
 
-    check.agent-android.yml   builds the APK on the mac mini, uploads artifact
-                              (kept 14 days); on a push to main it also stores
-                              it on the `agent-apk` release, which never expires
+    check.agent-android.yml   builds the APK on an Android-SDK runner, uploads
+                              artifact (kept 14 days); on a push to main it also
+                              stores it on the `agent-apk` release, which never
+                              expires
     build.server-image.yml    downloads the newest successful one from main,
                               or the stored release copy once that artifact
                               has expired, and COPYs it in at
                               /app/agent/muster-agent.apk
     deployment                MUSTER_AGENT_APK points at that path
+
+> **Reference household deployment (mac mini):** In this repository's CI,
+> `check.agent-android.yml` builds the release-signed APK on the maintainer's
+> self-hosted mac mini runner where the Android signing key lives.
 
 The reason it is baked rather than mounted: `/agent.apk` serves bytes and
 `/agent.json` advertises the SHA-256 of the certificate those bytes are signed
@@ -464,8 +495,10 @@ store is unreachable AND the pod restarts before it recovers, those rows are gon
 muster will not list them again until they next prove possession, which every
 device does at boot and at every check-in: a proof carrying a certificate this CA
 signed and the kith does not hold writes the row from the certificate, with its
-real serial and dates (muster#166). The role is not in the certificate, so a
-device recorded that way has none until an administrator sets it. The backlog
+real serial and dates (#166). The **role** (the optional policy-scope label
+assigned to a device; see [CONTEXT.md](../CONTEXT.md#the-nouns)) is not in the
+certificate, so a device recorded that way has none until an administrator sets
+it. The backlog
 holds 512 entries and drops the oldest beyond that, counting
 `custom.muster.kith.write.dropped` when it does; an unbounded one would turn a
 store outage into an OOM kill, which would stop issuance by the back door.
