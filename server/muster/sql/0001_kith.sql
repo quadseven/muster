@@ -83,6 +83,13 @@ CREATE INDEX IF NOT EXISTS kith_certificate_key_id_idx
 CREATE INDEX IF NOT EXISTS kith_certificate_request_id_idx
     ON kith_certificate (request_id);
 
+-- Covers roll(), member(), latest_issued(), and history() per key without
+-- sorting or heap-fetching not_after. Kept alongside kith_certificate_key_id_idx
+-- because this file runs from the server and never issues a DROP.
+CREATE INDEX IF NOT EXISTS kith_certificate_key_id_issued_at_serial_idx
+    ON kith_certificate (key_id, issued_at DESC, serial DESC)
+    INCLUDE (not_after);
+
 -- What a device is FOR, chosen when its pairing code was minted (muster#70).
 --
 -- Policy is looked up device, then role, then kith, so this column is what lets

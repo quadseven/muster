@@ -982,22 +982,31 @@ def test_an_enrollment_certificate_is_stored_uncollected():
 
 
 def test_the_roll_settles_which_certificate_is_current():
-    """BOTH subqueries, or one line describes two certificates.
+    """One lateral join settles both serial and expiry from the same winning row.
 
-    The serial and the expiry come from two independent scalar subqueries. On an
-    issued_at tie - two certificates written from the same drained backlog -
-    PostgreSQL may pick a different row for each unless the order is total.
-    Asserting the count is what catches fixing only one of them, which is what a
-    careless edit does.
+    On an issued_at tie - two certificates written from the same drained
+    backlog - `ORDER BY n.issued_at DESC, n.serial DESC LIMIT 1` picks one
+    deterministic row and returns both `serial` and `not_after` from it,
+    matching `MemoryRecords._member()`.
     """
     connection = FakeConnection(rows=[])
     records = kith_store.PostgresRecords(
         "postgresql://x", connect=lambda dsn, timeout: connection
     )
     records.roll()
+    records.member("abc")
 
-    sql = next(s for s, _ in connection.log if "FROM kith_device d" in s)
-    assert sql.count("ORDER BY n.issued_at DESC, n.serial DESC LIMIT 1") == 2, sql
+    roll_sql, member_sql = [
+        s for s, _ in connection.log if "FROM kith_device d" in s
+    ]
+    for sql in (roll_sql, member_sql):
+        assert sql.count("ORDER BY n.issued_at DESC, n.serial DESC LIMIT 1") == 1, sql
+        assert sql.count("LEFT JOIN LATERAL") == 2, sql
+        assert "SELECT n.serial, n.not_after" in sql, sql
+        assert "SELECT count(*) AS n" in sql, sql
+        assert "GROUP BY" not in sql, sql
+    assert roll_sql.endswith("ORDER BY d.first_seen"), roll_sql
+    assert member_sql.endswith("WHERE d.key_id = %s"), member_sql
 
 
 def test_revocation_queries_join_device_identity_to_certificate_serials():
@@ -1955,6 +1964,7 @@ def test_every_statement_is_something_postgresql_can_actually_parse():
     records.roll()
     records.member("abc")
     records.history("abc")
+    records.latest_issued("abc", START)
     records.certificate_status("AAAA")
     records.unexpired_revocations(START)
     records.awaiting_collection("req-1")
@@ -2046,12 +2056,33 @@ def test_the_roll_selects_exactly_the_columns_member_from_row_reads():
             current += ch
     columns.append(" ".join(current.split()))
 
-    assert [c if not c.startswith("(") else "<subquery>" for c in columns] == [
+    assert columns == [
         "d.key_id", "d.fingerprint", "d.name", "d.first_seen", "d.last_seen",
-        "count(c.serial)", "<subquery>", "<subquery>",
+        "cert_count.n", "latest.serial", "latest.not_after",
         "d.role", "d.revoked_at", "d.wipe_pending_at", "d.admin_name",
         "d.reboot_requested_at", "d.check_in_interval_s",
     ]
+
+
+def test_the_schema_defines_the_covering_certificate_index_safely():
+    """The covering index is additive, idempotent, and valid PostgreSQL DDL."""
+    import pglast
+
+    schema_text = kith_store.SCHEMA.read_text()
+    statements = "\n".join(
+        line for line in schema_text.splitlines()
+        if not line.lstrip().startswith("--")
+    )
+    normalized = " ".join(statements.split())
+
+    assert (
+        "CREATE INDEX IF NOT EXISTS kith_certificate_key_id_issued_at_serial_idx "
+        "ON kith_certificate (key_id, issued_at DESC, serial DESC) "
+        "INCLUDE (not_after)"
+    ) in normalized
+    assert "CREATE INDEX IF NOT EXISTS kith_certificate_key_id_idx" in normalized
+    assert "DROP INDEX" not in statements.upper()
+    assert pglast.parse_sql(schema_text)
 
 
 # ---- calling off an erase ------------------------------------------------
@@ -2819,6 +2850,154 @@ def test_recording_one_certificate_twice_is_one_row_in_a_real_store():
     finally:
         with psycopg.connect(_LIVE_DSN) as connection:
             connection.execute("DELETE FROM kith_device WHERE key_id = %s", (device.key_id,))
+
+
+def _plan_nodes(node):
+    yield node
+    for child in node.get("Plans", ()):
+        yield from _plan_nodes(child)
+
+
+def _is_certificate_sort(node):
+    if node.get("Node Type") != "Sort":
+        return False
+    return any(
+        child.get("Relation Name") == "kith_certificate"
+        for child in _plan_nodes(node)
+    )
+
+
+def _assert_covering_index_plan(conn, query, params):
+    import json
+    from psycopg import sql as pg_sql
+
+    explain_stmt = pg_sql.SQL("EXPLAIN (ANALYZE, FORMAT JSON) ") + pg_sql.SQL(query)
+    raw = conn.execute(explain_stmt, params).fetchone()[0]
+    plan = (json.loads(raw) if isinstance(raw, str) else raw)[0]["Plan"]
+    nodes = list(_plan_nodes(plan))
+    cert_sorts = [n for n in nodes if _is_certificate_sort(n)]
+    assert cert_sorts == [], plan
+    index_only = [
+        n for n in nodes
+        if n.get("Node Type") == "Index Only Scan"
+        and n.get("Index Name") == "kith_certificate_key_id_issued_at_serial_idx"
+    ]
+    assert index_only, plan
+
+
+def _assert_covering_index_plans(dsn, tied_key_id, at):
+    import psycopg
+
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("VACUUM ANALYZE kith_device, kith_certificate")
+
+    with psycopg.connect(dsn) as conn:
+        conn.execute("SET LOCAL enable_seqscan = off")
+        for query, params in (
+            (kith_store.PostgresRecords._ROLL + " ORDER BY d.first_seen", None),
+            (
+                kith_store.PostgresRecords._ROLL + " WHERE d.key_id = %s",
+                (tied_key_id,),
+            ),
+            (
+                "SELECT max(issued_at) FROM kith_certificate"
+                " WHERE key_id = %s AND issued_at <= %s",
+                (tied_key_id, at),
+            ),
+        ):
+            _assert_covering_index_plan(conn, query, params)
+
+
+def _assert_live_parity(records, memory, device_keys, t1, t2):
+    for key in device_keys:
+        assert records.member(key) == memory.member(key)
+        assert records.history(key) == memory.history(key)
+        assert records.latest_issued(key, t2) == memory.latest_issued(key, t2)
+        assert records.latest_issued(key, t1) == memory.latest_issued(key, t1)
+
+    expected_keys = set(device_keys)
+    pg_roll = [m for m in records.roll() if m.device.key_id in expected_keys]
+    assert pg_roll == memory.roll()
+
+
+@pytest.mark.skipif(not _LIVE_DSN, reason="MUSTER_TEST_DATABASE_URL is not set")
+def test_roll_member_and_latest_issued_match_memory_and_use_covering_index():
+    import psycopg
+
+    t0 = START
+    t1 = START + dt.timedelta(hours=1)
+    t2 = START + dt.timedelta(hours=2)
+
+    dev_zero = a_device(key=os.urandom(32), name="zero-certs", at=t0)
+    dev_multi = a_device(key=os.urandom(32), name="multi-certs", at=t1)
+    dev_tied = a_device(key=os.urandom(32), name="tied-certs", at=t2)
+    keys = [dev_zero.key_id, dev_multi.key_id, dev_tied.key_id]
+
+    cert_old = a_certificate(
+        os.urandom(16).hex().upper(), request_id="r-old", at=t1
+    )
+    cert_new = a_certificate(
+        os.urandom(16).hex().upper(), request_id="r-new", at=t2
+    )
+    serial_low = "00" + os.urandom(15).hex().upper()
+    serial_high = "FF" + os.urandom(15).hex().upper()
+    cert_tie_low = Certificate(
+        serial=serial_low,
+        request_id="r-tie-low",
+        not_before=t2,
+        not_after=t2 + dt.timedelta(days=30),
+        issued_at=t2,
+        certificate_pem="pem-low",
+    )
+    cert_tie_high = Certificate(
+        serial=serial_high,
+        request_id="r-tie-high",
+        not_before=t2,
+        not_after=t2 + dt.timedelta(days=90),
+        issued_at=t2,
+        certificate_pem="pem-high",
+    )
+
+    records = kith_store.PostgresRecords(_LIVE_DSN)
+    memory = MemoryRecords()
+    try:
+        records.record_issuance(dev_multi, cert_old)
+        records.record_issuance(dev_multi, cert_new)
+        records.record_issuance(dev_tied, cert_tie_low)
+        records.record_issuance(dev_tied, cert_tie_high)
+
+        memory.record_issuance(dev_multi, cert_old)
+        memory.record_issuance(dev_multi, cert_new)
+        memory.record_issuance(dev_tied, cert_tie_low)
+        memory.record_issuance(dev_tied, cert_tie_high)
+
+        with psycopg.connect(_LIVE_DSN) as conn:
+            conn.execute(
+                "INSERT INTO kith_device (key_id, fingerprint, name, first_seen, last_seen)"
+                " VALUES (%s, %s, %s, %s, %s)",
+                (
+                    dev_zero.key_id,
+                    dev_zero.fingerprint,
+                    dev_zero.name,
+                    dev_zero.first_seen,
+                    dev_zero.last_seen,
+                ),
+            )
+
+        zero_member = records.member(dev_zero.key_id)
+        assert zero_member is not None
+        assert zero_member.certificates == 0
+        assert zero_member.current_serial is None
+        assert zero_member.not_after is None
+
+        _assert_live_parity(
+            records, memory, (dev_multi.key_id, dev_tied.key_id), t1, t2
+        )
+        _assert_covering_index_plans(_LIVE_DSN, dev_tied.key_id, t2)
+    finally:
+        with psycopg.connect(_LIVE_DSN) as conn:
+            for key in keys:
+                conn.execute("DELETE FROM kith_device WHERE key_id = %s", (key,))
 
 
 # ---- renewal spacing (muster#228) ---------------------------------------
