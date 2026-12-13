@@ -67,11 +67,17 @@ dependencies = [
 # httpx is NOT here any more: the sign-in flow talks to the identity provider at
 # runtime, so it moved into the dependencies above. Listing it twice would let
 # the two specifiers drift.
-dev = ["pytest>=9", "pglast>=7", "pyyaml>=6"]
+#
+# pytest-xdist stays in [dependency-groups] dev rather than [project]
+# dependencies so test-runner tooling never enters the CA process blast radius.
+# Pass `-n 0` on the CLI to disable worker spawning for single-test debugging
+# (e.g. with pdb or -s).
+dev = ["pytest>=9", "pytest-xdist>=3.6", "pglast>=7", "pyyaml>=6"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+addopts = ["-n", "auto", "--dist", "worksteal"]
 
 # A build backend so `uv run` treats this as a project and installs the
 # dependencies declared above. Without one, uv runs in a bare environment and
