@@ -258,7 +258,7 @@ class RenewalFlowTest {
                     "{\"detail\":\"the presented certificate has no common name\"}",
                 ),
             ),
-            expectedFragment = "common name",
+            expectedFragment = "certificate has no common name (the presented certificate has no common name)",
         )
         assertFailedWithGuidance(
             runRenewal(

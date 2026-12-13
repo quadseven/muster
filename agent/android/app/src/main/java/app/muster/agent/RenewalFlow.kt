@@ -120,7 +120,7 @@ class RenewalFlow(
         403 -> describeForbidden(detail)
         408 -> "renewal challenge expired${detailSuffix(detail)}; retry sync"
         409 -> describeConflict(detail)
-        422 -> "renewal refused: certificate has no common name; re-enroll this device with a pairing code"
+        422 -> "renewal refused: certificate has no common name${detailSuffix(detail)}; re-enroll this device with a pairing code"
         201 -> "muster's renewal response could not be read${detailSuffix(detail)}; check network or proxy and retry"
         else -> "muster refused renewal (HTTP $status)${detailSuffix(detail)}; retry later or check server logs"
     }

@@ -144,6 +144,12 @@ class AcknowledgedActionTest {
             run(FakeTransport(challenge = reply(503))),
         )
         assertEquals(
+            AcknowledgedAction.Acted.NotAcknowledged(
+                "muster is temporarily unavailable; could not acknowledge the example (kith store unreachable)"
+            ),
+            run(FakeTransport(challenge = reply(503, "{\"detail\":\"kith store unreachable\"}"))),
+        )
+        assertEquals(
             AcknowledgedAction.Acted.NotAcknowledged("could not acknowledge the example: request timed out"),
             run(FakeTransport(throwingOn = path)),
         )
