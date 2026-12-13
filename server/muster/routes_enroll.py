@@ -23,7 +23,7 @@ from fastapi import Body, FastAPI, HTTPException, Response
 
 from muster import kith as kith_store
 from muster import telemetry
-from muster.ca import Identity, Untrusted
+from muster.ca import Identity, Untrusted, validate_csr
 from muster.device_channel import _spki_der
 from muster.enroll import (
     DEFAULT_CODE_TTL_S,
@@ -280,6 +280,35 @@ def _issue(state: "State", request_id: str, pending) -> dict:
     return {"device_name": pending.device_name, "serial": identity.serial}
 
 
+def _parse_and_validate_csr(csr_pem: str) -> tuple[bytes, bytes]:
+    """Parse a PEM CSR, extract its SPKI bytes, and verify signature and curve."""
+    from cryptography import x509
+
+    # THE KEY INSIDE THE TRY, NOT AFTER IT (muster#294). The parse is lazy:
+    # a key type the library does not know loads cleanly and only raises
+    # `UnsupportedAlgorithm`, which is not a ValueError, when the key is
+    # read. Outside this try that was a 500 on an open route, before any
+    # pairing code was checked.
+    try:
+        csr = x509.load_pem_x509_csr(csr_pem.encode())
+        public_der = _spki_der(csr.public_key())
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "unreadable CSR: send a valid PEM-encoded PKCS 10 CSR "
+                "with a P-256 EC public key"
+            ),
+        ) from exc
+
+    try:
+        validate_csr(csr)
+    except Untrusted as bad:
+        raise HTTPException(status_code=422, detail=str(bad)) from bad
+
+    return csr.public_bytes(serialization.Encoding.DER), public_der
+
+
 def register(app: FastAPI, state: State, admin) -> None:
     """The administrator's enrollment routes, then the device's."""
 
@@ -408,8 +437,6 @@ def register(app: FastAPI, state: State, admin) -> None:
         device_name: str = Body(..., embed=True),
     ):
         """A device offers its CSR and a pairing code. Grants nothing."""
-        from cryptography import x509
-
         # Checked BEFORE anything is parsed or queued. This name becomes a
         # certificate's Common Name and a row in the kith, and both have opinions
         # about what a string may contain - see enroll.clean_device_name.
@@ -418,27 +445,12 @@ def register(app: FastAPI, state: State, admin) -> None:
         except ValueError as unusable:
             raise HTTPException(status_code=400, detail=str(unusable)) from unusable
 
-        # THE KEY INSIDE THE TRY, NOT AFTER IT (muster#294). The parse is lazy:
-        # a key type the library does not know loads cleanly and only raises
-        # `UnsupportedAlgorithm`, which is not a ValueError, when the key is
-        # read. Outside this try that was a 500 on an open route, before any
-        # pairing code was checked.
-        try:
-            csr = x509.load_pem_x509_csr(csr_pem.encode())
-            public_der = _spki_der(csr.public_key())
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "unreadable CSR: send a valid PEM-encoded PKCS 10 CSR "
-                    "with a P-256 EC public key"
-                ),
-            ) from exc
+        csr_der, public_der = _parse_and_validate_csr(csr_pem)
 
         try:
             pending = state.enrollment.present(
                 code,
-                csr.public_bytes(serialization.Encoding.DER),
+                csr_der,
                 public_der,
                 device_name,
             )
