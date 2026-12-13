@@ -45,7 +45,13 @@ class DiagnosticsClientTest {
             listOf(ProvenPost.CHALLENGE_PATH, DiagnosticsClient.DIAGNOSTICS_PATH),
             transport.paths,
         )
-        assertEquals(listOf("challenge"), identity.signed)
+        val expectedDigest = ProvenExchange.sha256Hex(
+            "{\"diagnostics\":[\"configuration: healthy\"]}"
+        )
+        assertEquals(
+            listOf("muster-proof-v2\nPOST\n${DiagnosticsClient.DIAGNOSTICS_PATH}\nchallenge\n$expectedDigest"),
+            identity.signed,
+        )
         val body = JSONObject(transport.bodies.last())
         assertEquals("public certificate", body.getString("certificate_pem"))
         assertEquals("signature", body.getString("signature_b64"))

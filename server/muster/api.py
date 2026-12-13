@@ -594,6 +594,12 @@ def app_from_env() -> FastAPI:
                 ca_certificate=authority.certificate_chain[0],
                 ca_chain=authority.certificate_chain,
                 store=records,
+                allow_legacy_unbound=(
+                    os.environ.get("MUSTER_ALLOW_LEGACY_UNBOUND_PROOFS", "false")
+                    .strip()
+                    .lower()
+                    == "true"
+                ),
             ),
             base_url=base_url,
             agent_apk=agent_apk,

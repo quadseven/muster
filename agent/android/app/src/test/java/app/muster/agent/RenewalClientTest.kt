@@ -66,7 +66,11 @@ class RenewalClientTest {
         val result = RenewalClient(transport, identity).renew("a csr")
 
         assertTrue(result is RenewalClient.Renewed.Identity)
-        assertEquals("server-nonce", identity.signed)
+        val expectedDigest = ProvenExchange.sha256Hex("{\"csr_pem\":\"a csr\"}")
+        assertEquals(
+            "muster-proof-v2\nPOST\n/v1/enroll/renew\nserver-nonce\n$expectedDigest",
+            identity.signed,
+        )
         assertEquals(
             listOf(RenewalClient.CHALLENGE_PATH, "/v1/enroll/renew"),
             transport.paths,
@@ -252,7 +256,7 @@ class RenewalClientTest {
         RenewalClient(transport, FakeIdentity(), trigger = RenewalTrigger.SYNC).renew("a csr")
 
         assertEquals(
-            setOf("nonce", "signature_b64", "certificate_pem", "csr_pem", "trigger"),
+            setOf("nonce", "signature_b64", "certificate_pem", "proof_version", "csr_pem", "trigger"),
             JSONObject(transport.bodies.last()).keys().asSequence().toSet(),
         )
     }

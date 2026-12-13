@@ -89,7 +89,11 @@ class AssetClientTest {
         assertEquals(AssetClient.ASSET_PATH, transport.posted[1].first)
         val body = JSONObject(transport.posted[1].second)
         assertEquals("wall.png", body.getString("name"))
-        assertEquals("signature-over-n-1", body.getString("signature_b64"))
+        val expectedDigest = ProvenExchange.sha256Hex("{\"name\":\"wall.png\"}")
+        assertEquals(
+            "signature-over-muster-proof-v2\nPOST\n${AssetClient.ASSET_PATH}\nn-1\n$expectedDigest",
+            body.getString("signature_b64"),
+        )
     }
 
     @Test

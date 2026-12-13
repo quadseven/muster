@@ -63,22 +63,56 @@ class ProvenPostTest {
     fun anAnswerCarriesItsStatusAndBodyAfterTheServersNonceWasSigned() {
         val transport = FakeTransport(answer = reply(200, "{\"ok\":true}"))
         val identity = FakeIdentity()
+        val payload = JSONObject().put("name", "wallpaper")
+        val expectedDigest = ProvenExchange.sha256Hex("{\"name\":\"wallpaper\"}")
 
-        val outcome = ProvenExchange(transport, identity)
-            .post(path, JSONObject().put("name", "wallpaper"))
+        val outcome = ProvenExchange(transport, identity).post(path, payload)
 
         assertEquals(ProvenExchange.Outcome.Answered(200, "{\"ok\":true}"), outcome)
         assertEquals(listOf(ProvenExchange.CHALLENGE_PATH, path), transport.paths)
         assertEquals("{}", transport.bodies.first())
-        assertEquals("n0nce", identity.signed)
+        assertEquals(
+            "muster-proof-v2\nPOST\n$path\nn0nce\n$expectedDigest",
+            identity.signed,
+        )
         val sent = JSONObject(transport.bodies.last())
         assertEquals(
-            setOf("name", "nonce", "signature_b64", "certificate_pem"),
+            setOf("name", "nonce", "signature_b64", "certificate_pem", "proof_version"),
             sent.keys().asSequence().toSet(),
         )
         assertEquals("n0nce", sent.getString("nonce"))
         assertEquals("c2lnbmF0dXJl", sent.getString("signature_b64"))
         assertEquals("wallpaper", sent.getString("name"))
+        assertEquals(2, sent.getInt("proof_version"))
+    }
+
+    @Test
+    fun malformedChallengeNonceIsRefusedWithoutSigning() {
+        for (badNonce in listOf("abc\ndef", "abc def", "", "a/b", "n0nce\n")) {
+            val transport = FakeTransport(
+                challenge = reply(201, JSONObject().put("nonce", badNonce).toString()),
+            )
+            val identity = FakeIdentity()
+
+            val outcome = ProvenExchange(transport, identity).post(path, JSONObject())
+
+            assertTrue(outcome.toString(), outcome is ProvenExchange.Outcome.Refused)
+            assertEquals(201, (outcome as ProvenExchange.Outcome.Refused).status)
+            assertEquals(listOf(ProvenExchange.CHALLENGE_PATH), transport.paths)
+            assertNull("malformed nonce must not be signed", identity.signed)
+        }
+    }
+
+    @Test
+    fun canonicalJsonSortsKeysAndPreservesSlashesAndUtf8() {
+        val nested = JSONObject()
+            .put("z", "a/b/c")
+            .put("a", "café")
+            .put("m", JSONObject().put("b", 2).put("a", true))
+        assertEquals(
+            "{\"a\":\"café\",\"m\":{\"a\":true,\"b\":2},\"z\":\"a/b/c\"}",
+            ProvenExchange.canonicalJson(nested),
+        )
     }
 
     @Test
