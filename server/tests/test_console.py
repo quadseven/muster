@@ -915,6 +915,54 @@ def test_row_action_buttons_use_device_scoped_accessible_names():
     assert "button.title = idleTitle;" in verb_fn
 
 
+# ---- keyed in-place reconciliation for polled lists -----------------------
+
+
+def test_polled_lists_reconcile_keyed_rows_in_place():
+    """Both polled lists reuse keyed rows in place instead of calling replaceChildren()."""
+    html = _console_html()
+    assert "function reconcileList(target, items, { getKey, createRow, updateRow, emptyMessage })" in html
+    assert "if (row === cursor)" in html
+    assert "target.insertBefore(row, cursor);" in html
+    refresh_fn = html.split("async function refresh()", 1)[1].split("async function refreshDevices()", 1)[0]
+    devices_fn = html.split("async function refreshDevices()", 1)[1].split("function fleetNewestPatch(", 1)[0]
+    assert "reconcileList($('pending'), pending," in refresh_fn
+    assert "getKey: (request) => request.request_id," in refresh_fn
+    assert "replaceChildren" not in refresh_fn
+    assert "reconcileList($('devices'), devices," in devices_fn
+    assert "getKey: (device) => device.key_id," in devices_fn
+    assert "replaceChildren" not in devices_fn
+    show_msg_fn = html.split("function showListMessage(target, text)", 1)[1].split("function firstEnabledControl(", 1)[0]
+    assert "existing[0].textContent === text" in show_msg_fn
+
+
+def test_in_place_row_updates_keep_button_names_state_and_payloads_current():
+    """Reused buttons read the latest row payload and keep aria-label, title, and disabled synced."""
+    html = _console_html()
+    assert "function syncActionButton(button, label, targetName)" in html
+    assert "function syncVerbButton(button, row, offered)" in html
+    assert "openConfirm(row._item)" in html
+    assert "openDeviceAction(row._item, 'rename')" in html
+    assert "openDeviceAction(row._item, 'short-renewal')" in html
+    assert "const verb = event.currentTarget._verb;" in html
+    sync_verb_fn = html.split("function syncVerbButton(", 1)[1].split("function verbButton(", 1)[0]
+    assert "syncActionButton(button," in sync_verb_fn
+    assert "button.disabled = true;" in sync_verb_fn
+    assert "button.disabled = false;" in sync_verb_fn
+    assert "button.removeAttribute('title');" in sync_verb_fn
+
+
+def test_focus_fallback_handles_removed_rows_and_disabled_controls():
+    """Removing a focused row or disabling a focused button moves focus predictably."""
+    html = _console_html()
+    reconcile_fn = html.split("function reconcileList(", 1)[1].split("function createPendingRow(", 1)[0]
+    assert "target.contains(active) && !active.disabled" in reconcile_fn
+    assert "focusFallback(target, focusedRow, focusedRowIndex, focusedControlIndex);" in reconcile_fn
+    fallback_fn = html.split("function focusFallback(", 1)[1].split("function reconcileList(", 1)[0]
+    assert "focus({ preventScroll: true })" in fallback_fn
+    assert "target.tabIndex = -1;" in fallback_fn
+
+
 # ---- cross-origin requests (muster#227) -----------------------------------
 
 

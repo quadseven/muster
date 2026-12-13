@@ -764,6 +764,174 @@
     $('code').textContent = data.code;
   };
 
+  function setText(node, text) {
+    if (node.textContent !== text) node.textContent = text;
+  }
+
+  function showListMessage(target, text) {
+    const existing = target.children;
+    if (
+      existing.length === 1
+      && existing[0].tagName === 'P'
+      && existing[0].dataset.key === undefined
+      && existing[0].textContent === text
+    ) {
+      return;
+    }
+    const hadFocus = target.contains(document.activeElement);
+    target.replaceChildren(element('p', 'muted', text));
+    if (hadFocus && document.activeElement !== target) {
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+    }
+  }
+
+  function firstEnabledControl(container) {
+    return container.querySelector(
+      'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled)',
+    );
+  }
+
+  function focusFallback(target, focusedRow, focusedRowIndex, focusedControlIndex) {
+    if (focusedRow && target.contains(focusedRow)) {
+      const buttons = Array.from(focusedRow.querySelectorAll('button'));
+      for (let i = focusedControlIndex + 1; i < buttons.length; i++) {
+        if (!buttons[i].disabled) {
+          buttons[i].focus({ preventScroll: true });
+          return;
+        }
+      }
+      for (let i = focusedControlIndex - 1; i >= 0; i--) {
+        if (!buttons[i].disabled) {
+          buttons[i].focus({ preventScroll: true });
+          return;
+        }
+      }
+    }
+    const rows = Array.from(target.children).filter((child) => child.dataset.key !== undefined);
+    if (rows.length) {
+      const start = Math.min(Math.max(focusedRowIndex, 0), rows.length - 1);
+      for (let i = start; i < rows.length; i++) {
+        const control = firstEnabledControl(rows[i]);
+        if (control) {
+          control.focus({ preventScroll: true });
+          return;
+        }
+      }
+      for (let i = start - 1; i >= 0; i--) {
+        const control = firstEnabledControl(rows[i]);
+        if (control) {
+          control.focus({ preventScroll: true });
+          return;
+        }
+      }
+    }
+    target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+  }
+
+  function reconcileList(target, items, { getKey, createRow, updateRow, emptyMessage }) {
+    if (!items.length) {
+      showListMessage(target, emptyMessage);
+      return;
+    }
+
+    const active = document.activeElement;
+    const hadFocus = Boolean(active && target.contains(active));
+    const focusedRow = hadFocus && active !== target ? active.closest('[data-key]') : null;
+    const existingRows = [];
+    const existingByKey = new Map();
+    const nonKeyed = [];
+    for (const child of Array.from(target.children)) {
+      if (child.dataset.key !== undefined) {
+        existingRows.push(child);
+        existingByKey.set(child.dataset.key, child);
+      } else {
+        nonKeyed.push(child);
+      }
+    }
+    const focusedRowIndex = focusedRow ? existingRows.indexOf(focusedRow) : -1;
+    const focusedControlIndex = focusedRow
+      ? Array.from(focusedRow.querySelectorAll('button')).indexOf(active)
+      : -1;
+
+    for (const node of nonKeyed) node.remove();
+
+    const nextKeys = new Set(items.map((item) => String(getKey(item))));
+    for (const [key, row] of existingByKey) {
+      if (!nextKeys.has(key)) {
+        row.remove();
+        existingByKey.delete(key);
+      }
+    }
+
+    let cursor = target.firstElementChild;
+    for (const item of items) {
+      const key = String(getKey(item));
+      let row = existingByKey.get(key);
+      if (row) {
+        existingByKey.delete(key);
+        updateRow(row, item);
+      } else {
+        row = createRow(item);
+        row.dataset.key = key;
+      }
+      if (row === cursor) {
+        cursor = cursor.nextElementSibling;
+      } else {
+        target.insertBefore(row, cursor);
+      }
+    }
+
+    if (hadFocus) {
+      if (active === target) {
+        if (document.activeElement !== target) {
+          target.tabIndex = -1;
+          target.focus({ preventScroll: true });
+        }
+      } else if (target.contains(active) && !active.disabled) {
+        if (document.activeElement !== active) {
+          active.focus({ preventScroll: true });
+        }
+      } else {
+        focusFallback(target, focusedRow, focusedRowIndex, focusedControlIndex);
+      }
+    }
+  }
+
+  function createPendingRow(request) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const left = document.createElement('div');
+    const nameEl = element('div', '', '');
+    const fpEl = element('div', 'fp', '');
+    // WHICH KIND OF VOUCH THIS ROW IS ASKING FOR. Drawing the two the same
+    // way is the console telling an operator that a fingerprint with no
+    // second copy is one they compared. `shape` comes straight from the
+    // code the device presented against (server/muster/enroll.py).
+    const shapeEl = element('div', 'muted shape', '');
+    left.append(nameEl, fpEl, shapeEl);
+    // Deliberately opens a confirmation rather than vouching. The security
+    // model is a comparison between two screens; a one-click approve makes it
+    // a comparison between a human and their own impatience.
+    const button = actionButton(
+        'Vouch...', request.device_name, 'action', () => openConfirm(row._item),
+    );
+    row._refs = { nameEl, fpEl, shapeEl, button };
+    row.append(left, button);
+    updatePendingRow(row, request);
+    return row;
+  }
+
+  function updatePendingRow(row, request) {
+    row._item = request;
+    const { nameEl, fpEl, shapeEl, button } = row._refs;
+    setText(nameEl, request.device_name);
+    setText(fpEl, request.fingerprint);
+    setText(shapeEl, SHAPES[request.shape] || request.shape);
+    syncActionButton(button, 'Vouch...', request.device_name);
+  }
+
   async function refresh() {
     let pending;
     try {
@@ -772,34 +940,12 @@
     } catch (error) {
       return;  // load() has already redrawn the page as signed out.
     }
-    const target = $('pending');
-    if (!pending.length) {
-      target.replaceChildren(element('p', 'muted', 'Nothing is waiting.'));
-      return;
-    }
-    target.replaceChildren();
-    for (const request of pending) {
-      const row = document.createElement('div');
-      row.className = 'row';
-      const left = document.createElement('div');
-      left.append(
-        element('div', '', request.device_name),
-        element('div', 'fp', request.fingerprint),
-        // WHICH KIND OF VOUCH THIS ROW IS ASKING FOR. Drawing the two the same
-        // way is the console telling an operator that a fingerprint with no
-        // second copy is one they compared. `shape` comes straight from the
-        // code the device presented against (server/muster/enroll.py).
-        element('div', 'muted shape', SHAPES[request.shape] || request.shape),
-      );
-      // Deliberately opens a confirmation rather than vouching. The security
-      // model is a comparison between two screens; a one-click approve makes it
-      // a comparison between a human and their own impatience.
-      const button = actionButton(
-        'Vouch...', request.device_name, 'action', () => openConfirm(request),
-      );
-      row.append(left, button);
-      target.append(row);
-    }
+    reconcileList($('pending'), pending, {
+      getKey: (request) => request.request_id,
+      createRow: createPendingRow,
+      updateRow: updatePendingRow,
+      emptyMessage: 'Nothing is waiting.',
+    });
   }
 
   async function refreshDevices() {
@@ -809,17 +955,16 @@
       if (!response.ok) throw new Error(await refusalDetail(response));
       ({ devices } = await response.json());
     } catch (error) {
-      $('devices').replaceChildren(element('p', 'muted', error.message));
+      showListMessage($('devices'), error.message);
       return;
     }
-    const target = $('devices');
-    if (!devices.length) {
-      target.replaceChildren(element('p', 'muted', 'No recognized devices.'));
-      return;
-    }
-    target.replaceChildren();
     const newestPatch = fleetNewestPatch(devices);
-    for (const device of devices) target.append(deviceRow(device, newestPatch));
+    reconcileList($('devices'), devices, {
+      getKey: (device) => device.key_id,
+      createRow: (device) => deviceRow(device, newestPatch),
+      updateRow: (row, device) => updateDeviceRow(row, device, newestPatch),
+      emptyMessage: 'No recognized devices.',
+    });
   }
 
   // NEWEST SECURITY PATCH LEVEL IN THE FLEET (muster#191).
@@ -846,55 +991,27 @@
   function deviceRow(device, newestPatch) {
     const row = document.createElement('div');
     row.className = 'row device-row';
+    row._item = device;
     const left = document.createElement('div');
     left.className = 'device-meta';
     const nameEl = element('div', 'device-name', '');
-    // NO MARK UNTIL THE DEVICE HAS SAID HOW OFTEN IT ASKS (muster#77). A guess
-    // is what drew the hourly travel router as quiet for 40 minutes an hour.
-    const cycle = checkInWindowMin(device);
-    if (cycle !== null) {
-      const mark = element('span', 'mark', '');
-      const recent = minutesSince(device.last_seen) <= cycle;
-      const stale = isStale(device);
-      if (recent) mark.classList.add('recent');
-      if (stale) mark.classList.add('stale');
-      mark.title = recent
-        ? 'Inside its ' + Math.round(device.check_in_interval_s / 60)
-          + '-minute check-in cycle'
-        : stale
-          ? 'Stale: no check-in for more than '
-            + device.check_in_stale_after_periods + ' check-in periods'
-          : 'Quiet since ' + exactTime(device.last_seen);
-      nameEl.append(mark);
-    }
-    nameEl.append(element('span', '', displayName(device)));
-    const patch = device.security_patch || (device.report && device.report.security_patch);
-    const outOfDate = Boolean(newestPatch && patch && patch < newestPatch);
-    if (outOfDate) {
-      nameEl.append(element('span', 'shape out-of-date-badge', 'out of date'));
-    }
-    // THE DEVICE'S OWN REPORT, kept reachable rather than replaced. An
-    // operator who renamed a device still needs to see what it calls itself,
-    // the same field the console showed before the rename existed.
-    if (device.admin_name) nameEl.title = 'Device reports itself as: ' + device.name;
-    left.append(
-      nameEl,
-      element('div', 'fp', device.fingerprint),
-      element('div', 'muted shape', device.role ? 'role: ' + device.role : 'no role'),
-    );
-    const stale = isStale(device);
-    const status = element('div', 'device-status', stale
-      ? 'Stale - ' + deviceStatus(device, outOfDate) : deviceStatus(device, outOfDate));
-    status.classList.add('muted');
-    left.append(status, deviceFacts(device, outOfDate));
+    const markEl = element('span', 'mark', '');
+    const nameTextEl = element('span', '', '');
+    const badgeEl = element('span', 'shape out-of-date-badge', 'out of date');
+    nameEl.append(nameTextEl);
+    const fpEl = element('div', 'fp', '');
+    const roleEl = element('div', 'muted shape', '');
+    const statusEl = element('div', 'device-status muted', '');
+    const factsEl = document.createElement('div');
+    factsEl.className = 'facts';
+    left.append(nameEl, fpEl, roleEl, statusEl, factsEl);
 
     const actions = document.createElement('div');
     actions.className = 'device-actions';
     const name = displayName(device);
-    actions.append(
-      actionButton('Rename', name, 'action', () => openDeviceAction(device, 'rename')),
-      actionButton('Arm short renewal', name, 'action', () => openDeviceAction(device, 'short-renewal')),
-    );
+    const renameBtn = actionButton('Rename', name, 'action', () => openDeviceAction(row._item, 'rename'));
+    const shortRenewalBtn = actionButton('Arm short renewal', name, 'action', () => openDeviceAction(row._item, 'short-renewal'));
+    actions.append(renameBtn, shortRenewalBtn);
 
     // WHAT THE SERVER OFFERS, NOT WHAT THIS PAGE DECIDES (muster#217). Each
     // roll entry carries `offered`, the administrator verbs `standing.offered`
@@ -902,29 +1019,109 @@
     // from that list. A slot with nothing offered is shown disabled so the
     // row keeps its shape; its title says why.
     const offered = new Set(device.offered || []);
+    const getDevice = () => row._item;
 
     // BETWEEN RENAME AND WIPE ON PURPOSE - a troubleshooting action, lighter
     // than either the destructive one after it or revoke (muster#58).
-    actions.append(verbButton(device, offered, 'action', [
+    const rebootBtn = verbButton(device, offered, 'action', [
       ['call_off_reboot', 'Cancel reboot'], ['reboot', 'Reboot'],
-    ], 'A revoked device cannot be told to reboot - readmit it first'));
+    ], 'A revoked device cannot be told to reboot - readmit it first', getDevice);
 
     // An erase is offered on a revoked device too: the server lifts the
     // revocation to deliver it and restores it if the erase is called off.
-    actions.append(verbButton(device, offered, 'action danger', [
+    const wipeBtn = verbButton(device, offered, 'action danger', [
       ['call_off_wipe', 'Call off erase'], ['wipe', 'Queue erase'],
-    ], 'The server offers no erase action for this device'));
+    ], 'The server offers no erase action for this device', getDevice);
 
     // ONE BUTTON, TWO DIRECTIONS. The API has always accepted `revoked: false`
     // (muster#11 argued that a revoke with no way back is a wipe with extra
     // steps). A revoked device shows Readmit here, so the person who revoked
     // the wrong row can undo it from the same place they did it. Neither is
     // offered while an erase is queued, because either would drop the erase.
-    actions.append(verbButton(device, offered, 'action', [
+    const revokeBtn = verbButton(device, offered, 'action', [
       ['readmit', 'Readmit'], ['revoke', 'Revoke'],
-    ], 'Wait for the erase to land, or call it off, before revoking'));
+    ], 'Wait for the erase to land, or call it off, before revoking', getDevice);
+
+    const verbButtons = [rebootBtn, wipeBtn, revokeBtn];
+    actions.append(rebootBtn, wipeBtn, revokeBtn);
+    row._refs = {
+      nameEl, markEl, nameTextEl, badgeEl, fpEl, roleEl, statusEl, factsEl,
+      renameBtn, shortRenewalBtn, verbButtons,
+    };
     row.append(left, actions);
+    updateDeviceRow(row, device, newestPatch);
     return row;
+  }
+
+  function syncFacts(factsEl, device, outOfDate) {
+    const nextFacts = deviceFacts(device, outOfDate);
+    const current = factsEl.children;
+    const next = nextFacts.children;
+    let same = current.length === next.length;
+    for (let i = 0; same && i < current.length; i++) {
+      if (
+        current[i].className !== next[i].className
+        || current[i].textContent !== next[i].textContent
+        || current[i].title !== next[i].title
+      ) {
+        same = false;
+      }
+    }
+    if (!same) factsEl.replaceChildren(...nextFacts.childNodes);
+  }
+
+  function updateDeviceRow(row, device, newestPatch) {
+    row._item = device;
+    const {
+      nameEl, markEl, nameTextEl, badgeEl, fpEl, roleEl, statusEl, factsEl,
+      renameBtn, shortRenewalBtn, verbButtons,
+    } = row._refs;
+    const cycle = checkInWindowMin(device);
+    const stale = isStale(device);
+    if (cycle !== null) {
+      const recent = minutesSince(device.last_seen) <= cycle;
+      const markClass = 'mark' + (recent ? ' recent' : '') + (stale ? ' stale' : '');
+      if (markEl.className !== markClass) markEl.className = markClass;
+      const markTitle = recent
+        ? 'Inside its ' + Math.round(device.check_in_interval_s / 60)
+          + '-minute check-in cycle'
+        : stale
+          ? 'Stale: no check-in for more than '
+            + device.check_in_stale_after_periods + ' check-in periods'
+          : 'Quiet since ' + exactTime(device.last_seen);
+      if (markEl.title !== markTitle) markEl.title = markTitle;
+      if (markEl.parentNode !== nameEl) nameEl.prepend(markEl);
+    } else if (markEl.parentNode === nameEl) {
+      markEl.remove();
+    }
+    const name = displayName(device);
+    setText(nameTextEl, name);
+    const patch = device.security_patch || (device.report && device.report.security_patch);
+    const outOfDate = Boolean(newestPatch && patch && patch < newestPatch);
+    if (outOfDate) {
+      if (badgeEl.parentNode !== nameEl) nameEl.append(badgeEl);
+    } else if (badgeEl.parentNode === nameEl) {
+      badgeEl.remove();
+    }
+    if (device.admin_name) {
+      const reportTitle = 'Device reports itself as: ' + device.name;
+      if (nameEl.title !== reportTitle) nameEl.title = reportTitle;
+    } else if (nameEl.hasAttribute('title')) {
+      nameEl.removeAttribute('title');
+    }
+    setText(fpEl, device.fingerprint);
+    setText(roleEl, device.role ? 'role: ' + device.role : 'no role');
+    setText(
+      statusEl,
+      stale ? 'Stale - ' + deviceStatus(device, outOfDate) : deviceStatus(device, outOfDate),
+    );
+    syncFacts(factsEl, device, outOfDate);
+    syncActionButton(renameBtn, 'Rename', name);
+    syncActionButton(shortRenewalBtn, 'Arm short renewal', name);
+    const offered = new Set(device.offered || []);
+    for (const button of verbButtons) {
+      syncVerbButton(button, row, offered);
+    }
   }
 
   // The confirmation each offered verb opens.
@@ -948,21 +1145,55 @@
     return button;
   }
 
+  function syncActionButton(button, label, targetName) {
+    const ariaLabel = targetName ? label + ' ' + targetName : label;
+    if (button.textContent !== label) button.textContent = label;
+    if (button.getAttribute('aria-label') !== ariaLabel) {
+      button.setAttribute('aria-label', ariaLabel);
+    }
+  }
+
+  function syncVerbButton(button, row, offered) {
+    const targetName = displayName(row._item);
+    const choice = button._choices.find(([verb]) => offered.has(verb));
+    if (!choice) {
+      syncActionButton(button, button._choices[button._choices.length - 1][1], targetName);
+      button._verb = null;
+      button.disabled = true;
+      if (button.title !== button._idleTitle) button.title = button._idleTitle;
+      return;
+    }
+    const [verb, label] = choice;
+    syncActionButton(button, label, targetName);
+    button._verb = verb;
+    button.disabled = false;
+    if (button.hasAttribute('title')) button.removeAttribute('title');
+  }
+
   // One button for a slot: the first of `choices` the server offers, or the
   // last choice disabled with `idleTitle` when it offers none of them.
-  function verbButton(device, offered, className, choices, idleTitle) {
+  function verbButton(device, offered, className, choices, idleTitle, getDevice) {
     const targetName = displayName(device);
     const choice = choices.find(([verb]) => offered.has(verb));
+    const onClick = (event) => {
+      const verb = event.currentTarget._verb;
+      if (verb) openDeviceAction(getDevice(), VERB_ACTIONS[verb]);
+    };
     if (!choice) {
-      const button = actionButton(choices[choices.length - 1][1], targetName, className);
+      const button = actionButton(choices[choices.length - 1][1], targetName, className, onClick);
+      button._choices = choices;
+      button._idleTitle = idleTitle;
+      button._verb = null;
       button.disabled = true;
       button.title = idleTitle;
       return button;
     }
     const [verb, label] = choice;
-    return actionButton(
-      label, targetName, className, () => openDeviceAction(device, VERB_ACTIONS[verb]),
-    );
+    const button = actionButton(label, targetName, className, onClick);
+    button._choices = choices;
+    button._idleTitle = idleTitle;
+    button._verb = verb;
+    return button;
   }
 
   function deviceStatus(device, outOfDate) {
