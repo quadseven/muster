@@ -314,4 +314,18 @@ class RestrictionPolicyTest {
             assertTrue("$key should start with no_", key.startsWith("no_"))
         }
     }
+
+    @Test
+    fun withdrawalPlanClearsOnlyMusterManagedKeysAndNeverStranding() {
+        val plan = RestrictionPolicy.plan(
+            RestrictionPolicy.read(null),
+            inForce = setOf("no_set_wallpaper", "no_safe_boot", "no_factory_reset", "no_bluetooth"),
+            setByUs = setOf("no_set_wallpaper", "no_safe_boot", "no_factory_reset"),
+            protectedKeys = setOf("no_outgoing_calls"),
+        )
+        assertTrue(plan.add.isEmpty())
+        assertEquals(listOf("no_set_wallpaper", "no_safe_boot"), plan.clear)
+        assertFalse("no_factory_reset" in plan.clear)
+        assertFalse("no_bluetooth" in plan.clear)
+    }
 }

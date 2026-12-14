@@ -117,4 +117,38 @@ class SyncReportTest {
         assertTrue(view.concerns[0], view.concerns[0].contains("not enrolled"))
         assertTrue(report("enroll" to HandsFreeEnrollment.Move.AlreadyEnrolled).concerns.isEmpty())
     }
+
+    @Test
+    fun aSettledWithdrawalReportsZeroConcernsWhileUnconfiguredStillReportsOne() {
+        val settled = object : StepOutcome {
+            override fun concerns(): List<String> = listOfNotNull(
+                PolicyWithdrawalPolicy.absentConcern(PolicyWithdrawalPolicy.State.SETTLED, "no visible-apps file")
+            )
+            override fun toString(): String = "withdrawn"
+        }
+        val pending = object : StepOutcome {
+            override fun concerns(): List<String> = listOfNotNull(
+                PolicyWithdrawalPolicy.absentConcern(PolicyWithdrawalPolicy.State.PENDING, "no visible-apps file")
+            )
+            override fun toString(): String = "nothing done: no visible-apps file"
+        }
+        val unconfigured = object : StepOutcome {
+            override fun concerns(): List<String> = listOfNotNull(
+                PolicyWithdrawalPolicy.absentConcern(PolicyWithdrawalPolicy.State.NONE, "no visible-apps file")
+            )
+            override fun toString(): String = "nothing done: no visible-apps file"
+        }
+
+        val settledView = report("apps" to settled)
+        assertTrue(settledView.concerns.isEmpty())
+        assertTrue(settledView.headline, settledView.headline.contains("nothing to report"))
+        assertEquals(listOf("apps: withdrawn"), settledView.detail)
+
+        val pendingView = report("apps" to pending)
+        assertEquals(listOf("apps: nothing enforced - no visible-apps file"), pendingView.concerns)
+        assertTrue(pendingView.headline, pendingView.headline.contains("need attention"))
+
+        val unconfiguredView = report("apps" to unconfigured)
+        assertEquals(listOf("apps: nothing enforced - no visible-apps file"), unconfiguredView.concerns)
+    }
 }

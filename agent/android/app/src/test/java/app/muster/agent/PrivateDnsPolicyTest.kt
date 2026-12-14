@@ -117,4 +117,24 @@ class PrivateDnsPolicyTest {
         assertEquals("the platform failed to set it", PrivateDnsPolicy.describeResult(2))
         assertEquals("unknown result 9", PrivateDnsPolicy.describeResult(9))
     }
+
+    @Test
+    fun withdrawalUsesDesiredOffToRestoreOpportunisticAndDropLock() {
+        assertEquals(
+            PrivateDnsPolicy.Action.SetOpportunistic,
+            PrivateDnsPolicy.plan(
+                PrivateDnsPolicy.Desired.Off,
+                mode = PrivateDnsPolicy.MODE_PROVIDER_HOSTNAME,
+                host = "dns.provider.example",
+            ),
+        )
+        assertNull(
+            PrivateDnsPolicy.plan(
+                PrivateDnsPolicy.Desired.Off,
+                mode = PrivateDnsPolicy.MODE_OPPORTUNISTIC,
+                host = null,
+            ),
+        )
+        assertTrue(!PrivateDnsPolicy.wantsLock(PrivateDnsPolicy.Desired.Off))
+    }
 }

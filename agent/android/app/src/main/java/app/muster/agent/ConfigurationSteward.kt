@@ -176,11 +176,20 @@ class ConfigurationSteward(private val context: Context) {
 
         val didNotLand = mutableListOf<String>()
         for ((name, content) in plan.write) {
+            if (PolicyWithdrawalPolicy.isRollbackCapable(name)) {
+                clearWithdrawalMarker(dir, name)
+            }
             if (!write(File(dir, name), content)) didNotLand.add(name)
         }
         for (name in plan.remove) {
             val file = File(dir, name)
-            if (!file.delete() && file.isFile) didNotLand.add(name)
+            if (!file.delete() && file.isFile) {
+                didNotLand.add(name)
+            } else if (PolicyWithdrawalPolicy.isRollbackCapable(name)) {
+                if (!writeWithdrawalPending(dir, name)) {
+                    didNotLand.add(PolicyWithdrawalPolicy.markerFileName(name))
+                }
+            }
         }
 
         // NAMES AND THE REVISION ONLY. This line is in logcat at every boot.
@@ -224,6 +233,25 @@ class ConfigurationSteward(private val context: Context) {
         // stop the others, and it must not stop the stewards behind this from
         // reconciling what did.
         Log.e(TAG, "could not write ${target.name}", e)
+        false
+    }
+
+    private fun clearWithdrawalMarker(dir: File, policyName: String): Boolean = try {
+        val cleared = PolicyWithdrawalPolicy.clearMarker(dir, policyName)
+        if (!cleared) {
+            Log.w(TAG, "could not clear withdrawal marker for $policyName")
+        }
+        cleared
+    } catch (e: Exception) {
+        Log.w(TAG, "could not clear withdrawal marker for $policyName: ${e.javaClass.simpleName}")
+        false
+    }
+
+    private fun writeWithdrawalPending(dir: File, policyName: String): Boolean = try {
+        PolicyWithdrawalPolicy.markPending(dir, policyName)
+        true
+    } catch (e: Exception) {
+        Log.e(TAG, "could not write withdrawal marker for $policyName: ${e.javaClass.simpleName}")
         false
     }
 

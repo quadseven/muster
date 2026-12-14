@@ -421,4 +421,38 @@ class BootPlanTest {
             )
         }
     }
+
+    @Test
+    fun rollbackStewardsConsultPolicyWithdrawalPolicyAndConfigurationStewardTracksMarkers() {
+        val config = readCode("ConfigurationSteward.kt")
+        assertTrue(
+            "ConfigurationSteward must mark pending withdrawals when removing rollback-capable files",
+            config.contains("PolicyWithdrawalPolicy.markPending"),
+        )
+        assertTrue(
+            "ConfigurationSteward must clear withdrawal markers when writing policy files",
+            config.contains("PolicyWithdrawalPolicy.clearMarker"),
+        )
+        for (steward in listOf(
+            "RestrictionSteward.kt",
+            "TelephonySteward.kt",
+            "PrivateDnsSteward.kt",
+            "AppVisibilitySteward.kt",
+        )) {
+            val code = readCode(steward)
+            assertTrue("$steward must read PolicyWithdrawalPolicy state", code.contains("PolicyWithdrawalPolicy.readState"))
+            assertTrue("$steward must settle PolicyWithdrawalPolicy marker", code.contains("PolicyWithdrawalPolicy.markSettled"))
+        }
+    }
+
+    @Test
+    fun privateDnsStewardLogsRollbackFailureAtErrorLevel() {
+        val code = readCode("PrivateDnsSteward.kt")
+        val rollback = code.substringAfter("private fun rollbackWithdrawal(")
+            .substringBefore("private fun applyDesired(")
+        assertTrue(
+            "PrivateDnsSteward.rollbackWithdrawal must log rollback failures at error level via Log.e",
+            rollback.contains("Log.e(TAG,"),
+        )
+    }
 }
