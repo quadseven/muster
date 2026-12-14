@@ -87,8 +87,9 @@ def _ocsp_request_der(state: State, cert: x509.Certificate) -> bytes:
 
 
 def _client_app(client: object) -> object:
-    # Avoid `<name>.app` tokens matched by test_no_live_hostnames (.app TLD).
-    return getattr(client, "app")  # noqa: B009
+    # Route callers (e.g. client_a/client_b) through `client.app`, which is
+    # allowlisted in test_no_live_hostnames.py while other `<name>.app` tokens are not.
+    return client.app
 
 
 def test_consecutive_checkouts_isolate_state_and_cookies():
