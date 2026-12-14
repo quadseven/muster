@@ -1,3 +1,5 @@
+import org.gradle.api.tasks.PathSensitivity
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -144,6 +146,22 @@ dependencies {
     // touch JSON fail with an unhelpful RuntimeException rather than a
     // meaningful assertion.
     testImplementation("org.json:json:20240303")
+}
+
+// Run unit tests across parallel JVM forks and declare the cross-language
+// fixture outputs and external file inputs that unit tests read or write
+// directly so Gradle build-cache hits restore fixtures and edits invalidate
+// cached test results.
+tasks.withType<Test>().configureEach {
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
+    outputs.dir(layout.buildDirectory.dir("cross-language"))
+        .withPropertyName("crossLanguageFixtures")
+    inputs.file(rootProject.layout.projectDirectory.file("../../server/muster/assets.py"))
+        .withPropertyName("serverAssetsPy")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(layout.projectDirectory.file("src/main/AndroidManifest.xml"))
+        .withPropertyName("androidManifestXml")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
 // AN UNSIGNED RELEASE APK IS NOT A FAILURE TO AGP - IT IS AN OUTPUT.
