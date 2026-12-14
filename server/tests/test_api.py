@@ -3673,12 +3673,12 @@ def test_a_certificate_that_is_not_text_is_refused_rather_than_a_500(state, meth
 
 
 @pytest.mark.parametrize(
-    "value", ["NaN", "Infinity", "-Infinity", "1e999", '["\\ud800"]']
+    "value", ["NaN", "Infinity", "-Infinity", "1e999"]
 )
 def test_a_value_the_422_cannot_echo_back_is_still_a_422(state, value):
-    """muster#296. FastAPI's 422 puts the offending input in its body, and the
-    response is rendered as strict JSON in UTF-8: a non-finite number or a lone
-    surrogate there raised while the refusal was being written, and the request
+    """FastAPI's 422 puts the offending input in its body, and the
+    response is rendered as strict JSON in UTF-8: a non-finite number
+    there raised while the refusal was being written, and the request
     that should have been told what was wrong got a 500 instead."""
     client = TestClient(create_app(state), raise_server_exceptions=False)
     json_body = {"Content-Type": "application/json"}
@@ -3707,6 +3707,36 @@ def test_a_value_the_422_cannot_echo_back_is_still_a_422(state, value):
     reporting_errors = reporting.json()["detail"]
     assert reporting_errors[0]["loc"] == ["body", "nonce"]
     assert all("input" not in err for err in reporting_errors)
+    assert reporting.headers["Cache-Control"] == "no-store"
+
+
+def test_a_lone_surrogate_in_json_is_refused_with_400_at_ingress(state):
+    """Lone UTF-16 surrogates in JSON bodies are rejected with 400 by the
+    JSON UTF-8 ingress middleware before FastAPI schema validation runs."""
+    client = TestClient(create_app(state), raise_server_exceptions=False)
+    json_body = {"Content-Type": "application/json"}
+
+    enrolling = client.post(
+        "/v1/enroll/requests",
+        content=b'{"code": ["\\ud800"], "csr_pem": "x", "device_name": "p"}',
+        headers=json_body,
+    )
+    assert enrolling.status_code == 400, enrolling.text
+    assert enrolling.json()["code"] == "malformed-request"
+    assert enrolling.json()["retryable"] is False
+    assert enrolling.headers["Cache-Control"] == "no-store"
+
+    reporting = client.post(
+        "/v1/device/report",
+        content=(
+            b'{"nonce": ["\\ud800"], "signature_b64": "", "certificate_pem": "",'
+            b' "steps": [], "packages": []}'
+        ),
+        headers=json_body,
+    )
+    assert reporting.status_code == 400, reporting.text
+    assert reporting.json()["code"] == "malformed-request"
+    assert reporting.json()["retryable"] is False
     assert reporting.headers["Cache-Control"] == "no-store"
 
 

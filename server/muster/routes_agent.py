@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 
-from muster import provisioning, telemetry
+from muster import enroll, provisioning, telemetry, validation
 from muster.enroll import DEFAULT_SCANNED_CODE_TTL_S, CeremonyUnreachable, Shape
 
 if TYPE_CHECKING:
@@ -120,6 +120,25 @@ def _apk_signature_checksum(state: State, apk: pathlib.Path) -> str:
         ) from unreadable
 
 
+def _validate_provision_inputs(
+    *, role: str, wifi_ssid: str, wifi_password: str, wifi_security: str
+) -> None:
+    """Validate role and Wi-Fi fields before minting any pairing code."""
+    if role and not enroll._ROLE.match(role):
+        raise ValueError(
+            f"'{role}' is not a role: lowercase letters, digits and dashes, "
+            "starting with a letter, at most 31 characters. A role becomes "
+            "half of a policy file name and a Kubernetes Secret key, and a "
+            "dot in one would silently address a different scope."
+        )
+    for field_name, field_value in (
+        ("wifi_ssid", wifi_ssid),
+        ("wifi_password", wifi_password),
+        ("wifi_security", wifi_security),
+    ):
+        validation.reject_control_and_surrogate_chars(field_value, field_name)
+
+
 def _provision_qr(
     state: State,
     apk: pathlib.Path,
@@ -158,6 +177,12 @@ def _provision_qr(
     `carries_password` is what says it is in there.
     """
     checksum = _apk_signature_checksum(state, apk)
+    _validate_provision_inputs(
+        role=role,
+        wifi_ssid=wifi_ssid,
+        wifi_password=wifi_password,
+        wifi_security=wifi_security,
+    )
     code = ""
     if hands_free:
         # THE ROLE RIDES THE CODE (muster#70). Minting is the one moment an

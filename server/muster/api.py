@@ -327,6 +327,10 @@ def create_app(state: State) -> FastAPI:
         exclude_content_types=GZIP_EXCLUDED_CONTENT_TYPES,
     )
     console.install_middleware(app, state)
+    # Immediately inside RequestBodyLimit so oversized bodies still return 413
+    # before JSON parsing, while lone UTF-16 surrogates in JSON are refused
+    # with 400 before any route or store touches them.
+    app.add_middleware(validation.JsonUtf8Middleware)
     # OUTERMOST, so a body over its ceiling is refused before anything else
     # runs or reads it, the sign-in check included (muster#268).
     app.add_middleware(
