@@ -199,9 +199,10 @@ class StatusActivity : Activity() {
 
     private fun gather(): DeviceStatus.Facts {
         val store = FileIdentityStore(this)
+        val snapshot = store.snapshot()
         val now = System.currentTimeMillis() / 1000
-        val dates = store.certificateDates()
-        val renewAfterEpoch = EnrollmentEligibility.parseIsoEpoch(store.renewAfter())
+        val dates = snapshot.dates
+        val renewAfterEpoch = EnrollmentEligibility.parseIsoEpoch(snapshot.renewAfter)
         val stance = EnrollmentEligibility.stanceOf(
             dates = dates,
             renewAfter = renewAfterEpoch,
@@ -211,11 +212,11 @@ class StatusActivity : Activity() {
 
         return DeviceStatus.Facts(
             deviceOwner = MusterDeviceAdminReceiver.isDeviceOwner(this),
-            hasIdentity = store.hasIdentity(),
+            hasIdentity = snapshot.hasIdentity,
             stance = stance,
             revoked = RevocationStore.current(this),
             renewalRefused = RenewalRefusalStore.current(this),
-            notAfter = dates?.notAfter ?: EnrollmentEligibility.parseIsoEpoch(store.notAfter()),
+            notAfter = dates?.notAfter,
             renewAfter = renewAfterEpoch,
             serverUrl = serverUrl(),
             restrictions = restrictionsInForce(),
@@ -229,9 +230,7 @@ class StatusActivity : Activity() {
         )
     }
 
-    private fun serverUrl(): String? =
-        File(createDeviceProtectedStorageContext().filesDir, "server-url")
-            .takeIf { it.isFile }?.readText()?.trim()
+    private fun serverUrl(): String? = FileHandover(this).serverUrl()
 
     /**
      * Asked of the platform, never echoed from the config file.

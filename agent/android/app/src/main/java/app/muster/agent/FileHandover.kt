@@ -17,13 +17,26 @@ import android.util.Log
  * useless apart - a code with nowhere to send it enrolls nothing, and an
  * address with no code is the device that waits to be typed at.
  */
-class FileHandover(context: Context) : HandsFreeEnrollment.Handover by HandoverFiles(
-    dir = context.createDeviceProtectedStorageContext().filesDir,
-    onError = { message, error ->
-        if (error != null) Log.e(TAG, message, error) else Log.e(TAG, message)
-    },
-    onWarn = { message -> Log.w(TAG, message) },
-) {
+class FileHandover(context: Context) : HandsFreeEnrollment.Handover {
+
+    private val directory = HandoverDirectory(
+        dir = context.createDeviceProtectedStorageContext().filesDir,
+        onError = { message, error ->
+            if (error != null) Log.e(TAG, message, error) else Log.e(TAG, message)
+        },
+        onWarn = { message -> Log.w(TAG, message) },
+    )
+
+    override fun pairingCode(): String? = directory.pairingCode()
+
+    override fun requestId(): String? = directory.requestId()
+
+    override fun rememberRequest(requestId: String) = directory.rememberRequest(requestId)
+
+    override fun forget() = directory.forget()
+
+    fun serverUrl(): String? = directory.serverUrl()
+
     companion object {
         private const val TAG = "muster"
 
@@ -34,7 +47,8 @@ class FileHandover(context: Context) : HandsFreeEnrollment.Handover by HandoverF
          * a device will not enroll and somebody has to look at why. Renaming one
          * costs nothing at build time and makes every written instruction wrong.
          */
-        const val PAIRING_CODE = HandoverFiles.PAIRING_CODE
-        const val REQUEST_ID = HandoverFiles.REQUEST_ID
+        const val PAIRING_CODE = HandoverDirectory.PAIRING_CODE
+        const val REQUEST_ID = HandoverDirectory.REQUEST_ID
+        const val SERVER_URL = HandoverDirectory.SERVER_URL
     }
 }

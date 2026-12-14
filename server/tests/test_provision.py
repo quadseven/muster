@@ -308,7 +308,7 @@ def test_the_agent_actually_reads_device_protected_storage():
     for name in (
         "WallpaperSteward.kt",
         "FileIdentityStore.kt",
-        "EnrollActivity.kt",
+        "FileHandover.kt",
         "RestrictionSteward.kt",
     ):
         source = (agent / name).read_text()
@@ -316,6 +316,9 @@ def test_the_agent_actually_reads_device_protected_storage():
             f"{name} no longer reads device-protected storage, so the path "
             "muster pushes to is wrong for it"
         )
+    assert "FileHandover(" in (agent / "EnrollActivity.kt").read_text(), (
+        "EnrollActivity.kt no longer delegates server-url reads to FileHandover"
+    )
 
 
 def test_the_wallpaper_and_server_url_land_in_the_same_place_the_agent_looks():
@@ -331,8 +334,12 @@ def test_the_wallpaper_and_server_url_land_in_the_same_place_the_agent_looks():
     agent = Path(__file__).resolve().parents[2] / "agent/android/app/src/main/java/app/muster/agent"
 
     # The agent names these files; the CLI writes them. Both sides, one test.
+    # EnrollActivity reads server-url through FileHandover -> HandoverDirectory,
+    # so check the spelling where it lives and the delegation chain to it.
     assert '"wallpaper.png"' in (agent / "WallpaperSteward.kt").read_text()
-    assert '"server-url"' in (agent / "EnrollActivity.kt").read_text()
+    assert 'SERVER_URL = "server-url"' in (agent / "HandoverDirectory.kt").read_text()
+    assert "HandoverDirectory(" in (agent / "FileHandover.kt").read_text()
+    assert "FileHandover(this).serverUrl()" in (agent / "EnrollActivity.kt").read_text()
     cli = (Path(__file__).resolve().parents[1] / "muster/cli.py").read_text()
     assert "server-url" in cli
     assert files in cli or "DEVICE_FILES" in cli

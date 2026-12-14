@@ -1,7 +1,6 @@
 package app.muster.agent
 
 import android.content.Context
-import java.io.File
 import java.security.Signature
 import java.util.Base64
 
@@ -22,11 +21,7 @@ import java.util.Base64
  */
 class KeystoreIdentity(private val context: Context) : ConfigurationClient.Identity {
 
-    override fun certificatePem(): String? =
-        File(File(context.createDeviceProtectedStorageContext().filesDir, "identity"), "device.crt")
-            .takeIf { it.isFile }
-            ?.readText()
-            ?.takeIf { it.isNotBlank() }
+    override fun certificatePem(): String? = FileIdentityStore(context).certificatePem()
 
     override fun signBase64(nonce: String): String {
         val signer: Signature = AndroidKeystoreKeys(context).loadExisting().signer
@@ -50,11 +45,6 @@ class KeystoreIdentity(private val context: Context) : ConfigurationClient.Ident
          * than passed in because every caller runs from a broadcast receiver,
          * which has no state to carry.
          */
-        fun serverBaseUrl(context: Context): String {
-            val file = File(
-                context.createDeviceProtectedStorageContext().filesDir, "server-url"
-            )
-            return if (file.isFile) file.readText().trim() else ""
-        }
+        fun serverBaseUrl(context: Context): String = FileHandover(context).serverUrl() ?: ""
     }
 }

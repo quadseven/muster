@@ -133,11 +133,16 @@ class ConfigurationSteward(private val context: Context) {
         return if (adopted) outcome else outcome.copy(didNotLand = outcome.didNotLand + "renew-after")
     }
 
-    /** False only when muster's value could not be stored; `write` logged why. */
+    /** False only when muster's value could not be stored; logs why. */
     private fun adoptRenewAfter(renewAfter: String?): Boolean {
         val value = renewAfter ?: return true
-        val stale = FileIdentityStore(context).staleRenewAfter(value) ?: return true
-        return write(stale, value)
+        return try {
+            FileIdentityStore(context).updateRenewAfter(value)
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "could not write renew-after", e)
+            false
+        }
     }
 
     /**
@@ -214,14 +219,8 @@ class ConfigurationSteward(private val context: Context) {
      * filesystem is atomic, so a reader gets the old file or the new one.
      */
     private fun write(target: File, content: String): Boolean = try {
-        val staged = File(target.parentFile, "${target.name}.incoming")
-        staged.writeText(content)
-        val moved = staged.renameTo(target)
-        if (!moved) {
-            staged.delete()
-            Log.e(TAG, "could not replace ${target.name}; it still holds the previous configuration")
-        }
-        moved
+        StagedWrite.replace(target, content)
+        true
     } catch (e: Exception) {
         // Reported rather than thrown. One file that would not land must not
         // stop the others, and it must not stop the stewards behind this from

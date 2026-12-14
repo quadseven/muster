@@ -20,7 +20,7 @@ class FileIdentityStore(context: Context) : EnrollmentFlow.IdentityStore {
     private val dir = File(
         deviceProtectedContext.filesDir, "identity"
     ).apply { mkdirs() }
-    private val certificateFile = File(dir, "device.crt")
+    private val directory = IdentityDirectory(dir)
 
     override fun save(
         certificatePem: String,
@@ -28,50 +28,50 @@ class FileIdentityStore(context: Context) : EnrollmentFlow.IdentityStore {
         notAfter: String,
         renewAfter: String,
     ) {
-        // Staged and renamed, each one. Renewal runs inside a
-        // boot broadcast that may run out of time, and a device.crt cut off
-        // part way is an identity the server refuses with no way back on the
-        // device. A failed write throws and leaves the previous file whole.
-        StagedWrite.replace(certificateFile, certificatePem)
-        StagedWrite.replace(File(dir, "ca.crt"), caPem)
-        // One line each, so a human reading it over adb gets an answer rather
-        // than a parsing exercise.
-        StagedWrite.replace(File(dir, "not-after"), notAfter)
-        StagedWrite.replace(File(dir, "renew-after"), renewAfter)
-        // Clear terminal renewal refusal only after all four staged files
+        directory.save(
+            certificatePem = certificatePem,
+            caPem = caPem,
+            notAfter = notAfter,
+            renewAfter = renewAfter,
+        )
+        // Clear terminal renewal refusal only after the atomic identity bundle
         // replaced cleanly (and after IssuedIdentityValidator already passed).
         RenewalRefusalStore.clear(deviceProtectedContext)
     }
 
-    override fun hasIdentity(): Boolean = certificateFile.isFile
+    override fun hasIdentity(): Boolean = directory.hasIdentity()
 
-    override fun blocksEnrollment(): Boolean = EnrollmentEligibility.blocksEnrollment(
-        hasIdentity = hasIdentity(),
-        stance = stance(),
-        revoked = RevocationStore.current(deviceProtectedContext),
-        renewalRefused = RenewalRefusalStore.current(deviceProtectedContext),
-    )
+    override fun blocksEnrollment(): Boolean {
+        val snapshot = directory.snapshot()
+        val stance = EnrollmentEligibility.stanceOf(
+            dates = snapshot.dates,
+            renewAfter = EnrollmentEligibility.parseIsoEpoch(snapshot.renewAfter),
+            now = System.currentTimeMillis() / 1000,
+        )
+        return EnrollmentEligibility.blocksEnrollment(
+            hasIdentity = snapshot.hasIdentity,
+            stance = stance,
+            revoked = RevocationStore.current(deviceProtectedContext),
+            renewalRefused = RenewalRefusalStore.current(deviceProtectedContext),
+        )
+    }
 
-    fun certificateDates(): EnrollmentEligibility.CertificateDates? =
-        EnrollmentEligibility.readCertificateDates(certificateFile)
+    fun snapshot(): IdentityDirectory.Snapshot = directory.snapshot()
+
+    fun certificatePem(): String? = directory.certificatePem()
+
+    fun certificateDates(): EnrollmentEligibility.CertificateDates? = directory.certificateDates()
 
     fun stance(now: Long = System.currentTimeMillis() / 1000): IdentityLifecycle.Stance =
-        EnrollmentEligibility.stanceOf(
-            certificateFile = certificateFile,
-            renewAfterIso = renewAfter(),
-            now = now,
-        )
+        directory.stance(now)
 
-    fun notAfter(): String? = File(dir, "not-after").takeIf { it.isFile }?.readText()?.trim()
+    fun notAfter(): String? = directory.notAfter()
 
-    fun renewAfter(): String? = File(dir, "renew-after").takeIf { it.isFile }?.readText()?.trim()
+    fun renewAfter(): String? = directory.renewAfter()
 
     /**
-     * The file a check-in's renew-after replaces, or null when
-     * there is nothing to replace: no identity yet, or the value is unchanged.
-     * The write itself is ConfigurationSteward's, the one staged-and-renamed
-     * write the fetch already has, so a reader never sees half a timestamp.
+     * Atomically update `renewAfter` inside `identity/identity.json`,
+     * serialized with enrollment and renewal writes.
      */
-    fun staleRenewAfter(renewAfter: String): File? =
-        File(dir, "renew-after").takeIf { hasIdentity() && renewAfter != renewAfter() }
+    fun updateRenewAfter(renewAfter: String): Boolean = directory.updateRenewAfter(renewAfter)
 }
