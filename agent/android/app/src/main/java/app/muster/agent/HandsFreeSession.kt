@@ -56,6 +56,11 @@ class HandsFreeSession(
      * When a run is already active, [adopt] and [run] are not called again; the
      * latest listener replaces any earlier one and receives the remaining time
      * from the original [deadlineBudgetMs] window.
+     *
+     * Once [cancel] has been called, the draining run is not reattachable: any
+     * [attachOrStart] call while the in-flight request drains returns
+     * [Attachment.Completed] with [TIMEOUT_OUTCOME] rather than starting a
+     * concurrent second run.
      */
     fun attachOrStart(
         adopt: () -> Boolean,
@@ -97,7 +102,10 @@ class HandsFreeSession(
      * Signal cooperative cancellation without interrupting an in-flight HTTP call.
      *
      * The worker finishes its current request so an accepted CSR still records
-     * `enroll-request` on disk, then exits before the next poll or sleep.
+     * `enroll-request` on disk, then exits before the next poll or sleep. The
+     * session remains active while draining so no second run can start; any
+     * [attachOrStart] call during drain returns [Attachment.Completed] with
+     * [TIMEOUT_OUTCOME] instead of reattaching.
      */
     fun cancel() {
         synchronized(lock) {
