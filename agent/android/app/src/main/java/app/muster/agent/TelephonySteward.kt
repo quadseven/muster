@@ -63,10 +63,11 @@ class TelephonySteward(private val context: Context) {
         val blockIncomingRequested: Boolean = false,
         val incomingScreened: Boolean = false,
         val inert: String? = null,
+        val withdrawn: Boolean = false,
     ) : StepOutcome {
 
         override fun concerns(): List<String> = buildList {
-            inert?.let { add("nothing enforced - $it") }
+            if (!withdrawn) inert?.let { add("nothing enforced - $it") }
             refused.forEach { add("REFUSED '${it.line}' - ${it.why}") }
             if (didNotTake.isNotEmpty()) add("DID_NOT_TAKE $didNotTake")
             if (blockIncomingRequested && !incomingScreened) {
@@ -74,6 +75,7 @@ class TelephonySteward(private val context: Context) {
             }
         }
         override fun toString(): String = when {
+            withdrawn -> "withdrawn"
             inert != null -> "nothing done: $inert"
             else -> buildString {
                 append("added=$added cleared=$cleared")
@@ -88,7 +90,7 @@ class TelephonySteward(private val context: Context) {
 
     fun reconcile(): Outcome {
         val file = configFile()
-        if (!file.isFile) return Outcome(inert = "no telephony file at ${file.absolutePath}")
+        if (!file.isFile) return reconcileAbsent(file)
 
         // Checked, not assumed. addUserRestriction without ownership throws
         // SecurityException, and at BOOT_COMPLETED that takes the receiver
@@ -155,6 +157,70 @@ class TelephonySteward(private val context: Context) {
             blockIncomingRequested = plan.blockIncoming,
             incomingScreened = IncomingCallScreen.roleHeld(context),
         )
+    }
+
+    private fun reconcileAbsent(file: File): Outcome {
+        val dir = context.createDeviceProtectedStorageContext().filesDir
+        val state = try {
+            PolicyWithdrawalPolicy.readState(dir, TelephonyPolicy.FILE_NAME)
+        } catch (e: IOException) {
+            Log.w(TAG, "could not read telephony withdrawal marker: ${e.javaClass.simpleName}")
+            return Outcome(inert = "could not read telephony withdrawal state")
+        }
+        if (state == PolicyWithdrawalPolicy.State.NONE) {
+            return Outcome(inert = "no telephony file at ${file.absolutePath}")
+        }
+        if (PolicyWithdrawalPolicy.isQuietHealthy(state)) {
+            return Outcome(withdrawn = true)
+        }
+        return rollbackWithdrawal(dir)
+    }
+
+    private fun rollbackWithdrawal(dir: File): Outcome {
+        if (!MusterDeviceAdminReceiver.isDeviceOwner(context)) {
+            return Outcome(inert = "not device owner; telephony restrictions cannot be cleared")
+        }
+        val dpm = context.getSystemService(DevicePolicyManager::class.java)
+            ?: return Outcome(inert = "no DevicePolicyManager")
+        val admin = MusterDeviceAdminReceiver.component(context)
+        val users = context.getSystemService(UserManager::class.java)
+        val plan = TelephonyPolicy.plan(
+            TelephonyPolicy.read(null),
+            inForce = users?.userRestrictions.asKeys(),
+            setByUs = dpm.getUserRestrictions(admin).asKeys(),
+            protectedKeys = siblingProtectedKeys(),
+        )
+        if (plan.changesNothing) {
+            return if (markWithdrawalSettled(dir)) {
+                Outcome(withdrawn = true)
+            } else {
+                Outcome(inert = "could not record settled telephony withdrawal")
+            }
+        }
+
+        for (key in plan.clear) dpm.clearUserRestriction(admin, key)
+        val stillSetByUs = dpm.getUserRestrictions(admin).asKeys()
+        val didNotClear = plan.clear.filter { it in stillSetByUs }
+        for (key in didNotClear) {
+            Log.e(TAG, "telephony restriction '$key' was cleared during withdrawal but is still held by this admin")
+        }
+        Log.i(TAG, "telephony withdrawn cleared=${plan.clear}")
+        if (didNotClear.isNotEmpty()) {
+            return Outcome(cleared = plan.clear, didNotTake = didNotClear)
+        }
+        return if (markWithdrawalSettled(dir)) {
+            Outcome(cleared = plan.clear)
+        } else {
+            Outcome(cleared = plan.clear, inert = "could not record settled telephony withdrawal")
+        }
+    }
+
+    private fun markWithdrawalSettled(dir: File): Boolean = try {
+        PolicyWithdrawalPolicy.markSettled(dir, TelephonyPolicy.FILE_NAME)
+        true
+    } catch (e: IOException) {
+        Log.e(TAG, "could not write settled telephony withdrawal marker: ${e.javaClass.simpleName}")
+        false
     }
 
     private fun siblingProtectedKeys(): Set<String> {

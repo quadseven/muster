@@ -465,4 +465,20 @@ object AppVisibilityPolicy {
             withheldWhy = withheldWhy,
         )
     }
+
+    /**
+     * What withdrawing the allowlist would do: unhide every launchable package
+     * the platform currently reports hidden, and hide nothing.
+     *
+     * Sorted so the plan, logs, and unit tests are deterministic.
+     */
+    fun planWithdraw(
+        installed: Set<String>,
+        hidden: Set<String>,
+    ): Plan = Plan(
+        hide = emptyList(),
+        unhide = installed.filter { it in hidden }.sorted(),
+        refused = emptyList(),
+        keptVisible = emptyList(),
+    )
 }

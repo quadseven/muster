@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.provider.Settings
 import android.util.Log
 import java.io.File
+import java.io.IOException
 
 /**
  * Put the device's launcher where the allowlist says it should be.
@@ -120,10 +121,11 @@ class AppVisibilitySteward(private val context: Context) {
         val didNotUnhide: List<String> = emptyList(),
         val threw: List<String> = emptyList(),
         val inert: String? = null,
+        val withdrawn: Boolean = false,
     ) : StepOutcome {
 
         override fun concerns(): List<String> = buildList {
-            inert?.let { add("nothing enforced - $it") }
+            if (!withdrawn) inert?.let { add("nothing enforced - $it") }
             if (withheld.isNotEmpty()) add("WITHHELD hiding $withheld")
             refused.forEach { add("REFUSED '${it.line}' - ${it.why}") }
             keptVisible.forEach { add("KEPT_VISIBLE ${it.packageName} - ${it.why}") }
@@ -132,6 +134,7 @@ class AppVisibilitySteward(private val context: Context) {
             if (threw.isNotEmpty()) add("THREW $threw")
         }
         override fun toString(): String = when {
+            withdrawn -> "withdrawn"
             inert != null -> "nothing done: $inert"
             else -> buildString {
                 append("hid=$hidden unhid=$unhidden")
@@ -149,7 +152,7 @@ class AppVisibilitySteward(private val context: Context) {
 
     fun reconcile(): Outcome {
         val file = configFile()
-        if (!file.isFile) return Outcome(inert = "no visible-apps file at ${file.absolutePath}")
+        if (!file.isFile) return reconcileAbsent(file)
 
         // EVERY "NOTHING HAPPENED" FROM HERE ON RAISES ITS OWN VOICE before
         // returning, rather than leaving the severity to whoever logs the
@@ -371,6 +374,122 @@ class AppVisibilitySteward(private val context: Context) {
             packages,
             Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),
         )
+
+    private fun reconcileAbsent(file: File): Outcome {
+        val dir = context.createDeviceProtectedStorageContext().filesDir
+        val state = try {
+            PolicyWithdrawalPolicy.readState(dir, AppVisibilityPolicy.FILE_NAME)
+        } catch (e: IOException) {
+            Log.w(TAG, "could not read visible-apps withdrawal marker: ${e.javaClass.simpleName}")
+            return Outcome(inert = "could not read visible-apps withdrawal state")
+        }
+        if (state == PolicyWithdrawalPolicy.State.NONE) {
+            return Outcome(inert = "no visible-apps file at ${file.absolutePath}")
+        }
+        if (PolicyWithdrawalPolicy.isQuietHealthy(state)) {
+            return Outcome(withdrawn = true)
+        }
+        return rollbackWithdrawal(dir)
+    }
+
+    private fun rollbackWithdrawal(dir: File): Outcome {
+        if (!MusterDeviceAdminReceiver.isDeviceOwner(context)) {
+            val why = "not device owner; applications cannot be unhidden"
+            Log.w(TAG, "visible-apps: $why")
+            return Outcome(inert = why)
+        }
+        val dpm = context.getSystemService(DevicePolicyManager::class.java)
+            ?: run {
+                Log.e(TAG, "visible-apps: no DevicePolicyManager on this device")
+                return Outcome(inert = "no DevicePolicyManager")
+            }
+        val admin = MusterDeviceAdminReceiver.component(context)
+        val installed = launchablePackages(context.packageManager)
+        if (installed.size <= 1) {
+            val why = "this device named at most one launchable application ($installed), " +
+                "so nothing was unhidden during withdrawal"
+            Log.e(TAG, "visible-apps: $why")
+            return Outcome(inert = why)
+        }
+
+        val threw = mutableListOf<String>()
+        val readable = LinkedHashSet<String>()
+        val hiddenNow = LinkedHashSet<String>()
+        readHiddenStates(dpm, admin, installed, readable, hiddenNow, threw)
+
+        val plan = AppVisibilityPolicy.planWithdraw(installed = readable, hidden = hiddenNow)
+        for (packageName in plan.unhide) {
+            unhidePackage(dpm, admin, packageName, threw)
+        }
+        val didNotUnhide = plan.unhide.filter { readBackHidden(dpm, admin, it) != false }
+        for (packageName in didNotUnhide) {
+            Log.e(TAG, "visible-apps: '$packageName' was UNHIDDEN during withdrawal and is still hidden")
+        }
+        Log.i(TAG, "visible-apps withdrawn unhid=${plan.unhide}")
+
+        if (didNotUnhide.isNotEmpty() || threw.isNotEmpty()) {
+            return Outcome(unhidden = plan.unhide, didNotUnhide = didNotUnhide, threw = threw)
+        }
+        return if (markWithdrawalSettled(dir)) {
+            if (plan.unhide.isEmpty()) Outcome(withdrawn = true) else Outcome(unhidden = plan.unhide)
+        } else {
+            Outcome(unhidden = plan.unhide, inert = "could not record settled visible-apps withdrawal")
+        }
+    }
+
+    private fun readHiddenStates(
+        dpm: DevicePolicyManager,
+        admin: android.content.ComponentName,
+        installed: Set<String>,
+        readable: MutableSet<String>,
+        hiddenNow: MutableSet<String>,
+        threw: MutableList<String>,
+    ) {
+        for (packageName in installed) {
+            try {
+                if (dpm.isApplicationHidden(admin, packageName)) hiddenNow.add(packageName)
+                readable.add(packageName)
+            } catch (e: Exception) {
+                Log.e(TAG, "visible-apps: cannot read '$packageName': ${e.javaClass.simpleName}")
+                threw.add(packageName)
+            }
+        }
+    }
+
+    private fun unhidePackage(
+        dpm: DevicePolicyManager,
+        admin: android.content.ComponentName,
+        packageName: String,
+        threw: MutableList<String>,
+    ) {
+        try {
+            if (!dpm.setApplicationHidden(admin, packageName, false)) {
+                Log.w(TAG, "visible-apps: the platform declined to unhide '$packageName'")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "visible-apps: '$packageName' threw while being unhidden: ${e.javaClass.simpleName}")
+            threw.add(packageName)
+        }
+    }
+
+    private fun readBackHidden(
+        dpm: DevicePolicyManager,
+        admin: android.content.ComponentName,
+        packageName: String,
+    ): Boolean? = try {
+        dpm.isApplicationHidden(admin, packageName)
+    } catch (e: Exception) {
+        Log.e(TAG, "visible-apps: cannot read back '$packageName': ${e.javaClass.simpleName}")
+        null
+    }
+
+    private fun markWithdrawalSettled(dir: File): Boolean = try {
+        PolicyWithdrawalPolicy.markSettled(dir, AppVisibilityPolicy.FILE_NAME)
+        true
+    } catch (e: IOException) {
+        Log.e(TAG, "could not write settled visible-apps withdrawal marker: ${e.javaClass.simpleName}")
+        false
+    }
 
     private fun packagesAnswering(packages: PackageManager, intent: Intent): Set<String> =
         // The int overload rather than PackageManager.ResolveInfoFlags, which

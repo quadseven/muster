@@ -969,15 +969,23 @@ write into the agent's private storage, and the first file it would be pointed
 at is `server-url` - the one that decides which control plane the device answers
 to.
 
-**Removing a file is not the same as undoing what it did.** It stops muster
-asserting; it does not reach into the platform. Deleting `<key_id>.app-config`
-takes the file off the device and leaves the managed configuration bundle - and
-the `announceToken` in it - in place, because `AppConfigSteward` treats an
-absent file as "do nothing" (see "The merge rule belongs to the app" above).
-Deleting `<key_id>.visible-apps` likewise leaves hidden packages hidden.
-Correcting either means pushing the right content, not withdrawing the file.
-There is no over-the-air way to take a credential back out of an app's bundle
-today.
+**Deleting a policy file rolls back enforcement for `restrictions`, `telephony`,
+`private-dns`, and `visible-apps`, while leaving `app-config`, `wifi`, and
+`wallpaper` alone.** When a successful fetch removes `restrictions`,
+`telephony`, `private-dns`, or `visible-apps` from the device,
+`ConfigurationSteward` records a local pending withdrawal marker in
+device-protected storage. In the same check-in, the corresponding steward rolls
+back what Muster enforced - clearing Muster-set managed restrictions (never
+stranding keys), clearing `no_outgoing_calls`, returning Private DNS to
+automatic mode and clearing `disallow_config_private_dns`, or unhiding hidden
+launchable packages - and settles the marker quietly once platform read-back
+confirms zero failures. If rollback fails, the marker stays pending so the next
+check-in retries. Unconfigured devices that never held the file have no marker
+and are left untouched. By contrast, deleting `<key_id>.app-config`, `wifi`, or
+`wallpaper` still takes the file off the device and leaves existing device state
+in place (for example, `AppConfigSteward` leaves the managed configuration
+bundle and any `announceToken` in it untouched). There is no over-the-air way to
+take a credential back out of an app's bundle today.
 
 ### `place_file` stays
 
@@ -1144,9 +1152,14 @@ next boot; a package added back is unhidden. Policy that only hides is a
 ratchet, and the reverse gear on a ratchet a Device Owner is holding is a
 factory reset.
 
-**The reverse is by naming, not by deleting the file.** Removing the file stops
-muster managing the launcher; it does not unhide anything. To bring an
-application back, put it in the file. What was hidden, and when, is in the log:
+**Deleting `visible-apps` from the control plane unhides hidden apps.** When a
+successful fetch removes `visible-apps`, `ConfigurationSteward` writes a pending
+withdrawal marker and `AppVisibilitySteward` unhides every hidden launchable
+package in the same check-in, verifies each package via `isApplicationHidden`
+read-back, and then settles quietly so subsequent boots skip package scans. To
+restore a single application while keeping the allowlist active, add its package
+name back to `visible-apps`. What was hidden or unhidden, and when, is in the
+log:
 
 ```sh
 adb logcat -s muster

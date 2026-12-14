@@ -38,15 +38,17 @@ class PrivateDnsSteward(private val context: Context) {
         val locked: Boolean = false,
         val refused: String? = null,
         val inert: String? = null,
+        val withdrawn: Boolean = false,
     ) : StepOutcome {
 
         override fun concerns(): List<String> = buildList {
-            inert?.let { add("nothing enforced - $it") }
+            if (!withdrawn) inert?.let { add("nothing enforced - $it") }
             refused?.let { add("REFUSED private-dns file - $it") }
             setError?.let { add("private DNS was not set - $it") }
         }
 
         override fun toString(): String = when {
+            withdrawn -> "withdrawn"
             inert != null -> "nothing done: $inert"
             else -> buildString {
                 append("mode=${modeName(mode)}")
@@ -60,7 +62,7 @@ class PrivateDnsSteward(private val context: Context) {
 
     fun reconcile(): Outcome {
         val file = configFile()
-        if (!file.isFile) return Outcome(inert = "no private-dns file at ${file.absolutePath}")
+        if (!file.isFile) return reconcileAbsent(file)
         if (!MusterDeviceAdminReceiver.isDeviceOwner(context)) {
             return Outcome(inert = "not device owner; private DNS cannot be set")
         }
@@ -76,7 +78,58 @@ class PrivateDnsSteward(private val context: Context) {
         if (desired is PrivateDnsPolicy.Desired.Refused) {
             Log.w(TAG, "private-dns refused: ${desired.why}")
         }
+        return applyDesired(dpm, admin, desired)
+    }
 
+    private fun reconcileAbsent(file: File): Outcome {
+        val dir = context.createDeviceProtectedStorageContext().filesDir
+        val state = try {
+            PolicyWithdrawalPolicy.readState(dir, PrivateDnsPolicy.FILE_NAME)
+        } catch (e: IOException) {
+            Log.w(TAG, "could not read private DNS withdrawal marker: ${e.javaClass.simpleName}")
+            return Outcome(inert = "could not read private DNS withdrawal state")
+        }
+        if (state == PolicyWithdrawalPolicy.State.NONE) {
+            return Outcome(inert = "no private-dns file at ${file.absolutePath}")
+        }
+        if (PolicyWithdrawalPolicy.isQuietHealthy(state)) {
+            return Outcome(withdrawn = true)
+        }
+        return rollbackWithdrawal(dir)
+    }
+
+    private fun rollbackWithdrawal(dir: File): Outcome {
+        if (!MusterDeviceAdminReceiver.isDeviceOwner(context)) {
+            return Outcome(inert = "not device owner; private DNS cannot be cleared")
+        }
+        val dpm = context.getSystemService(DevicePolicyManager::class.java)
+            ?: return Outcome(inert = "no DevicePolicyManager")
+        val admin = MusterDeviceAdminReceiver.component(context)
+
+        val outcome = applyDesired(dpm, admin, PrivateDnsPolicy.Desired.Off)
+        val stillLockedByUs = dpm.getUserRestrictions(admin).getBoolean(PrivateDnsPolicy.LOCK_RESTRICTION, false)
+        val verified = outcome.setError == null &&
+            outcome.mode != PrivateDnsPolicy.MODE_PROVIDER_HOSTNAME &&
+            !stillLockedByUs
+        if (!verified) {
+            return if (outcome.setError != null) {
+                outcome
+            } else {
+                outcome.copy(setError = "private DNS rollback did not take effect")
+            }
+        }
+        return if (markWithdrawalSettled(dir)) {
+            outcome
+        } else {
+            outcome.copy(inert = "could not record settled private DNS withdrawal")
+        }
+    }
+
+    private fun applyDesired(
+        dpm: DevicePolicyManager,
+        admin: android.content.ComponentName,
+        desired: PrivateDnsPolicy.Desired,
+    ): Outcome {
         var setError: String? = null
         var changed = false
         when (val action = PrivateDnsPolicy.plan(desired, dpm.getGlobalPrivateDnsMode(admin), dpm.getGlobalPrivateDnsHost(admin))) {
@@ -112,6 +165,14 @@ class PrivateDnsSteward(private val context: Context) {
         )
         Log.i(TAG, "private-dns $outcome")
         return outcome
+    }
+
+    private fun markWithdrawalSettled(dir: File): Boolean = try {
+        PolicyWithdrawalPolicy.markSettled(dir, PrivateDnsPolicy.FILE_NAME)
+        true
+    } catch (e: IOException) {
+        Log.e(TAG, "could not write settled private DNS withdrawal marker: ${e.javaClass.simpleName}")
+        false
     }
 
     companion object {

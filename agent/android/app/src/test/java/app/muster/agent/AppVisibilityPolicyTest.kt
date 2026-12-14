@@ -520,4 +520,39 @@ class AppVisibilityPolicyTest {
         val names = AppVisibilityPolicy.NEVER_HIDDEN.keys.toList()
         assertEquals(names.toSet().size, names.size)
     }
+
+    // ---- withdrawal ------------------------------------------------------
+
+    @Test
+    fun planWithdrawUnhidesAllHiddenInstalledPackagesInSortedOrder() {
+        val plan = AppVisibilityPolicy.planWithdraw(
+            installed = setOf(
+                "app.muster.agent",
+                "com.example.zeta",
+                "com.example.alpha",
+                "com.example.visible",
+            ),
+            hidden = setOf(
+                "com.example.zeta",
+                "com.example.alpha",
+                "com.example.uninstalled",
+            ),
+        )
+        assertTrue(plan.hide.isEmpty())
+        assertEquals(listOf("com.example.alpha", "com.example.zeta"), plan.unhide)
+        assertTrue(plan.refused.isEmpty())
+        assertTrue(plan.keptVisible.isEmpty())
+        assertFalse(plan.changesNothing)
+    }
+
+    @Test
+    fun planWithdrawChangesNothingWhenNoInstalledPackageIsHidden() {
+        val plan = AppVisibilityPolicy.planWithdraw(
+            installed = setOf("app.muster.agent", "com.android.settings"),
+            hidden = emptySet(),
+        )
+        assertTrue(plan.hide.isEmpty())
+        assertTrue(plan.unhide.isEmpty())
+        assertTrue(plan.changesNothing)
+    }
 }

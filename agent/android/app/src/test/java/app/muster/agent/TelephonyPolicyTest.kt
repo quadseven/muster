@@ -228,4 +228,25 @@ class TelephonyPolicyTest {
         // assertion. Read out of AOSP UserManager.java on 2026-09-19.
         assertEquals("no_outgoing_calls", TelephonyPolicy.MANAGED["BLOCK_OUTGOING"])
     }
+
+    @Test
+    fun withdrawalPlanClearsOutgoingCallsWhenAbsentAndRespectsProtectedKeys() {
+        val withdrawn = TelephonyPolicy.plan(
+            TelephonyPolicy.read(null),
+            inForce = setOf("no_outgoing_calls"),
+            setByUs = setOf("no_outgoing_calls"),
+        )
+        assertTrue(withdrawn.add.isEmpty())
+        assertEquals(listOf("no_outgoing_calls"), withdrawn.clear)
+        assertFalse(withdrawn.blockIncoming)
+
+        val keptBySibling = TelephonyPolicy.plan(
+            TelephonyPolicy.read(null),
+            inForce = setOf("no_outgoing_calls"),
+            setByUs = setOf("no_outgoing_calls"),
+            protectedKeys = setOf("no_outgoing_calls"),
+        )
+        assertTrue(keptBySibling.clear.isEmpty())
+        assertTrue(keptBySibling.changesNothing)
+    }
 }
