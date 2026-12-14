@@ -57,6 +57,21 @@ class ProvisioningManifestTest {
         assertAnswered("android.app.action.ADMIN_POLICY_COMPLIANCE", "PolicyComplianceActivity")
     }
 
+    @Test
+    fun policyComplianceSurvivesRotationWithoutRecreation() {
+        val activity = activityAnswering("android.app.action.ADMIN_POLICY_COMPLIANCE")
+        assertNotNull("PolicyComplianceActivity is missing from AndroidManifest.xml", activity)
+        val changes = activity!!.getAttributeNS(android, "configChanges")
+            .split("|")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        assertEquals(
+            setOf("orientation", "screenSize", "screenLayout", "smallestScreenSize", "keyboardHidden"),
+            changes,
+        )
+    }
+
     private fun componentNamed(tag: String, name: String): Element? {
         val nodes = manifest.getElementsByTagName(tag)
         return (0 until nodes.length)

@@ -2,6 +2,7 @@ package app.muster.agent
 
 import android.app.Activity
 import android.app.admin.DevicePolicyManager
+import android.content.Context
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -9,7 +10,6 @@ import android.os.PersistableBundle
 import android.util.Log
 import android.widget.TextView
 import java.io.File
-import java.util.concurrent.Executors
 
 /**
  * The last thing the platform runs before handing the device over.
@@ -50,8 +50,8 @@ import java.util.concurrent.Executors
  */
 class PolicyComplianceActivity : Activity() {
 
-    private val work = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
+    private var sessionHandle: HandsFreeSession.Handle? = null
     private var done = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -60,7 +60,11 @@ class PolicyComplianceActivity : Activity() {
         // ARMED FIRST, before a single line that can throw or block. Everything
         // after this point is allowed to fail, hang or be slow; none of it can
         // leave setup sitting on this screen, because this is already queued.
-        main.postDelayed({ handOver("enrollment did not finish in time") }, DEADLINE_MS)
+        val watchdog = Runnable {
+            HandsFreeSession.process.cancel()
+            handOver(HandsFreeSession.TIMEOUT_OUTCOME)
+        }
+        main.postDelayed(watchdog, HandsFreeSession.DEADLINE_MS)
 
         // SOMETHING RATHER THAN A BLANK WINDOW. This screen used to finish
         // instantly; it can now hold setup for up to ninety seconds, and a
@@ -81,52 +85,51 @@ class PolicyComplianceActivity : Activity() {
             Log.w(TAG, "could not draw the provisioning screen; carrying on without it", e)
         }
 
-        val extras = try {
-            adopt()
-        } catch (e: Throwable) {
-            // Recoverable over adb, or by hand on the phone. A device that
-            // factory-reset itself during setup is a wipe and a second attempt.
-            Log.e(TAG, "could not adopt the provisioning extras", e)
-            false
-        }
-        if (!extras) {
-            handOver("nothing usable in the provisioning extras")
-            return
-        }
         // THE HAND-OFF ITSELF IS GUARDED, not just what it hands off. Every
-        // other line in this method is inside a try for a reason, and this one
-        // was the exception: `execute` can reject, and a throw escaping
-        // onCreate is a crashed activity, which is a failed provisioning, which
-        // is a wiped handset. The catch is what makes the guard above complete
-        // rather than nearly complete.
-        try {
-            startEnrolling()
+        // other line in this method is inside a try for a reason: `execute` can
+        // reject, and a throw escaping onCreate is a crashed activity, which is
+        // a failed provisioning, which is a wiped handset.
+        val appContext = applicationContext
+        val attachment = try {
+            HandsFreeSession.process.attachOrStart(
+                adopt = { adoptSafely() },
+                run = { loopDeadline, isCancelled ->
+                    enroll(appContext, loopDeadline, isCancelled)
+                },
+                onComplete = { outcome -> main.post { handOver(outcome) } },
+                onError = { t -> logWorkerError(t) },
+            )
         } catch (t: Throwable) {
             Log.e(TAG, "could not start enrollment", t)
             handOver("enrollment could not be started")
+            return
+        }
+
+        when (attachment) {
+            is HandsFreeSession.Attachment.Started -> {
+                sessionHandle = attachment.handle
+            }
+            is HandsFreeSession.Attachment.Reattached -> {
+                sessionHandle = attachment.handle
+                main.removeCallbacks(watchdog)
+                main.postDelayed(watchdog, attachment.remainingMillis)
+            }
+            is HandsFreeSession.Attachment.Completed -> {
+                handOver(attachment.outcome)
+            }
+            HandsFreeSession.Attachment.NotAdopted -> {
+                handOver("nothing usable in the provisioning extras")
+            }
         }
     }
 
-    private fun startEnrolling() {
-        work.execute {
-            // THROWABLE, NOT EXCEPTION, and the difference is a factory reset.
-            // An Error on this thread - a NoClassDefFoundError out of the
-            // keystore or BouncyCastle, an OutOfMemoryError parsing a
-            // certificate - reaches the default uncaught handler and kills the
-            // PROCESS. That takes the main looper with it, and the watchdog
-            // armed above lives on the main looper: it cannot save a path that
-            // destroys the thread it is queued on. So provisioning would fail
-            // with no result set, and AOSP factory-resets a device whose
-            // provisioning fails.
-            val outcome = try {
-                enroll()
-            } catch (t: Throwable) {
-                val kind = t.javaClass.simpleName.ifEmpty { "Throwable" }
-                Log.e(TAG, "hands-free enrollment failed ($kind)")
-                "failed: $kind"
-            }
-            main.post { handOver(outcome) }
-        }
+    private fun adoptSafely(): Boolean = try {
+        adopt()
+    } catch (e: Throwable) {
+        // Recoverable over adb, or by hand on the phone. A device that
+        // factory-reset itself during setup is a wipe and a second attempt.
+        Log.e(TAG, "could not adopt the provisioning extras", e)
+        false
     }
 
     /**
@@ -184,7 +187,7 @@ class PolicyComplianceActivity : Activity() {
     }
 
     /**
-     * Write, then read back rather than trust it.
+     * Stage and rename atomically, then read back rather than trust it.
      *
      * These files decide where a freshly wiped phone tries to enroll and with
      * what, and the next things to read them are a different process at boot and
@@ -192,48 +195,11 @@ class PolicyComplianceActivity : Activity() {
      */
     private fun write(name: String, value: String) {
         val target = File(createDeviceProtectedStorageContext().filesDir, name)
-        target.writeText(value)
+        StagedWrite.replace(target, value)
         val landed = target.takeIf { it.isFile }?.readText()?.trim()
         if (landed != value) {
             Log.e(TAG, "$name did not land: wrote ${value.length} characters, read back ${landed?.length}")
         }
-    }
-
-    /** Present and poll until enrolled, refused, or out of time. */
-    private fun enroll(): String {
-        val identity = FileIdentityStore(this)
-        val flow = EnrollmentFlow(
-            keys = AndroidKeystoreKeys(this),
-            client = EnrollmentClient(HttpTransport(serverUrl())),
-            store = identity,
-            deviceName = android.os.Build.MODEL ?: "android",
-        )
-        val hands = HandsFreeEnrollment(
-            flow = { flow }, store = FileHandover(this), identity = identity,
-        )
-        // Its own deadline, and a shorter one than the watchdog's. The watchdog
-        // is the guarantee that setup finishes; this is the loop noticing first,
-        // so the usual path ends by finishing rather than by being cut off.
-        //
-        // THE GAP HAS TO COVER A WHOLE CALL, not a moment. `runUntil` checks the
-        // clock before it advances and cannot know how long the next call will
-        // take, so a request started just inside the deadline can still be
-        // sitting in HttpTransport's 10s connect plus 20s read. A five-second
-        // gap looked right and was not: it would be exceeded on precisely the
-        // run that needs it, the one where the network is what failed, and the
-        // watchdog would cut the loop off and log a timeout instead of the
-        // loop's own verdict.
-        val deadline = System.currentTimeMillis() + DEADLINE_MS - WORST_CASE_CALL_MS
-        return hands.runUntil(
-            deadlineMillis = deadline,
-            now = { System.currentTimeMillis() },
-            sleep = { Thread.sleep(it) },
-        ).toString()
-    }
-
-    private fun serverUrl(): String {
-        val file = File(createDeviceProtectedStorageContext().filesDir, "server-url")
-        return if (file.isFile) file.readText().trim() else ""
     }
 
     /**
@@ -254,42 +220,47 @@ class PolicyComplianceActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         main.removeCallbacksAndMessages(null)
-        // The enrollment thread is left to finish its current call rather than
-        // interrupted. It may be mid-POST of a CSR, and abandoning that puts a
-        // request in the operator's queue whose id this device never learned.
-        work.shutdown()
+        // Detach only this activity's callback so the process-scoped worker can
+        // finish any in-flight CSR POST without leaking this activity instance.
+        sessionHandle?.detach()
+        sessionHandle = null
     }
 
     companion object {
         private const val TAG = "muster"
 
-        /**
-         * How long setup may sit here waiting to be vouched for.
-         *
-         * A COMPROMISE BETWEEN TWO REAL COSTS, neither of which is theoretical.
-         * Too short and the operator, who is walking from the phone to the
-         * console they minted the QR on, does not get there in time - the device
-         * finishes setup unenrolled and somebody has to touch it after all. Too
-         * long and a phone with no network sits on a blank compliance screen for
-         * minutes looking broken.
-         *
-         * Ninety seconds is the walk-to-the-laptop-and-click number. Missing it
-         * costs nothing permanent: the request is already lodged and its id is on
-         * disk, so the next boot collects the certificate an administrator
-         * vouched for while the screen was gone.
-         */
-        private const val DEADLINE_MS = 90_000L
+        /** Present and poll until enrolled, refused, cancelled, or out of time. */
+        private fun enroll(
+            appContext: Context,
+            loopDeadlineMillis: Long,
+            isCancelled: () -> Boolean,
+        ): String {
+            val identity = FileIdentityStore(appContext)
+            val flow = EnrollmentFlow(
+                keys = AndroidKeystoreKeys(appContext),
+                client = EnrollmentClient(HttpTransport(serverUrl(appContext))),
+                store = identity,
+                deviceName = android.os.Build.MODEL ?: "android",
+            )
+            val hands = HandsFreeEnrollment(
+                flow = { flow }, store = FileHandover(appContext), identity = identity,
+            )
+            return hands.runUntil(
+                deadlineMillis = loopDeadlineMillis,
+                now = { System.currentTimeMillis() },
+                sleep = { Thread.sleep(it) },
+                isCancelled = isCancelled,
+            ).toString()
+        }
 
-        /**
-         * How long one enrollment call can take at worst, so the loop can stop
-         * before the watchdog rather than being cut off by it.
-         *
-         * COUPLED TO HttpTransport'S OWN TIMEOUTS - 10s connect plus 20s read -
-         * with five seconds over. Change either of those and this is the number
-         * that has to move with them; the symptom of forgetting is not a
-         * failure, it is a log that says "did not finish in time" for every
-         * device on a slow network instead of saying what actually happened.
-         */
-        private const val WORST_CASE_CALL_MS = 35_000L
+        private fun serverUrl(appContext: Context): String {
+            val file = File(appContext.createDeviceProtectedStorageContext().filesDir, "server-url")
+            return if (file.isFile) file.readText().trim() else ""
+        }
+
+        private fun logWorkerError(t: Throwable) {
+            val kind = t.javaClass.simpleName.ifEmpty { "Throwable" }
+            Log.e(TAG, "hands-free enrollment failed ($kind)")
+        }
     }
 }
