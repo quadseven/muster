@@ -284,14 +284,38 @@ def test_from_env_unset_is_a_store_that_holds_nothing(monkeypatch):
 # touch is bounded, and the bound is what these tests hold.
 
 
-def _hanging(monkeypatch, target: str, seconds: float = 30.0) -> None:
-    """Make one filesystem call take longer than muster is willing to wait."""
-    import time as _time
+def _hanging_until_released(monkeypatch, target: str):
+    """Block one filesystem call until the returned event is set.
 
-    def _slow(*args, **kwargs):
-        _time.sleep(seconds)
+    The pool has four workers; releasing the event in `finally` gives the
+    worker back so wedged-store tests never leak threads across the suite."""
+    import threading
 
-    monkeypatch.setattr(assets, target, _slow, raising=False)
+    release = threading.Event()
+
+    def _until_released(*args, **kwargs):
+        release.wait(30)
+
+    monkeypatch.setattr(assets, target, _until_released, raising=False)
+    return release
+
+
+class _CappedFuture:
+    """Wrap a Future to record each timeout passed to `result()` and cap the wait."""
+
+    def __init__(self, inner, recorded: list[float], cap_s: float) -> None:
+        self._inner = inner
+        self._recorded = recorded
+        self._cap_s = cap_s
+
+    def result(self, timeout=None):
+        if timeout is not None:
+            self._recorded.append(timeout)
+            timeout = min(timeout, self._cap_s)
+        return self._inner.result(timeout=timeout)
+
+    def cancel(self) -> bool:
+        return self._inner.cancel()
 
 
 def test_a_wedged_store_is_reported_rather_than_waited_on(tmp_path, monkeypatch):
@@ -302,33 +326,15 @@ def test_a_wedged_store_is_reported_rather_than_waited_on(tmp_path, monkeypatch)
 
     store = assets.Assets(root=tmp_path, configured=str(tmp_path))
     (tmp_path / "wall.png").write_bytes(b"\x89PNG")
-    monkeypatch.setattr(assets, "STORAGE_TIMEOUT_S", 0.2)
-    monkeypatch.setattr(
-        assets, "_read_bytes", lambda p: time.sleep(30), raising=False
-    )
-
-    started = time.monotonic()
-    with pytest.raises(assets.Unavailable):
-        store.fetch("wall.png")
-    assert time.monotonic() - started < 5, "muster waited on a wedged store"
-
-
-def _hanging_until_released(monkeypatch, target: str):
-    """Like `_hanging`, but the worker it occupies is given back at the end.
-
-    The pool has four workers and a touch that sleeps thirty seconds keeps one
-    for the rest of the run; three tests above already spend three of them.
-    A test that wedges a fourth would leave every healthy test after it
-    timing out, so these release theirs."""
-    import threading
-
-    release = threading.Event()
-
-    def _until_released(*args, **kwargs):
-        release.wait(30)
-
-    monkeypatch.setattr(assets, target, _until_released, raising=False)
-    return release
+    monkeypatch.setattr(assets, "STORAGE_TIMEOUT_S", 0.02)
+    release = _hanging_until_released(monkeypatch, "_read_bytes")
+    try:
+        started = time.monotonic()
+        with pytest.raises(assets.Unavailable):
+            store.fetch("wall.png")
+        assert time.monotonic() - started < 5, "muster waited on a wedged store"
+    finally:
+        release.set()
 
 
 def test_a_wedged_listing_is_reported_as_unavailable_not_as_no_store(
@@ -342,7 +348,7 @@ def test_a_wedged_listing_is_reported_as_unavailable_not_as_no_store(
 
     store = assets.Assets(root=tmp_path, configured=str(tmp_path))
     (tmp_path / "wall.png").write_bytes(b"\x89PNG")
-    monkeypatch.setattr(assets, "STORAGE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(assets, "STORAGE_TIMEOUT_S", 0.02)
     release = _hanging_until_released(monkeypatch, "_list_names")
     try:
         started = time.monotonic()
@@ -361,7 +367,7 @@ def test_resolving_the_name_is_bounded_like_every_other_touch(tmp_path, monkeypa
 
     store = assets.Assets(root=tmp_path, configured=str(tmp_path))
     (tmp_path / "wall.png").write_bytes(b"\x89PNG")
-    monkeypatch.setattr(assets, "STORAGE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(assets, "STORAGE_TIMEOUT_S", 0.02)
     release = _hanging_until_released(monkeypatch, "_locate")
     try:
         started = time.monotonic()
@@ -382,26 +388,37 @@ def test_a_touch_that_timed_out_before_starting_never_runs(tmp_path, monkeypatch
     import threading
 
     workers = 2
-    monkeypatch.setattr(
-        assets, "_storage",
-        concurrent.futures.ThreadPoolExecutor(max_workers=workers),
-    )
-    monkeypatch.setattr(assets, "STORAGE_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(assets, "STORAGE_TIMEOUT_S", 0.02)
     release = threading.Event()
+    started = threading.Event()
+    started_lock = threading.Lock()
+    started_count = 0
     ran = []
 
     def wedged(root):
+        nonlocal started_count
+        with started_lock:
+            started_count += 1
+            if started_count >= workers:
+                started.set()
         release.wait(10)
         ran.append(root)
         return []
 
     queued = 3
-    for _ in range(workers + queued):
-        with pytest.raises(assets.Unavailable):
-            assets._bounded(wedged, tmp_path)
-    release.set()
-    # Everything that was going to run has run once this sentinel has.
-    assets._storage.submit(lambda: None).result(timeout=10)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        monkeypatch.setattr(assets, "_storage", pool)
+        try:
+            for _ in range(workers):
+                pool.submit(wedged, tmp_path)
+            assert started.wait(timeout=5.0)
+            for _ in range(queued):
+                with pytest.raises(assets.Unavailable):
+                    assets._bounded(wedged, tmp_path)
+        finally:
+            release.set()
+        # Everything that was going to run has run once this sentinel has.
+        pool.submit(lambda: None).result(timeout=10)
 
     # At most one per worker could have started before its caller gave up;
     # without the cancel every queued one ran as well.
@@ -415,12 +432,14 @@ def test_a_wedged_store_does_not_hang_readyz(tmp_path, monkeypatch):
     import time
 
     store = assets.Assets(root=tmp_path, configured=str(tmp_path))
-    monkeypatch.setattr(assets, "STORAGE_TIMEOUT_S", 0.2)
-    monkeypatch.setattr(assets, "_list_names", lambda p: time.sleep(30), raising=False)
-
-    started = time.monotonic()
-    status = store.status()
-    assert time.monotonic() - started < 5, "status() waited on a wedged store"
+    monkeypatch.setattr(assets, "STORAGE_TIMEOUT_S", 0.02)
+    release = _hanging_until_released(monkeypatch, "_list_names")
+    try:
+        started = time.monotonic()
+        status = store.status()
+        assert time.monotonic() - started < 5, "status() waited on a wedged store"
+    finally:
+        release.set()
     assert status["readable"] is False
     assert status["assets"] == 0
 
@@ -470,29 +489,38 @@ def test_readyz_answers_while_the_asset_store_hangs(tmp_path, monkeypatch):
     """The bound has to fit INSIDE the probe, not merely exist.
 
     THE TEST ABOVE CANNOT CATCH THIS AND THAT IS WHY THIS ONE EXISTS. It sets
-    `STORAGE_TIMEOUT_S` to 0.2 before hanging the store, so it proves the
+    `STORAGE_TIMEOUT_S` to 0.02 before hanging the store, so it proves the
     mechanism works while saying nothing about the number that ships. The
     number that shipped was 5.0 - exactly the probe's timeout - so a stalled
     share spent the entire budget deciding it was unreachable and the kubelet
     gave up at the same instant. The pod left the Service twice in 24 hours
     and `status()` was never once at fault: it answered, just never in time.
 
-    So this one uses the REAL constant, and asserts against the probe's.
+    So this one leaves `STORAGE_TIMEOUT_S` untouched, records every timeout
+    `_bounded` passes to `future.result(timeout=...)`, and asserts the total
+    fits inside the probe's budget while capping the real wait.
     """
-    import time
-
     store = assets.Assets(root=tmp_path, configured=str(tmp_path))
-    monkeypatch.setattr(assets, "_list_names", lambda p: time.sleep(30), raising=False)
+    release = _hanging_until_released(monkeypatch, "_list_names")
+    real_submit = assets._storage.submit
+    recorded_timeouts: list[float] = []
 
-    started = time.monotonic()
-    status = store.status()
-    took = time.monotonic() - started
+    def recording_submit(fn, *args, **kwargs):
+        return _CappedFuture(real_submit(fn, *args, **kwargs), recorded_timeouts, 0.02)
+
+    monkeypatch.setattr(assets._storage, "submit", recording_submit)
+    try:
+        status = store.status()
+    finally:
+        release.set()
 
     assert status["readable"] is False
+    assert recorded_timeouts
+    total_timeout = sum(recorded_timeouts)
     # Sixty percent of the budget, so a slow CI box has room and a change that
     # eats the whole probe still fails here.
-    assert took < READINESS_PROBE_TIMEOUT_S * PROBE_BUDGET_SHARE, (
-        f"a hung asset store held /readyz for {took:.1f}s against a "
+    assert total_timeout < READINESS_PROBE_TIMEOUT_S * PROBE_BUDGET_SHARE, (
+        f"a hung asset store held /readyz for {total_timeout:.1f}s against a "
         f"{READINESS_PROBE_TIMEOUT_S}s readiness probe. The pod gets pulled "
         f"from the Service for a wallpaper share being slow, which is the "
         f"outcome readyz's own docstring says it exists to prevent. That probe "

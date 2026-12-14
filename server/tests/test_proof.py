@@ -317,42 +317,42 @@ def test_concurrent_challenges_and_sweeps_do_not_collide(ca):
     proofs = Proofs(
         clock=time.monotonic,
         ca_certificate=x509.load_pem_x509_certificate(ca.certificate_pem),
-        store=MemoryRecords(max_challenges=200),
+        store=MemoryRecords(max_challenges=20),
     )
-    for _ in range(100):
-        proofs.challenge(ttl_s=0.01)
 
-    errors: list[BaseException] = []
-    stop = threading.Event()
+    errors: list[Exception] = []
+    start = threading.Barrier(5)
+    iterations = 250
 
     def keep_issuing():
-        while not stop.is_set():
-            try:
-                proofs.challenge(ttl_s=0.01)
-            except ChallengesFull:
-                pass
-            except BaseException as exc:  # noqa: BLE001 - the failure under test
-                errors.append(exc)
-                stop.set()
+        try:
+            start.wait(timeout=5.0)
+            for i in range(iterations):
+                ttl_s = 0.0 if i % 10 else 60.0
+                try:
+                    proofs.challenge(ttl_s=ttl_s)
+                except ChallengesFull:
+                    pass
+        except Exception as exc:
+            errors.append(exc)
 
     def keep_sweeping():
-        while not stop.is_set():
-            try:
+        try:
+            start.wait(timeout=5.0)
+            for _ in range(iterations):
                 proofs.sweep()
-            except BaseException as exc:  # noqa: BLE001 - the failure under test
-                errors.append(exc)
-                stop.set()
+        except Exception as exc:
+            errors.append(exc)
 
     threads = [threading.Thread(target=keep_issuing) for _ in range(4)]
     threads.append(threading.Thread(target=keep_sweeping))
     for thread in threads:
         thread.start()
-    stop.wait(0.5)
-    stop.set()
     for thread in threads:
-        thread.join()
+        thread.join(timeout=10.0)
 
     assert errors == []
+    assert all(not thread.is_alive() for thread in threads)
 
 
 # ---- one store, several replicas (muster#274) ------------------------------

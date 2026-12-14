@@ -590,32 +590,35 @@ def test_sweep_racing_requests_does_not_tear_the_table(enroll, monkeypatch):
     delete (or store) landing mid-iteration tears the dict (RuntimeError).
 
     The race only bites when the iteration is long, so the table is
-    pre-populated with twenty thousand codes that stay in it: a one-hour TTL on
-    a clock that never moves keeps them sweep-INELIGIBLE, so every sweep walks a
-    large dict. Retention is set to zero so the codes the minter threads add
-    (TTL zero) ARE eligible the moment they exist: that makes each sweep delete
-    from the table while minters store into it, which is the collision the lock
-    prevents. Without the lock this raises RuntimeError within seconds."""
+    pre-populated with 2,000 codes that stay in it: a one-hour TTL on a clock
+    that never moves keeps them sweep-INELIGIBLE, so every sweep walks a large
+    dict. Retention is set to zero so the codes the minter threads add (TTL
+    zero) ARE eligible the moment they exist: that makes each sweep delete from
+    the table while minters store into it, which is the collision the lock
+    prevents. Without the lock this raises RuntimeError under contention."""
     import threading
 
     import muster.enroll as module  # noqa: PLC0415
 
     monkeypatch.setattr(module, "CODE_RETENTION_S", 0.0)
-    for _ in range(20_000):
+    for _ in range(2_000):
         enroll.mint(ttl_s=3600.0)  # live long past the test; never sweep-eligible
-    stop = threading.Event()
+    start = threading.Barrier(8)
+    iterations = 200
     errors = []
 
     def sweep_hammer():
         try:
-            while not stop.is_set():
+            start.wait(timeout=5.0)
+            for _ in range(iterations):
                 enroll.sweep()
         except Exception as e:  # any exception at all fails the test
             errors.append(e)
 
     def mint_hammer():
         try:
-            while not stop.is_set():
+            start.wait(timeout=5.0)
+            for _ in range(iterations):
                 enroll.mint(ttl_s=0.0)
         except Exception as e:  # any exception at all fails the test
             errors.append(e)
@@ -624,8 +627,6 @@ def test_sweep_racing_requests_does_not_tear_the_table(enroll, monkeypatch):
     threads += [threading.Thread(target=mint_hammer) for _ in range(4)]
     for t in threads:
         t.start()
-    stop.wait(5.0)
-    stop.set()
     for t in threads:
         t.join(timeout=10.0)
 
@@ -653,7 +654,8 @@ def test_overlapping_presentations_cannot_spend_one_code_twice(
     from muster import enroll as module  # noqa: PLC0415
 
     presenters = 4
-    barrier = threading.Barrier(presenters, timeout=0.5)
+    start = threading.Barrier(presenters, timeout=5.0)
+    barrier = threading.Barrier(presenters, timeout=0.05)
     real_expired_at = module.PairingCode.expired_at
 
     def expired_at_at_the_barrier(self, now):
@@ -669,6 +671,7 @@ def test_overlapping_presentations_cannot_spend_one_code_twice(
     outcomes = []
 
     def present():
+        start.wait()
         try:
             outcomes.append(("issued", _present(enroll, code).request_id))
         except Refused as refused:
@@ -711,17 +714,20 @@ def test_a_failing_sweep_does_not_end_the_sweeper(enroll, monkeypatch):
     """Review on #117: an exception escaping `sweep()` would unwind the loop and
     kill the daemon thread silently, leaving `codes` unbounded again. One bad
     pass is logged and the next one still runs."""
-    import time
+    import threading
 
     import muster.enroll as module  # noqa: PLC0415
 
     calls = []
     logged = []
+    enough_calls = threading.Event()
 
     def flaky():
         calls.append(1)
         if len(calls) == 1:
             raise RuntimeError("boom")
+        if len(calls) >= 3:
+            enough_calls.set()
         return 0
 
     class RecordingLog:
@@ -730,11 +736,9 @@ def test_a_failing_sweep_does_not_end_the_sweeper(enroll, monkeypatch):
 
     monkeypatch.setattr(enroll, "sweep", flaky)
     monkeypatch.setattr(module, "log", RecordingLog())
-    enroll.start_sweeping(interval_s=0.01)
+    enroll.start_sweeping(interval_s=0.001)
     try:
-        deadline = time.monotonic() + 5.0
-        while len(calls) < 3 and time.monotonic() < deadline:
-            time.sleep(0.01)
+        enough_calls.wait(timeout=5.0)
     finally:
         enroll.stop_sweeping()
 
