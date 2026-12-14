@@ -40,6 +40,12 @@ def register(app: FastAPI, state: State, admin) -> None:
     _register_kith_routes(app, state, admin)
 
 
+def _require_key_id(key_id: str) -> None:
+    """Reject a key_id outside the 64-char lowercase hex shape before querying the store."""
+    if not policy._KEY_ID.match(key_id):
+        raise HTTPException(status_code=404, detail="no such device")
+
+
 def _role_or_400(role: str) -> str:
     """A role, or a 400 saying what one may be.
 
@@ -236,6 +242,7 @@ def _register_short_renewal_route(app: FastAPI, state: State, admin) -> None:
         REFUSES A REVOKED DEVICE, which could not renew anyway: arming it would
         be an instruction that sits unused while reading as if it would act.
         """
+        _require_key_id(key_id)
         if not armed:
             try:
                 dropped = state.short_renewals.disarm(key_id)
@@ -428,6 +435,7 @@ def _register_kith_routes(app: FastAPI, state: State, admin) -> None:
         """
         # NOT a silent success on either failure. The operator is about to go
         # and look at a handset expecting different policy.
+        _require_key_id(key_id)
         _changed_or_refused(
             lambda: state.kith.set_role(key_id, _role_or_400(role)), _unreachable
         )
@@ -461,6 +469,7 @@ def _register_kith_routes(app: FastAPI, state: State, admin) -> None:
         device that could rename itself could make that confirmation lie in
         exactly the way this endpoint exists to stop.
         """
+        _require_key_id(key_id)
         cleaned = name.strip()
         if len(cleaned) > 200:
             raise HTTPException(
@@ -496,6 +505,7 @@ def _register_kith_routes(app: FastAPI, state: State, admin) -> None:
         a device whose revocation the erase lifted is revoked again, at its
         original time. It never readmits a device.
         """
+        _require_key_id(key_id)
         verb = standing.WIPE if wipe else standing.CALL_OFF_WIPE
         _refuse_unless_permitted(state, key_id, verb, _unreachable)
         _changed_or_refused(lambda: state.kith.set_wipe_pending(key_id, wipe), _unreachable)
@@ -553,6 +563,7 @@ def _register_kith_routes(app: FastAPI, state: State, admin) -> None:
         reboot itself on request could be told to by whatever compromised it,
         at a moment of the attacker's choosing.
         """
+        _require_key_id(key_id)
         verb = standing.REBOOT if reboot else standing.CALL_OFF_REBOOT
         _refuse_unless_permitted(state, key_id, verb, _unreachable)
         _changed_or_refused(
@@ -597,6 +608,7 @@ def _register_kith_routes(app: FastAPI, state: State, admin) -> None:
         # NOT a silent success, and here that matters more than anywhere else in
         # this file: an administrator who believes a stolen device is cut off
         # stops looking for it.
+        _require_key_id(key_id)
         verb = standing.REVOKE if revoked else standing.READMIT
         _refuse_unless_permitted(state, key_id, verb, _unreachable)
         _changed_or_refused(lambda: state.kith.set_revoked(key_id, revoked), _unreachable)
@@ -617,6 +629,7 @@ def _register_kith_routes(app: FastAPI, state: State, admin) -> None:
         devices. That is the property the whole table layout exists for, so it
         is worth being able to see it without a database client.
         """
+        _require_key_id(key_id)
         try:
             member = state.kith.member(key_id)
             if member is None:

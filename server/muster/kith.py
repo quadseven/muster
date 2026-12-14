@@ -855,8 +855,11 @@ class MemoryRecords:
         rather than `==`, as it always has been: equality used to leak how
         much of a guessed code was right one character at a time."""
         with self._ceremony_lock:
+            encoded = code.encode("utf-8", "surrogatepass")
             for candidate, held in self._codes.items():
-                if hmac.compare_digest(candidate, code):
+                if hmac.compare_digest(
+                    candidate.encode("utf-8", "surrogatepass"), encoded
+                ):
                     return held
             return None
 
@@ -1210,18 +1213,20 @@ class PostgresRecords:
             reused = self._connection is not None
             try:
                 return self._attempt(work)
-            except Exception:
-                if not reused:
+            except Exception as exc:
+                if not reused or self.permanent(exc):
                     raise
                 return self._attempt(work)
 
     def _attempt(self, work):
-        """Run the work in one transaction, dropping the connection on error.
+        """Run the work in one transaction, rolling back permanent errors and
+        dropping the connection on transient failures.
 
-        The connection is discarded rather than reused after a failure because
-        the cheap failures here are the ones that leave it unusable: a server
-        that closed an idle socket, a CNPG primary that moved during failover.
-        Reusing it would turn one outage into a permanent one for this pod.
+        The connection is discarded rather than reused after a transient failure
+        because those failures leave it unusable: a server that closed an idle
+        socket, a primary that moved during failover. When the server itself
+        rejected a statement (DataError, IntegrityError, ProgrammingError), the
+        connection is healthy and only the aborted transaction needs a rollback.
         """
         with self._lock:
             connection = self._open()
@@ -1230,7 +1235,18 @@ class PostgresRecords:
                     result = work(cursor)
                 connection.commit()
                 return result
-            except Exception:
+            except Exception as exc:
+                if self.permanent(exc):
+                    try:
+                        connection.rollback()
+                    except Exception as rollback_exc:
+                        telemetry.log.debug(
+                            "rolling back a failed kith transaction raised: %s",
+                            rollback_exc,
+                        )
+                        self._connection = None
+                        _close_quietly(connection)
+                    raise
                 self._connection = None
                 _close_quietly(connection)
                 raise
