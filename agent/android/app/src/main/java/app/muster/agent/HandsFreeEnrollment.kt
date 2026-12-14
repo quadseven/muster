@@ -186,9 +186,17 @@ class HandsFreeEnrollment(
      * deadline is a WALL CLOCK rather than an iteration count, because the
      * thing that must not happen is a setup wizard sitting on this screen.
      */
-    fun runUntil(deadlineMillis: Long, now: () -> Long, sleep: (Long) -> Unit): Move {
+    fun runUntil(
+        deadlineMillis: Long,
+        now: () -> Long,
+        sleep: (Long) -> Unit,
+        isCancelled: () -> Boolean = { false },
+    ): Move {
+        var lastMove: Move? = null
         while (true) {
+            if (isCancelled()) return lastMove ?: Move.Retry(0, "cancelled")
             val move = advance()
+            lastMove = move
             val wait = when (move) {
                 is Move.Retry -> move.afterSeconds * 1000
                 // Presented is not the end: an administrator is about to vouch,
@@ -196,6 +204,7 @@ class HandsFreeEnrollment(
                 is Move.Presented -> EnrollmentFlow.POLL_INTERVAL_S * 1000
                 else -> return move
             }
+            if (isCancelled()) return move
             // The deadline is checked AFTER advancing, so a caller who arrives
             // already out of time still makes one attempt. A `while (now <
             // deadline)` would make none, and on a device with a valid code that
