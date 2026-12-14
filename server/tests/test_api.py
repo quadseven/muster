@@ -46,6 +46,7 @@ from muster.enroll import (
 )
 from muster.proof import Proofs, payload_digest, signing_message
 from muster.revocation import CLOCK_SKEW, FRESHNESS
+from tests.app_pool import pooled_client
 from tests.conftest import FakeProvider
 
 # One shared fake identity provider for every test in this file that needs "an
@@ -88,7 +89,7 @@ def state(clock):
 
 @pytest.fixture()
 def client(state):
-    return TestClient(create_app(state))
+    return pooled_client(state)
 
 
 def _csr_pem(common_name="whatever-the-device-claims"):
@@ -277,7 +278,7 @@ def _replica(clock, records, authority):
         sign_in=_ADMIN_PROVIDER.sign_in(),
         kith=kith_store.Kith(records),
     )
-    return state, TestClient(create_app(state))
+    return state, pooled_client(state)
 
 
 def test_one_ceremony_runs_across_two_instances_on_one_store(clock):
@@ -519,7 +520,7 @@ def _proving_replica(clock, records, authority):
         ),
         telemetry=telemetry.Telemetry(record=True),
     )
-    return state, TestClient(create_app(state))
+    return state, pooled_client(state)
 
 
 def _device_holding(authority):
@@ -813,7 +814,7 @@ def test_a_ttl_that_is_not_a_window_of_minutes_is_422_and_mints_nothing(
     response, so the administrator got a 500 and never saw the code
     (muster#272). The refusal must render too: a validation error that quotes
     NaN back is itself a 500."""
-    client = TestClient(create_app(state), raise_server_exceptions=False)
+    client = pooled_client(state, raise_server_exceptions=False)
     client.cookies.update(ADMIN)
     response = client.post(
         "/v1/enroll/codes",
@@ -871,7 +872,7 @@ def test_a_csr_with_a_key_type_the_library_cannot_read_is_400_not_500(state):
     key type the library does not know raises `UnsupportedAlgorithm` there. That
     is not a ValueError, so it escaped as a 500 with a traceback in the CA
     process's log, on an open route and before any pairing code was checked."""
-    client = TestClient(create_app(state), raise_server_exceptions=False)
+    client = pooled_client(state, raise_server_exceptions=False)
     csr_pem, _ = _csr_pem()
     response = client.post(
         "/v1/enroll/requests",
@@ -891,7 +892,7 @@ def test_a_csr_with_a_key_type_the_library_cannot_read_is_400_not_500(state):
 
 
 def test_malformed_pem_csr_on_enrollment_returns_safe_400(state):
-    client = TestClient(create_app(state), raise_server_exceptions=False)
+    client = pooled_client(state, raise_server_exceptions=False)
     response = client.post(
         "/v1/enroll/requests",
         json={
@@ -1074,7 +1075,7 @@ def _proof_client(state):
         clock=state.enrollment.clock,
         ca_certificate=_x509.load_pem_x509_certificate(state.authority.certificate_pem),
     )
-    return TestClient(create_app(state))
+    return pooled_client(state)
 
 
 def test_a_device_proves_possession_over_http(state):
@@ -1657,7 +1658,7 @@ def test_roll_returns_503_when_report_summaries_is_unreachable(monkeypatch):
 
     records = Breakable()
     state, _ = _kith_state(records=records)
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     _enroll(client, name="Pixel 6a")
 
     def _fail_summaries():
@@ -2155,19 +2156,20 @@ def test_readyz_counts_the_policy_files_because_readable_proves_nothing(state, t
     count is what tells a live policy source from a deleted one, and there is
     already an http_check on /readyz."""
     state.policies = _policy_root(tmp_path)
-    assert TestClient(create_app(state)).get("/readyz").json()["policy"] == {
+    client = pooled_client(state)
+    assert client.get("/readyz").json()["policy"] == {
         "directory": str(tmp_path),
         "readable": True,
         "files": 0,
     }
 
     (tmp_path / "kith.restrictions").write_text("DISALLOW_SAFE_BOOT\n")
-    assert TestClient(create_app(state)).get("/readyz").json()["policy"]["files"] == 1
+    assert client.get("/readyz").json()["policy"]["files"] == 1
 
     from muster import policy
 
     state.policies = policy.Policies(root=None, configured="/etc/muster/policy")
-    assert TestClient(create_app(state)).get("/readyz").json()["policy"] == {
+    assert client.get("/readyz").json()["policy"] == {
         "directory": "/etc/muster/policy",
         "readable": False,
         "files": 0,
@@ -2184,7 +2186,7 @@ def _published(state, tmp_path):
     apk, _cert = _fake_apk(tmp_path / "agent.apk")
     state.agent_apk = str(apk)
     state.base_url = "https://enroll.muster.example"
-    return TestClient(create_app(state)), apk
+    return pooled_client(state), apk
 
 
 def _published_and_proving(state, tmp_path):
@@ -2205,7 +2207,7 @@ def _published_and_proving(state, tmp_path):
         clock=state.enrollment.clock,
         ca_certificate=_x509.load_pem_x509_certificate(state.authority.certificate_pem),
     )
-    return TestClient(create_app(state)), apk
+    return pooled_client(state), apk
 
 
 def test_the_agent_apk_is_served_unauthenticated(state, tmp_path):
@@ -2245,7 +2247,7 @@ def test_neither_agent_endpoint_may_be_cached(state, tmp_path):
 
 def test_no_published_agent_says_so_rather_than_404ing(state):
     """503 with a sentence beats a 404 that reads like a typo in the URL."""
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     response = client.get("/agent.apk")
     assert response.status_code == 503
     assert "no agent APK" in response.json()["detail"]
@@ -2253,7 +2255,7 @@ def test_no_published_agent_says_so_rather_than_404ing(state):
 
 def test_a_configured_apk_that_is_missing_is_reported_as_missing(state, tmp_path):
     state.agent_apk = str(tmp_path / "not-there.apk")
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     response = client.get("/agent.apk")
     assert response.status_code == 503
     detail = response.json()["detail"]
@@ -2267,7 +2269,7 @@ def test_missing_apk_returns_safe_503_without_path_across_agent_and_qr_routes(
     state, tmp_path
 ):
     state.agent_apk = str(tmp_path / "missing-agent.apk")
-    client = TestClient(create_app(state), raise_server_exceptions=False)
+    client = pooled_client(state, raise_server_exceptions=False)
 
     responses = [
         client.get("/agent.apk"),
@@ -2299,9 +2301,9 @@ def test_unsigned_and_corrupt_apks_return_structured_503_on_metadata_and_qr_rout
         archive.writestr("AndroidManifest.xml", "manifest")
         archive.writestr("META-INF/CERT.RSA", b"not-valid-pkcs7-der")
 
+    client = pooled_client(state, raise_server_exceptions=False)
     for apk_path in (unsigned_apk, corrupt_zip, corrupt_pkcs7):
         state.agent_apk = str(apk_path)
-        client = TestClient(create_app(state), raise_server_exceptions=False)
         for response in (
             client.get("/agent.json"),
             client.get("/v1/provision/qr.svg", cookies=ADMIN),
@@ -2702,6 +2704,7 @@ def test_the_wifi_password_goes_in_the_qr_and_nowhere_else(state, tmp_path):
     assert described["svg"] != without["svg"]
 
 
+@pytest.mark.real_qr
 def test_the_qr_is_drawn_to_be_scanned_off_a_monitor(state, tmp_path):
     """Not decoration: this is read by a phone camera at arm's length.
 
@@ -2781,6 +2784,7 @@ def _qr_for(state, apk, code):
     return buffer.getvalue().decode()
 
 
+@pytest.mark.real_qr
 def test_the_provisioning_qr_carries_a_code_nobody_has_to_type(state, tmp_path):
     """THE acceptance criterion: one scan is the whole ceremony up to the vouch.
 
@@ -2882,6 +2886,7 @@ def test_the_pairing_code_goes_in_the_qr_and_nowhere_else(state, tmp_path):
     assert described["extras"] == {"muster.server_url": "https://enroll.muster.example"}
 
 
+@pytest.mark.real_qr
 def test_a_qr_meant_to_be_printed_can_be_minted_without_a_code(state, tmp_path):
     """The rest of this payload is stable for the life of the signing key, which
     is the whole argument for the certificate checksum. A code expires in
@@ -2911,6 +2916,7 @@ def test_a_qr_meant_to_be_printed_can_be_minted_without_a_code(state, tmp_path):
     assert state.enrollment.store.list_codes() == []
 
 
+@pytest.mark.real_qr
 def test_the_plain_qr_is_read_only_and_post_says_how_long_it_has_left(state, tmp_path):
     """GET /v1/provision/qr.svg is strictly read-only and never mints a code,
     so it carries no pairing expiration header. POST /v1/provision/qr mints the
@@ -2955,6 +2961,7 @@ def test_cross_site_post_provision_qr_is_refused_and_mints_zero_codes(state, tmp
     assert state.enrollment.store.list_codes() == []
 
 
+@pytest.mark.real_qr
 def test_cross_site_get_provision_qr_mints_zero_codes_and_is_read_only(state, tmp_path):
     """SameSite=Lax sends cookies on top-level cross-site GET navigations, so
     GET /v1/provision/qr.svg must stay strictly read-only, mint zero codes, and
@@ -3407,14 +3414,14 @@ def test_a_vouched_device_survives_a_pod_restart():
     because the kith was written down.
     """
     state, records = _kith_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     _key, presented, _ = _enroll(client, name="Pixel 6a", collect=False)
 
     # The pod is replaced. New enrollment queue, new issued-but-uncollected map,
     # same CA and the same store.
     restarted, _ = _kith_state(records=records)
     restarted.authority = state.authority
-    after = TestClient(create_app(restarted))
+    after = pooled_client(restarted)
 
     roll = after.get("/v1/kith", cookies=ADMIN).json()
     assert [d["name"] for d in roll["devices"]] == ["Pixel 6a"]
@@ -3436,7 +3443,7 @@ def test_a_renewal_is_one_device_with_two_certificates():
     here, and a fleet that had not changed would grow one every ninety days.
     """
     state, _records = _kith_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     key, _, first = _enroll(client, name="Pixel 6a")
     _, _, second = _enroll(client, key=key, name="Pixel 6a")
@@ -3456,14 +3463,14 @@ def test_a_renewal_is_one_device_with_two_certificates():
 
 def test_the_kith_is_only_readable_by_an_administrator():
     state, _ = _kith_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     assert client.get("/v1/kith").status_code == 401
     assert client.get("/v1/kith/anything").status_code == 401
 
 
 def test_an_unknown_device_is_404_not_an_empty_record():
     state, _ = _kith_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     assert client.get("/v1/kith/nosuchkey", cookies=ADMIN).status_code == 404
 
 
@@ -3479,7 +3486,7 @@ def test_readiness_stays_ready_when_the_kith_store_is_unreachable():
 
     records = Breakable()
     state, _ = _kith_state(records=records)
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     records.up = False
 
     _enroll(client, name="Pixel 6a")  # must still issue
@@ -3502,7 +3509,7 @@ def test_vouching_still_issues_when_the_kith_store_is_down():
 
     records = Breakable()
     state, _ = _kith_state(records=records)
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     records.up = False
 
     _key, presented, issued = _enroll(client, name="Pixel 6a", collect=False)
@@ -3519,7 +3526,7 @@ def test_the_roll_refuses_rather_than_showing_an_empty_kith():
 
     records = Breakable()
     state, _ = _kith_state(records=records)
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     _enroll(client, name="Pixel 6a")
     records.up = False
 
@@ -3540,7 +3547,7 @@ def test_collecting_during_a_store_outage_says_retry_not_gone():
 
     records = Breakable()
     state, _ = _kith_state(records=records)
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     records.up = False
 
     response = client.get("/v1/enroll/requests/never-heard-of-it/identity")
@@ -3564,7 +3571,7 @@ def test_a_proof_of_possession_moves_last_seen():
         clock=state.enrollment.clock,
         ca_certificate=x509.load_pem_x509_certificate(state.authority.certificate_pem),
     )
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     key, _, _ = _enroll(client, name="Pixel 6a")
     device = client.get("/v1/kith", cookies=ADMIN).json()["devices"][0]
@@ -3609,7 +3616,7 @@ def test_fetching_configuration_moves_last_seen_too(tmp_path):
         clock=state.enrollment.clock,
         ca_certificate=x509.load_pem_x509_certificate(state.authority.certificate_pem),
     )
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     key, _, _ = _enroll(client, name="Pixel 6a")
     device = client.get("/v1/kith", cookies=ADMIN).json()["devices"][0]
@@ -3639,7 +3646,7 @@ def test_a_name_a_certificate_or_a_database_cannot_hold_is_refused_at_the_door()
     that and drops it, but nothing should have to.
     """
     state, records = _kith_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     for bad, why in [
         ("", "empty"),
@@ -3665,7 +3672,7 @@ def test_a_lone_surrogate_or_c1_control_in_a_name_is_refused_at_the_door():
     400 and nothing is stored. The body is raw JSON, the way a device sends it:
     the escape \\ud800 parses to a one-character string that UTF-8 cannot hold."""
     state, records = _kith_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     for bad, why in [
         ("Pixel\\ud8006a", "a lone surrogate"),
@@ -3816,7 +3823,7 @@ def test_nothing_secret_reaches_the_kith():
     anything that asks - so storing it costs nothing.
     """
     state, records = _kith_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     minted = client.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
     key = ec.generate_private_key(ec.SECP256R1())
@@ -4130,7 +4137,7 @@ def test_a_value_the_422_cannot_echo_back_is_still_a_422(state, value):
     response is rendered as strict JSON in UTF-8: a non-finite number
     there raised while the refusal was being written, and the request
     that should have been told what was wrong got a 500 instead."""
-    client = TestClient(create_app(state), raise_server_exceptions=False)
+    client = pooled_client(state, raise_server_exceptions=False)
     json_body = {"Content-Type": "application/json"}
 
     enrolling = client.post(
@@ -4163,7 +4170,7 @@ def test_a_value_the_422_cannot_echo_back_is_still_a_422(state, value):
 def test_a_lone_surrogate_in_json_is_refused_with_400_at_ingress(state):
     """Lone UTF-16 surrogates in JSON bodies are rejected with 400 by the
     JSON UTF-8 ingress middleware before FastAPI schema validation runs."""
-    client = TestClient(create_app(state), raise_server_exceptions=False)
+    client = pooled_client(state, raise_server_exceptions=False)
     json_body = {"Content-Type": "application/json"}
 
     enrolling = client.post(
@@ -4336,7 +4343,7 @@ def test_a_device_enrolls_end_to_end_while_sign_in_is_configured():
         sign_in=_ADMIN_PROVIDER.sign_in(),
         cookie_secure=False,
     )
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     code = client.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
     csr_pem, _key = _csr_pem()
@@ -4826,7 +4833,7 @@ def test_a_request_id_that_could_not_have_been_minted_is_not_asked_after(state):
         raise AssertionError("the store was asked about an impossible request id")
 
     state.kith.awaiting_collection = never
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     for impossible in ("%00", "a%00b", "%2e%2e", "with%20space", "x" * 65):
         response = client.get(f"/v1/enroll/requests/{impossible}/identity")
@@ -4896,7 +4903,7 @@ def test_an_upload_is_published_off_the_event_loop(state, tmp_path, monkeypatch)
 
 def test_asset_upload_requires_an_administrator_session(state, tmp_path):
     state.assets = _asset_store(tmp_path)
-    response = TestClient(create_app(state)).put("/v1/assets/new.png", content=b"x")
+    response = pooled_client(state).put("/v1/assets/new.png", content=b"x")
     assert response.status_code == 401
 
 
@@ -5085,6 +5092,7 @@ def test_provision_qr_rejects_invalid_role_when_hands_free_is_false(state, tmp_p
     assert len(state.enrollment.codes) == 1
 
 
+@pytest.mark.real_qr
 @pytest.mark.parametrize("hands_free", [True, False])
 def test_provision_qr_oversized_wifi_ssid_returns_400_with_zero_minted_codes(
     state, tmp_path, hands_free
@@ -5282,7 +5290,7 @@ def test_agent_json_says_which_version_it_serves(state, tmp_path, monkeypatch):
     apk.with_name("agent-version.txt").write_text("72")
     state.agent_apk = str(apk)
     monkeypatch.setenv("MUSTER_AGENT_APK", str(apk))
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     assert client.get("/agent.json").json()["version_code"] == 72
 
@@ -5298,7 +5306,7 @@ def test_an_unstamped_agent_is_not_given_a_made_up_version(state, tmp_path, monk
     apk, _cert = _fake_apk(tmp_path / "agent.apk")
     state.agent_apk = str(apk)
     monkeypatch.setenv("MUSTER_AGENT_APK", str(apk))
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     assert "version_code" not in client.get("/agent.json").json()
 
@@ -5310,7 +5318,7 @@ def test_a_version_file_that_is_not_a_number_is_not_reported(state, tmp_path, mo
     apk.with_name("agent-version.txt").write_text("probably-72")
     state.agent_apk = str(apk)
     monkeypatch.setenv("MUSTER_AGENT_APK", str(apk))
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     assert "version_code" not in client.get("/agent.json").json()
 
@@ -6350,7 +6358,7 @@ def test_an_issuance_during_an_outage_is_listed_by_device_while_the_roll_is_503(
 
     records = Breakable()
     state, _ = _kith_state(records=records)
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     records.up = False
     key, _presented, issued = _enroll(client, name="Pixel 6a")
 
@@ -6377,7 +6385,7 @@ def test_an_issuance_dropped_in_an_outage_is_on_the_roll_once_the_store_is_back(
     records = Breakable()
     state, _ = _kith_state(records=records)
     state.kith = kith_store.Kith(records, clock=state.kith.now, backlog_max=1, cooldown_s=0)
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     records.up = False
     _enroll(client, name="first", collect=False)
     _enroll(client, name="second", collect=False)
@@ -6580,7 +6588,7 @@ def test_issued_certificates_point_at_the_configured_revocation_urls():
     every certificate would carry an unreachable muster.example URI - the
     failure app_from_env now refuses to start about."""
     state = _revocation_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     _key, presented, _vouched = _enroll(client, name="pixel", collect=False)
     cert = x509.load_pem_x509_certificate(_collect_pem(client, presented).encode())
@@ -6600,7 +6608,7 @@ def test_the_crl_lists_exactly_the_revoked_devices_certificate():
     the serial an administrator revoked - not the live device beside it, and
     not nothing."""
     state = _revocation_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     stolen_key, presented, stolen = _enroll(client, name="stolen", collect=False)
     _collect_pem(client, presented)
@@ -6623,7 +6631,7 @@ def test_a_renewed_device_has_every_live_certificate_listed():
     the newest serial would keep accepting the one before it - the exact
     hole the serial-to-key join exists to close."""
     state = _revocation_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     key, presented, _vouched = _enroll(client, name="stolen", collect=False)
     first = x509.load_pem_x509_certificate(_collect_pem(client, presented).encode())
@@ -6666,7 +6674,7 @@ def test_an_expired_certificate_drops_off_the_crl_rather_than_accumulating():
     the list was nothing but them."""
     moving = [dt.datetime(2026, 8, 19, tzinfo=dt.timezone.utc)]
     state = _revocation_state(clock_=lambda: moving[0])
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     key, presented, _vouched = _enroll(client, name="stolen", collect=False)
     cert = x509.load_pem_x509_certificate(_collect_pem(client, presented).encode())
@@ -6683,7 +6691,7 @@ def test_an_expired_certificate_drops_off_the_crl_rather_than_accumulating():
 
 def test_ocsp_answers_good_for_a_live_device_and_revoked_for_a_revoked_one():
     state = _revocation_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     stolen_key, stolen_presented, _stolen = _enroll(client, name="stolen", collect=False)
     stolen_pem = _collect_pem(client, stolen_presented)
@@ -6713,7 +6721,7 @@ def test_ocsp_get_answers_the_same_as_the_post():
     path segment, same signed answer - a divergence between the two would be
     a second responder nobody tested."""
     state = _revocation_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     key, presented, _vouched = _enroll(client, name="stolen", collect=False)
     pem = _collect_pem(client, presented)
@@ -6735,7 +6743,7 @@ def test_ocsp_says_unknown_for_a_serial_the_kith_has_no_record_of():
     whose deferred kith write was lost in an outage is exactly this shape -
     and 'good' would be a positive claim about a row that does not exist."""
     state = _revocation_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     key = ec.generate_private_key(ec.SECP256R1())
     csr = (
@@ -6787,7 +6795,7 @@ def test_ocsp_answers_malformed_for_a_request_about_two_certificates():
     nothing caught: a 500 with a traceback in the CA process's log, available
     to anyone on the internet. RFC 6960 has a signed answer for it."""
     state = _revocation_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     _, identity, _ = _enrolled(state)
 
     response = _ask_ocsp(
@@ -6817,7 +6825,7 @@ def test_ocsp_answers_malformed_for_a_certid_hash_it_does_not_support():
     hash the library does not map, and the responder caught only ValueError and
     NotImplementedError: a 500 for anyone on the internet, on both forms."""
     state = _revocation_state()
-    client = TestClient(create_app(state), raise_server_exceptions=False)
+    client = pooled_client(state, raise_server_exceptions=False)
     _, identity, _ = _enrolled(state)
     request_der = _hashed_with_sha3_256(
         _ocsp_request_der(state, identity.certificate_pem.decode())
@@ -6865,7 +6873,7 @@ def test_ocsp_answers_malformed_for_a_negative_serial(monkeypatch):
     caught: a 500 for anyone on the internet, on both forms. No certificate
     can carry one, so the store is not asked either."""
     state = _revocation_state()
-    client = TestClient(create_app(state), raise_server_exceptions=False)
+    client = pooled_client(state, raise_server_exceptions=False)
     asked = []
     real_status = state.kith.certificate_status
     monkeypatch.setattr(
@@ -6892,7 +6900,7 @@ def test_ocsp_refuses_to_answer_for_another_ca():
     """The request names a different issuer. Answering it at all - even
     'unknown' - would be speaking for certificates this CA never signed."""
     state = _revocation_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     stranger_key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "stranger CA")])
@@ -6926,7 +6934,7 @@ def test_a_kith_outage_is_503_for_the_crl_not_an_empty_list(monkeypatch):
     'nobody is revoked', and a cache could serve it in place of the complete
     list it replaces."""
     state = _revocation_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     key, presented, _vouched = _enroll(client, name="stolen", collect=False)
     _collect_pem(client, presented)
     _revoke(client, key)
@@ -6954,7 +6962,7 @@ def test_the_public_crl_does_not_leak_the_stores_error_to_the_internet(monkeypat
     an exception, and it was right.
     """
     state = _revocation_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     store_detail = "postgres-rw.internal.example:5432 dbname=muster user=muster"
 
@@ -6980,7 +6988,7 @@ def test_ocsp_is_trylater_during_a_kith_outage_rather_than_good(monkeypatch):
     else is a lie: 'unknown' says the serial was never issued, and 'good'
     turns loss of the revocation database into permission."""
     state = _revocation_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     key, presented, _vouched = _enroll(client, name="stolen", collect=False)
     pem = _collect_pem(client, presented)
     _revoke(client, key)
@@ -7010,7 +7018,7 @@ def test_revocation_answers_are_cacheable_until_their_signed_next_update():
     window beyond what a relying party can verify, and a shorter max-age
     would multiply store reads for no better answer."""
     state = _revocation_state()
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     _key, presented, _vouched = _enroll(client, name="pixel", collect=False)
     pem = _collect_pem(client, presented)
 
@@ -8267,26 +8275,26 @@ def test_revocation_artifacts_and_the_apk_are_never_gzipped(
     ocsp_url = urllib.parse.urlsplit(state.authority.ocsp_url)
     gzip = {"Accept-Encoding": "gzip"}
 
-    with TestClient(create_app(state)) as client:
-        responses = {
-            "application/pkix-crl": client.get(
-                crl_url.path or "/",
-                headers={**gzip, "host": crl_url.hostname or ""},
-            ),
-            "application/ocsp-response": client.post(
-                ocsp_url.path or "/",
-                content=b"\x30\x00",
-                headers={
-                    **gzip,
-                    "host": ocsp_url.hostname or "",
-                    "content-type": "application/ocsp-request",
-                },
-            ),
-            "application/vnd.android.package-archive": client.get(
-                "/agent.apk", headers=gzip
-            ),
-        }
-        json_route = client.get("/openapi.json", headers=gzip)
+    client = pooled_client(state)
+    responses = {
+        "application/pkix-crl": client.get(
+            crl_url.path or "/",
+            headers={**gzip, "host": crl_url.hostname or ""},
+        ),
+        "application/ocsp-response": client.post(
+            ocsp_url.path or "/",
+            content=b"\x30\x00",
+            headers={
+                **gzip,
+                "host": ocsp_url.hostname or "",
+                "content-type": "application/ocsp-request",
+            },
+        ),
+        "application/vnd.android.package-archive": client.get(
+            "/agent.apk", headers=gzip
+        ),
+    }
+    json_route = client.get("/openapi.json", headers=gzip)
 
     for media_type, response in responses.items():
         assert response.status_code == 200, media_type

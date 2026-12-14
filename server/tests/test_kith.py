@@ -1162,7 +1162,7 @@ class _StatefulCodeCursor:
             # running, so a slow runner cannot make the test degrade into a
             # sequential run that proves nothing about the lock.
             self._conn.second_started.wait(timeout=5.0)
-            self._conn.second_entered.wait(timeout=0.15)
+            self._conn.second_entered.wait(timeout=0.02)
         elif select_n >= 2:
             self._conn.second_entered.set()
 
@@ -1231,8 +1231,10 @@ class _ConcurrentErrorCursor:
         if "SELECT" in sql and "FROM ceremony_code" in sql:
             with self._conn._state_lock:
                 self._conn.in_query = True
-            self._conn.query_started.set()
-            self._conn.error_attempted.wait(timeout=0.15)
+            if self._conn.armed:
+                self._conn.query_started.set()
+                self._conn.writer_started.wait(timeout=5.0)
+                self._conn.error_attempted.wait(timeout=0.02)
             self._row = _code_row()
             return
         if "UPDATE kith_device" in sql:
@@ -1249,7 +1251,9 @@ class _ConcurrentErrorConnection:
         self.in_query = False
         self.closed = False
         self.closed_during_query = False
+        self.armed = False
         self.query_started = threading.Event()
+        self.writer_started = threading.Event()
         self.error_attempted = threading.Event()
 
     def cursor(self):
@@ -1330,7 +1334,9 @@ def test_concurrent_error_closes_connection_only_outside_active_transaction():
     first_conn = connections[0]
     assert isinstance(first_conn, _ConcurrentErrorConnection)
     first_conn.query_started.clear()
+    first_conn.writer_started.clear()
     first_conn.error_attempted.clear()
+    first_conn.armed = True
 
     query_result: list[kith_store.PairingCode | None] = []
     query_errors: list[Exception] = []
@@ -1343,6 +1349,7 @@ def test_concurrent_error_closes_connection_only_outside_active_transaction():
             query_errors.append(exc)
 
     def failing_writer():
+        first_conn.writer_started.set()
         try:
             records.record_seen("dev-1", START)
         except Exception as exc:
@@ -3274,7 +3281,7 @@ class _TrackingCursor:
 class _TrackingConnection:
     """Fake psycopg connection that raises OperationalError on concurrent use."""
 
-    def __init__(self, stats: dict[str, int], *, delay_s: float = 0.01) -> None:
+    def __init__(self, stats: dict[str, int], *, delay_s: float = 0.001) -> None:
         self._guard = threading.Lock()
         self._active = 0
         self._stats = stats
