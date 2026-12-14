@@ -552,3 +552,59 @@ def test_legacy_unbound_proof_requires_rollout_flag(state):
     assert allowed.json() == {"verdict": "ok"}
     assert _count(state, "proof.legacy_unbound:1|c")
 
+
+_DEEP_JSON_ARRAY = b"[" * 10_000 + b"]" * 10_000
+_DEEP_JSON_OBJECT = b'{"a":' * 10_000 + b"1" + b"}" * 10_000
+_ALL_DEVICE_POST_ROUTES = (
+    "/v1/auth/challenge",
+    "/v1/auth/verify",
+    "/v1/device/config",
+    "/v1/device/asset",
+    "/v1/device/diagnostics",
+    "/v1/device/report",
+    "/v1/device/renew",
+    "/v1/enroll/renew",
+    "/v1/device/wipe",
+    "/v1/device/reboot",
+)
+
+
+@pytest.mark.parametrize(
+    "raw_body",
+    [_DEEP_JSON_ARRAY, _DEEP_JSON_OBJECT],
+    ids=["deep-array", "deep-object"],
+)
+def test_extract_proof_binding_handles_deeply_nested_json(raw_body):
+    from muster.device_channel import _extract_proof_binding
+
+    assert _extract_proof_binding(raw_body) == (None, None)
+
+
+def test_extract_proof_binding_handles_payload_digest_recursion_error(monkeypatch):
+    from muster import device_channel
+
+    def explode(_parsed):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(device_channel, "payload_digest", explode)
+
+    assert device_channel._extract_proof_binding(b'{"proof_version": 2}') == (None, 2)
+
+
+@pytest.mark.parametrize("path", _ALL_DEVICE_POST_ROUTES)
+def test_deeply_nested_json_never_returns_500_and_sets_no_store(state, path):
+    client = _proof_client(state)
+
+    response = client.post(
+        path,
+        content=_DEEP_JSON_ARRAY,
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code != 500, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    if path == "/v1/auth/challenge":
+        assert response.status_code == 201, response.text
+    else:
+        assert response.status_code == 400, response.text
+        assert response.json()["code"] == "bad-request"
