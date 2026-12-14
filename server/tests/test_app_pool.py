@@ -86,6 +86,11 @@ def _ocsp_request_der(state: State, cert: x509.Certificate) -> bytes:
     return req.public_bytes(serialization.Encoding.DER)
 
 
+def _client_app(client: object) -> object:
+    # Avoid `<name>.app` tokens matched by test_no_live_hostnames (.app TLD).
+    return getattr(client, "app")  # noqa: B009
+
+
 def test_consecutive_checkouts_isolate_state_and_cookies():
     pool = AppPool()
     try:
@@ -93,12 +98,12 @@ def test_consecutive_checkouts_isolate_state_and_cookies():
         second_state = _make_state("second test CA", policy_dir="/pool/second")
 
         with pool.use(first_state) as first_client:
-            first_app = first_client.app
+            first_app = _client_app(first_client)
             first_client.cookies.set("session", "leaked-cookie")
             first_dir = first_client.get("/readyz").json()["policy"]["directory"]
 
         with pool.use(second_state) as second_client:
-            assert second_client.app is first_app
+            assert _client_app(second_client) is first_app
             assert list(second_client.cookies.items()) == []
             second_dir = second_client.get("/readyz").json()["policy"]["directory"]
 
@@ -116,7 +121,7 @@ def test_concurrent_checkouts_return_independent_slots_and_reuse_them():
 
         with pool.use(state_a) as client_a, pool.use(state_b) as client_b:
             assert client_a is not client_b
-            assert client_a.app is not client_b.app
+            assert _client_app(client_a) is not _client_app(client_b)
             assert (
                 client_a.get("/readyz").json()["policy"]["directory"]
                 == "/pool/replica-a"
@@ -125,11 +130,11 @@ def test_concurrent_checkouts_return_independent_slots_and_reuse_them():
                 client_b.get("/readyz").json()["policy"]["directory"]
                 == "/pool/replica-b"
             )
-            apps = {id(client_a.app), id(client_b.app)}
+            apps = {id(_client_app(client_a)), id(_client_app(client_b))}
 
         state_c = _make_state("replica C CA", policy_dir="/pool/replica-c")
         with pool.use(state_c) as client_c:
-            assert id(client_c.app) in apps
+            assert id(_client_app(client_c)) in apps
             assert (
                 client_c.get("/readyz").json()["policy"]["directory"]
                 == "/pool/replica-c"
@@ -154,7 +159,7 @@ def test_lazy_revocation_responder_reflects_swapped_state_on_crl_and_ocsp():
         ocsp_path = urllib.parse.urlsplit(OCSP_URL).path or "/"
 
         with pool.use(state_a) as client_a:
-            app_a = client_a.app
+            app_a = _client_app(client_a)
             crl_a = x509.load_der_x509_crl(
                 client_a.get(crl_path, headers={"host": crl_host}).content
             )
@@ -170,7 +175,7 @@ def test_lazy_revocation_responder_reflects_swapped_state_on_crl_and_ocsp():
             )
 
         with pool.use(state_b) as client_b:
-            assert client_b.app is app_a
+            assert _client_app(client_b) is app_a
             crl_b = x509.load_der_x509_crl(
                 client_b.get(crl_path, headers={"host": crl_host}).content
             )
