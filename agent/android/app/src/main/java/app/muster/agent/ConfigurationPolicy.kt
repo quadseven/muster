@@ -126,6 +126,32 @@ object ConfigurationPolicy {
     }
 
     /**
+     * Whether a check-in with this [fetched] outcome should schedule a short
+     * network-gated catch-up job rather than waiting for the next periodic run.
+     *
+     * Transient network, outage, captive-portal, and server failures return
+     * `true`. Deliberate answers, local unconfigured or signing failures, and
+     * permanent 4xx refusals return `false` so the device does not wake up for
+     * work connectivity cannot fix.
+     */
+    fun needsCatchUp(fetched: ConfigurationClient.Fetched): Boolean = when (fetched) {
+        is ConfigurationClient.Fetched.Configuration -> false
+        is ConfigurationClient.Fetched.NotEnrolled -> false
+        is ConfigurationClient.Fetched.Unrecognized -> false
+        is ConfigurationClient.Fetched.Revoked -> false
+        is ConfigurationClient.Fetched.DeviceCannotAsk -> false
+        is ConfigurationClient.Fetched.Unavailable -> true
+        is ConfigurationClient.Fetched.Unreachable -> true
+        is ConfigurationClient.Fetched.Refused -> isTransientRefusal(fetched.status)
+    }
+
+    private fun isTransientRefusal(status: Int): Boolean = when (status) {
+        200, ProvenExchange.CHALLENGE_ISSUED, 408, 429 -> true
+        in 500..599 -> true
+        else -> false
+    }
+
+    /**
      * Plain-language explanation and next step for why this device is keeping
      * its last known configuration, kept pure so JVM tests pin every message.
      */

@@ -51,6 +51,7 @@ class ProvenPostTest {
         val signingThrows: Exception? = null,
     ) : ConfigurationClient.Identity {
         var signed: String? = null
+        val signedMessages = mutableListOf<String>()
         override fun certificatePem(): String? {
             certificateThrows?.let { throw it }
             return certificate
@@ -59,6 +60,7 @@ class ProvenPostTest {
         override fun signBase64(nonce: String): String {
             signingThrows?.let { throw it }
             signed = nonce
+            signedMessages += nonce
             return "c2lnbmF0dXJl"
         }
     }
@@ -454,5 +456,148 @@ class ProvenPostTest {
             FakeIdentity(),
         ).post(path, JSONObject())
         assertEquals(ProvenExchange.Outcome.Revoked("this device was revoked"), legacyRevoked)
+    }
+
+    private class SequencedTransport(
+        challenges: List<EnrollmentClient.Transport.Reply>,
+        answers: List<EnrollmentClient.Transport.Reply>,
+    ) : EnrollmentClient.Transport {
+        private val challengeQueue = ArrayDeque(challenges)
+        private val answerQueue = ArrayDeque(answers)
+        val paths = mutableListOf<String>()
+        val bodies = mutableListOf<String>()
+
+        override fun post(path: String, body: String): EnrollmentClient.Transport.Reply {
+            paths += path
+            bodies += body
+            return if (path == ProvenExchange.CHALLENGE_PATH) {
+                challengeQueue.removeFirst()
+            } else {
+                answerQueue.removeFirst()
+            }
+        }
+
+        override fun get(path: String): EnrollmentClient.Transport.Reply =
+            throw AssertionError("the proven exchange never GETs: $path")
+    }
+
+    @Test
+    fun exchangeDoesNotMutateCallerFields() {
+        val transport = FakeTransport(answer = reply(200, "{\"ok\":true}"))
+        val payload = JSONObject().put("name", "wallpaper")
+
+        val outcome = ProvenExchange(transport, FakeIdentity()).post(path, payload)
+
+        assertEquals(ProvenExchange.Outcome.Answered(200, "{\"ok\":true}"), outcome)
+        assertEquals(setOf("name"), payload.keys().asSequence().toSet())
+        assertEquals("wallpaper", payload.getString("name"))
+        assertFalse(payload.has("nonce"))
+        assertFalse(payload.has("signature_b64"))
+        assertFalse(payload.has("certificate_pem"))
+        assertFalse(payload.has("proof_version"))
+    }
+
+    @Test
+    fun a408NonceExpiredRetriesOnceWithFreshNonceAndOriginalPayloadDigest() {
+        val transport = SequencedTransport(
+            challenges = listOf(
+                reply(201, JSONObject().put("nonce", "n0nce-1").toString()),
+                reply(201, JSONObject().put("nonce", "n0nce-2").toString()),
+            ),
+            answers = listOf(
+                reply(408, """{"code":"nonce-expired","detail":"challenge nonce has expired"}"""),
+                reply(200, """{"ok":true}"""),
+            ),
+        )
+        val identity = FakeIdentity()
+        val payload = JSONObject().put("name", "wallpaper")
+        val expectedDigest = "09a4c171af8b6052f4568f0c3418d8d5333fbf1aeedaaf4ceee51e21041db9c9"
+
+        val outcome = ProvenExchange(transport, identity).post(path, payload)
+
+        assertEquals(ProvenExchange.Outcome.Answered(200, """{"ok":true}"""), outcome)
+        assertEquals(
+            listOf(ProvenExchange.CHALLENGE_PATH, path, ProvenExchange.CHALLENGE_PATH, path),
+            transport.paths,
+        )
+        assertEquals(
+            listOf(
+                "muster-proof-v2\nPOST\n$path\nn0nce-1\n$expectedDigest",
+                "muster-proof-v2\nPOST\n$path\nn0nce-2\n$expectedDigest",
+            ),
+            identity.signedMessages,
+        )
+        val retriedBody = JSONObject(transport.bodies.last())
+        assertEquals("n0nce-2", retriedBody.getString("nonce"))
+        assertEquals("wallpaper", retriedBody.getString("name"))
+        assertEquals(setOf("name"), payload.keys().asSequence().toSet())
+    }
+
+    @Test
+    fun a408WithNullErrorCodeRetriesOnceAndSucceeds() {
+        for (detailBody in listOf("""{"detail":"challenge nonce has expired"}""", "")) {
+            val transport = SequencedTransport(
+                challenges = listOf(
+                    reply(201, JSONObject().put("nonce", "n0nce-1").toString()),
+                    reply(201, JSONObject().put("nonce", "n0nce-2").toString()),
+                ),
+                answers = listOf(
+                    reply(408, detailBody),
+                    reply(200, """{"ok":true}"""),
+                ),
+            )
+            val outcome = ProvenExchange(transport, FakeIdentity()).post(path, JSONObject())
+
+            assertEquals(ProvenExchange.Outcome.Answered(200, """{"ok":true}"""), outcome)
+            assertEquals(
+                listOf(ProvenExchange.CHALLENGE_PATH, path, ProvenExchange.CHALLENGE_PATH, path),
+                transport.paths,
+            )
+        }
+    }
+
+    @Test
+    fun repeated408TerminatesAfterOneRetryAndReturnsSecondResponse() {
+        val secondBody = """{"code":"nonce-expired","detail":"still expired"}"""
+        val transport = SequencedTransport(
+            challenges = listOf(
+                reply(201, JSONObject().put("nonce", "n0nce-1").toString()),
+                reply(201, JSONObject().put("nonce", "n0nce-2").toString()),
+                reply(201, JSONObject().put("nonce", "n0nce-3").toString()),
+            ),
+            answers = listOf(
+                reply(408, """{"code":"nonce-expired","detail":"first expired"}"""),
+                reply(408, secondBody),
+                reply(200, """{"ok":true}"""),
+            ),
+        )
+
+        val outcome = ProvenExchange(transport, FakeIdentity()).post(path, JSONObject())
+
+        assertEquals(ProvenExchange.Outcome.Answered(408, secondBody), outcome)
+        assertEquals(
+            listOf(ProvenExchange.CHALLENGE_PATH, path, ProvenExchange.CHALLENGE_PATH, path),
+            transport.paths,
+        )
+    }
+
+    @Test
+    fun a408WithNonExpiredErrorCodePassesThroughWithoutRetry() {
+        val nonExpiredBody = """{"code":"request-timeout","detail":"upstream timed out"}"""
+        val transport = SequencedTransport(
+            challenges = listOf(
+                reply(201, JSONObject().put("nonce", "n0nce-1").toString()),
+                reply(201, JSONObject().put("nonce", "n0nce-2").toString()),
+            ),
+            answers = listOf(
+                reply(408, nonExpiredBody),
+                reply(200, """{"ok":true}"""),
+            ),
+        )
+
+        val outcome = ProvenExchange(transport, FakeIdentity()).post(path, JSONObject())
+
+        assertEquals(ProvenExchange.Outcome.Answered(408, nonExpiredBody), outcome)
+        assertEquals(listOf(ProvenExchange.CHALLENGE_PATH, path), transport.paths)
     }
 }

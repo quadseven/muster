@@ -58,6 +58,66 @@ class ConfigurationPolicyTest {
     }
 
     @Test
+    fun needsCatchUpClassifiesEveryFetchedSubtype() {
+        assertFalse(
+            ConfigurationPolicy.needsCatchUp(
+                ConfigurationClient.Fetched.Configuration(revision = "r1", files = emptyMap())
+            )
+        )
+        assertFalse(ConfigurationPolicy.needsCatchUp(ConfigurationClient.Fetched.NotEnrolled))
+        assertFalse(ConfigurationPolicy.needsCatchUp(ConfigurationClient.Fetched.Unrecognized))
+        assertFalse(ConfigurationPolicy.needsCatchUp(ConfigurationClient.Fetched.Revoked))
+        assertFalse(
+            ConfigurationPolicy.needsCatchUp(
+                ConfigurationClient.Fetched.DeviceCannotAsk("keystore error")
+            )
+        )
+        assertTrue(
+            ConfigurationPolicy.needsCatchUp(
+                ConfigurationClient.Fetched.Unavailable("store down")
+            )
+        )
+        assertTrue(
+            ConfigurationPolicy.needsCatchUp(
+                ConfigurationClient.Fetched.Unreachable("DNS lookup failed")
+            )
+        )
+    }
+
+    @Test
+    fun needsCatchUpDistinguishesTransientAndPermanentRefusedStatuses() {
+        val transientStatuses = listOf(
+            200,
+            ProvenExchange.CHALLENGE_ISSUED,
+            408,
+            429,
+            500,
+            502,
+            503,
+            504,
+            599,
+        )
+        for (status in transientStatuses) {
+            assertTrue(
+                "HTTP $status should schedule catch-up",
+                ConfigurationPolicy.needsCatchUp(
+                    ConfigurationClient.Fetched.Refused(status, "transient")
+                ),
+            )
+        }
+
+        val permanentStatuses = listOf(202, 400, 401, 403, 404, 409, 410, 422)
+        for (status in permanentStatuses) {
+            assertFalse(
+                "HTTP $status should not schedule catch-up",
+                ConfigurationPolicy.needsCatchUp(
+                    ConfigurationClient.Fetched.Refused(status, "permanent")
+                ),
+            )
+        }
+    }
+
+    @Test
     fun describeKeptGivesPlainOperatorGuidanceWithoutJsonOrExceptionNames() {
         val cases = listOf(
             ConfigurationClient.Fetched.NotEnrolled to "enroll",
