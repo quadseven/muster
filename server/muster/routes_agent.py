@@ -12,7 +12,8 @@ import io
 import os
 import pathlib
 import zipfile
-from typing import TYPE_CHECKING
+import zlib
+from typing import TYPE_CHECKING, NoReturn
 
 from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
@@ -45,8 +46,8 @@ def _agent_version_code() -> int | None:
         return None
     beside = pathlib.Path(apk).with_name("agent-version.txt")
     try:
-        raw = beside.read_text().strip()
-    except OSError:
+        raw = beside.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
         return None
     try:
         return int(raw)
@@ -78,6 +79,27 @@ _QR_SCALE = 8
 # POST takes.
 _WIFI_PARAMETERS = frozenset({"wifi_ssid", "wifi_password", "wifi_security"})
 _NO_STORE = {"Cache-Control": "no-store"}
+_ARCHIVE_READ_ERRORS = (
+    zipfile.BadZipFile,
+    zlib.error,
+    RuntimeError,
+    NotImplementedError,
+    EOFError,
+)
+
+
+def _apk_unreadable(state: State, reason: str, cause: Exception) -> NoReturn:
+    """Record an unreadable-APK event and refuse with an uncached 503."""
+    telemetry.event("agent APK unreadable", reason=reason)
+    state.telemetry.count("agent.apk.unreadable", tags=[f"reason:{reason}"])
+    raise HTTPException(
+        status_code=503,
+        detail=(
+            "the published agent APK is unreadable or corrupt: publish a "
+            "valid v1-signed agent APK and retry"
+        ),
+        headers=_NO_STORE,
+    ) from cause
 
 
 def _apk_signature_checksum(state: State, apk: pathlib.Path) -> str:
@@ -101,23 +123,14 @@ def _apk_signature_checksum(state: State, apk: pathlib.Path) -> str:
             ),
             headers=_NO_STORE,
         ) from unsigned
-    except (zipfile.BadZipFile, ValueError, OSError) as unreadable:
-        if isinstance(unreadable, zipfile.BadZipFile):
+    except (*_ARCHIVE_READ_ERRORS, ValueError, OSError) as unreadable:
+        if isinstance(unreadable, _ARCHIVE_READ_ERRORS):
             reason = "bad-zip"
         elif isinstance(unreadable, ValueError):
             reason = "corrupt-signature"
         else:
             reason = "read-error"
-        telemetry.event("agent APK unreadable", reason=reason)
-        state.telemetry.count("agent.apk.unreadable", tags=[f"reason:{reason}"])
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "the published agent APK is unreadable or corrupt: publish a "
-                "valid v1-signed agent APK and retry"
-            ),
-            headers=_NO_STORE,
-        ) from unreadable
+        _apk_unreadable(state, reason, unreadable)
 
 
 # Fixed 32-character placeholder matching `SCANNED_CODE_BYTES` (24 bytes in
@@ -297,7 +310,11 @@ def _apk_path(state: State) -> pathlib.Path:
             headers=_NO_STORE,
         )
     path = pathlib.Path(state.agent_apk)
-    if not path.is_file():
+    try:
+        is_file = path.is_file()
+    except OSError as unreadable:
+        _apk_unreadable(state, "read-error", unreadable)
+    if not is_file:
         raise HTTPException(
             status_code=503,
             detail=(
@@ -307,6 +324,31 @@ def _apk_path(state: State) -> pathlib.Path:
             headers=_NO_STORE,
         )
     return path
+
+
+def _open_and_fstat_apk(state: State, path: pathlib.Path) -> os.stat_result:
+    """Open the APK and fstat the descriptor, refusing with 503 on OSError."""
+    try:
+        with path.open("rb") as apk_file:
+            return os.fstat(apk_file.fileno())
+    except OSError as unreadable:
+        _apk_unreadable(state, "read-error", unreadable)
+
+
+def _stat_apk(state: State, path: pathlib.Path) -> os.stat_result:
+    """Stat the APK, refusing with 503 on OSError."""
+    try:
+        return path.stat()
+    except OSError as unreadable:
+        _apk_unreadable(state, "read-error", unreadable)
+
+
+def _read_apk_bytes(state: State, path: pathlib.Path) -> bytes:
+    """Read the APK bytes, refusing with 503 on OSError."""
+    try:
+        return path.read_bytes()
+    except OSError as unreadable:
+        _apk_unreadable(state, "read-error", unreadable)
 
 
 def register(app: FastAPI, state: State, admin) -> None:
@@ -325,13 +367,15 @@ def register(app: FastAPI, state: State, admin) -> None:
         have got by asking a phone, and nothing else.
         """
         path = _apk_path(state)
+        stat_result = _open_and_fstat_apk(state, path)
         # The ONLY signal a provisioning attempt began. The wizard fetches this
         # before the device has any identity, so if this never increments while
         # somebody is holding a wiped phone, the QR is the thing to look at.
         state.telemetry.count("agent.apk.served")
-        telemetry.event("agent APK served", bytes=path.stat().st_size)
+        telemetry.event("agent APK served", bytes=stat_result.st_size)
         return FileResponse(
             path,
+            stat_result=stat_result,
             media_type="application/vnd.android.package-archive",
             filename="muster-agent.apk",
             # NEVER CACHED, AND THIS COST A HANDSET.
@@ -351,7 +395,7 @@ def register(app: FastAPI, state: State, admin) -> None:
             #
             # 12MB per provisioning attempt is not a bandwidth problem worth
             # trading a wipe for.
-            headers={"Cache-Control": "no-store"},
+            headers=_NO_STORE,
         )
 
     @app.get("/agent.json")
@@ -371,15 +415,16 @@ def register(app: FastAPI, state: State, admin) -> None:
         # settings panel reading and hashing 12MB every time somebody looks at
         # it. The APK is baked into the image, so in the pod the key never
         # moves; on a laptop, rebuilding an APK changes both halves of it.
-        stat = path.stat()
+        stat = _stat_apk(state, path)
         signature = (str(path), stat.st_size, stat.st_mtime_ns)
         described = _APK_DESCRIPTIONS.get(signature)
         if described is not None:
             return described
         checksum = _apk_signature_checksum(state, path)
+        apk_bytes = _read_apk_bytes(state, path)
         described = {
             "bytes": stat.st_size,
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "sha256": hashlib.sha256(apk_bytes).hexdigest(),
             "signature_checksum": checksum,
             "component": provisioning.ADMIN_COMPONENT_DEFAULT,
         }

@@ -16,7 +16,9 @@ import datetime as dt
 import io
 import json
 import os
+import pathlib
 import urllib.parse
+import zlib
 from email.utils import format_datetime
 
 import pytest
@@ -2312,6 +2314,193 @@ def test_unsigned_and_corrupt_apks_return_structured_503_on_metadata_and_qr_rout
             detail = response.json()["detail"]
             assert "v1-signed" in detail
             assert str(tmp_path) not in response.text
+
+
+def _assert_unreadable_apk_503(responses, tmp_path):
+    for response in responses:
+        assert response.status_code == 503, response.text
+        assert response.headers["Cache-Control"] == "no-store"
+        detail = response.json()["detail"]
+        assert "v1-signed" in detail
+        assert str(tmp_path) not in response.text
+
+
+@pytest.mark.parametrize(
+    ("builder_name", "filename"),
+    [
+        ("_apk_with_corrupt_deflate", "corrupt-deflate.apk"),
+        ("_apk_with_encrypted_signature", "encrypted.apk"),
+        ("_apk_with_unsupported_compression", "unsupported-method.apk"),
+    ],
+)
+def test_corrupt_deflate_encrypted_and_unsupported_apks_return_503(
+    state, tmp_path, builder_name, filename
+):
+    from tests import test_provisioning
+
+    builder = getattr(test_provisioning, builder_name)
+    apk_path = builder(tmp_path / filename)
+    state.agent_apk = str(apk_path)
+    client = TestClient(create_app(state), raise_server_exceptions=False)
+    responses = [
+        client.get("/agent.json"),
+        client.get("/v1/provision/qr.svg", cookies=ADMIN),
+        client.post("/v1/provision/qr", json={}, cookies=ADMIN),
+    ]
+    _assert_unreadable_apk_503(responses, tmp_path)
+    bad_zip_metrics = [
+        m for m in state.telemetry.sent
+        if "agent.apk.unreadable" in m and "reason:bad-zip" in m
+    ]
+    assert len(bad_zip_metrics) == 3
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        zlib.error("corrupt deflate"),
+        RuntimeError("encrypted entry"),
+        NotImplementedError("unsupported compression"),
+        EOFError("truncated stream"),
+    ],
+)
+def test_apk_signature_checksum_maps_archive_errors_to_bad_zip_503(
+    state, tmp_path, monkeypatch, exc
+):
+    from muster import provisioning
+
+    client, _apk = _published(state, tmp_path)
+    monkeypatch.setattr(
+        provisioning,
+        "signature_checksum",
+        lambda _path: (_ for _ in ()).throw(exc),
+    )
+    responses = [
+        client.get("/agent.json"),
+        client.get("/v1/provision/qr.svg", cookies=ADMIN),
+        client.post("/v1/provision/qr", json={}, cookies=ADMIN),
+    ]
+    _assert_unreadable_apk_503(responses, tmp_path)
+    bad_zip_metrics = [
+        m for m in state.telemetry.sent
+        if "agent.apk.unreadable" in m and "reason:bad-zip" in m
+    ]
+    assert len(bad_zip_metrics) == 3
+
+
+def test_unreadable_apk_permissions_return_503_across_all_agent_routes(state, tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses chmod 0o000")
+    from tests.test_provisioning import _fake_apk
+
+    apk, _cert = _fake_apk(tmp_path / "locked.apk")
+    apk.chmod(0o000)
+    try:
+        state.agent_apk = str(apk)
+        state.base_url = "https://enroll.muster.example"
+        client = TestClient(create_app(state), raise_server_exceptions=False)
+        responses = [
+            client.get("/agent.apk"),
+            client.get("/agent.json"),
+            client.get("/v1/provision/qr.svg", cookies=ADMIN),
+            client.post("/v1/provision/qr", json={}, cookies=ADMIN),
+        ]
+        _assert_unreadable_apk_503(responses, tmp_path)
+        assert not any("agent.apk.served" in m for m in state.telemetry.sent)
+        read_error_metrics = [
+            m for m in state.telemetry.sent
+            if "agent.apk.unreadable" in m and "reason:read-error" in m
+        ]
+        assert len(read_error_metrics) == 4
+    finally:
+        apk.chmod(0o600)
+
+
+def test_unreadable_apk_parent_directory_returns_503(state, tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses chmod 0o000")
+    from tests.test_provisioning import _fake_apk
+
+    locked_dir = tmp_path / "locked-dir"
+    apk, _cert = _fake_apk(locked_dir / "agent.apk")
+    locked_dir.chmod(0o000)
+    try:
+        state.agent_apk = str(apk)
+        state.base_url = "https://enroll.muster.example"
+        client = TestClient(create_app(state), raise_server_exceptions=False)
+        responses = [
+            client.get("/agent.apk"),
+            client.get("/agent.json"),
+            client.get("/v1/provision/qr.svg", cookies=ADMIN),
+            client.post("/v1/provision/qr", json={}, cookies=ADMIN),
+        ]
+        _assert_unreadable_apk_503(responses, tmp_path)
+    finally:
+        locked_dir.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    ("method", "url"),
+    [
+        ("GET", "/agent.apk"),
+        ("GET", "/agent.json"),
+        ("GET", "/v1/provision/qr.svg"),
+        ("POST", "/v1/provision/qr"),
+    ],
+)
+def test_toctou_unlink_after_is_file_returns_503(
+    state, tmp_path, monkeypatch, method, url
+):
+    from tests.test_provisioning import _fake_apk
+
+    apk, _cert = _fake_apk(tmp_path / "vanishing.apk")
+    state.agent_apk = str(apk)
+    state.base_url = "https://enroll.muster.example"
+    real_is_file = pathlib.Path.is_file
+
+    def _is_file_then_unlink(self):
+        result = real_is_file(self)
+        if self == apk and result:
+            apk.unlink()
+        return result
+
+    monkeypatch.setattr(pathlib.Path, "is_file", _is_file_then_unlink)
+    client = TestClient(create_app(state), raise_server_exceptions=False)
+    if method == "POST":
+        response = client.post(url, json={}, cookies=ADMIN)
+    else:
+        response = client.get(url, cookies=ADMIN)
+    _assert_unreadable_apk_503([response], tmp_path)
+    assert not any("agent.apk.served" in m for m in state.telemetry.sent)
+    assert any(
+        "agent.apk.unreadable" in m and "reason:read-error" in m
+        for m in state.telemetry.sent
+    )
+
+
+def test_toctou_unlink_before_metadata_read_bytes_returns_503(
+    state, tmp_path, monkeypatch
+):
+    from muster import provisioning
+    from tests.test_provisioning import _fake_apk
+
+    apk, _cert = _fake_apk(tmp_path / "vanish-read.apk")
+    state.agent_apk = str(apk)
+    real_checksum = provisioning.signature_checksum
+
+    def _checksum_then_unlink(path):
+        checksum = real_checksum(path)
+        apk.unlink()
+        return checksum
+
+    monkeypatch.setattr(provisioning, "signature_checksum", _checksum_then_unlink)
+    client = TestClient(create_app(state), raise_server_exceptions=False)
+    response = client.get("/agent.json")
+    _assert_unreadable_apk_503([response], tmp_path)
+    assert any(
+        "agent.apk.unreadable" in m and "reason:read-error" in m
+        for m in state.telemetry.sent
+    )
 
 
 def test_metadata_lets_a_human_check_without_downloading_it(state, tmp_path):
@@ -5132,6 +5321,21 @@ def test_a_version_file_that_is_not_a_number_is_not_reported(state, tmp_path, mo
     client = pooled_client(state)
 
     assert "version_code" not in client.get("/agent.json").json()
+
+
+def test_a_version_file_with_invalid_utf8_bytes_is_omitted(state, tmp_path, monkeypatch):
+    from tests.test_provisioning import _fake_apk
+
+    apk, _cert = _fake_apk(tmp_path / "agent.apk")
+    apk.with_name("agent-version.txt").write_bytes(b"\xff\xfe72")
+    state.agent_apk = str(apk)
+    monkeypatch.setenv("MUSTER_AGENT_APK", str(apk))
+    client = TestClient(create_app(state), raise_server_exceptions=False)
+
+    response = client.get("/agent.json")
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    assert "version_code" not in response.json()
 
 
 def test_a_kith_outage_does_not_500_the_device_config_route(state, tmp_path, monkeypatch):

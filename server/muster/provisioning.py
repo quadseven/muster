@@ -41,6 +41,7 @@ import hashlib
 import json
 import pathlib
 import zipfile
+import zlib
 
 from cryptography.hazmat.primitives.serialization import pkcs7
 
@@ -94,7 +95,13 @@ def signing_certificate_der(apk_path: str | pathlib.Path) -> bytes:
                 "the agent APK has no META-INF v1 signature block: it is "
                 "unsigned or signed only with v2/v3, which this cannot read"
             )
-        certificates = pkcs7.load_der_pkcs7_certificates(apk.read(blocks[0]))
+        try:
+            block_bytes = apk.read(blocks[0])
+        except (zlib.error, RuntimeError, NotImplementedError, EOFError) as unreadable:
+            raise zipfile.BadZipFile(
+                "the agent APK's META-INF v1 signature block could not be read"
+            ) from unreadable
+        certificates = pkcs7.load_der_pkcs7_certificates(block_bytes)
     if not certificates:
         raise NotSigned(
             "the agent APK's META-INF v1 signature block contains no certificate"
