@@ -227,6 +227,18 @@ def _issue(state: "State", request_id: str, pending) -> dict:
         )
         state.telemetry.count("ca.issue.refused", tags=["reason:untrusted-csr"])
         raise errors.refusal(422, str(bad), code="untrusted-csr") from bad
+    except ValueError as bad:
+        # A pending request already stored before stricter door checks (or
+        # carrying a Common Name that certificate signing rejects) refuses
+        # cleanly rather than turning into a 500.
+        telemetry.event(
+            "vouched for an invalid device name",
+            device_name=pending.device_name, error=str(bad),
+        )
+        state.telemetry.count(
+            "ca.issue.refused", tags=["reason:invalid-device-name"]
+        )
+        raise errors.refusal(422, str(bad), code="malformed-request") from bad
 
     # CACHED HERE AND WRITTEN TO THE SHARED STORE (muster#243). The
     # certificate sits in the kith with collected_at NULL until the device
