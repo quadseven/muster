@@ -444,4 +444,15 @@ class BootPlanTest {
             assertTrue("$steward must settle PolicyWithdrawalPolicy marker", code.contains("PolicyWithdrawalPolicy.markSettled"))
         }
     }
+
+    @Test
+    fun privateDnsStewardLogsRollbackFailureAtErrorLevel() {
+        val code = readCode("PrivateDnsSteward.kt")
+        val rollback = code.substringAfter("private fun rollbackWithdrawal(")
+            .substringBefore("private fun applyDesired(")
+        assertTrue(
+            "PrivateDnsSteward.rollbackWithdrawal must log rollback failures at error level via Log.e",
+            rollback.contains("Log.e(TAG,"),
+        )
+    }
 }

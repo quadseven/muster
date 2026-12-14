@@ -112,10 +112,12 @@ class PrivateDnsSteward(private val context: Context) {
             outcome.mode != PrivateDnsPolicy.MODE_PROVIDER_HOSTNAME &&
             !stillLockedByUs
         if (!verified) {
+            val failure = outcome.setError ?: "private DNS rollback did not take effect"
+            Log.e(TAG, "private-dns: withdrawal rollback failed ($failure; mode=${modeName(outcome.mode)} lockedByUs=$stillLockedByUs)")
             return if (outcome.setError != null) {
                 outcome
             } else {
-                outcome.copy(setError = "private DNS rollback did not take effect")
+                outcome.copy(setError = failure)
             }
         }
         return if (markWithdrawalSettled(dir)) {
