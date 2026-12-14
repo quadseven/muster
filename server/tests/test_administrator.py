@@ -1106,3 +1106,144 @@ def test_ending_the_session_at_the_provider_is_optional(provider):
     url = with_logout.end_session_url("https://muster.example.test/")
     assert url.startswith("https://identity.example.test/logout?")
     assert query_of(url)["client_id"] == CLIENT_ID
+
+
+# ---- OIDC boundary error normalization ------------------------------------
+
+
+def _raw_token_transport(provider, raw_body: bytes) -> httpx.MockTransport:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if str(request.url).startswith(TOKEN_URL):
+            return httpx.Response(
+                200,
+                content=raw_body,
+                headers={"content-type": "application/json"},
+            )
+        return provider.handler(request)
+
+    return httpx.MockTransport(handle)
+
+
+def test_open_flow_refuses_non_ascii_state_without_type_error(sign_in):
+    started = sign_in.start()
+    with pytest.raises(Refused) as refused:
+        sign_in.open_flow(started.flow, "\u00e9")
+    assert refused.value.outcome is Outcome.NO_SUCH_FLOW
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        None,
+        123,
+        "not-an-object",
+        {"state": "s", "nonce": "n"},
+        {"state": "s", "verifier": "v"},
+        {"state": "", "verifier": "v", "nonce": "n"},
+        {"state": "s", "verifier": 123, "nonce": "n"},
+        {"state": "s", "verifier": "v", "nonce": None},
+    ],
+)
+def test_open_flow_refuses_malformed_sealed_payloads(provider, payload):
+    from cryptography.fernet import Fernet
+
+    seal = Fernet(Fernet.generate_key())
+    clock = Clock()
+    sign_in = provider.sign_in(clock=clock, flow_seal=seal)
+    sealed = seal.encrypt_at_time(json.dumps(payload).encode("utf-8"), int(clock())).decode()
+
+    with pytest.raises(Refused) as refused:
+        sign_in.open_flow(sealed, "s")
+    assert refused.value.outcome is Outcome.NO_SUCH_FLOW
+
+
+@pytest.mark.parametrize("raw_body", [b"[]", b"null", b"123"])
+def test_non_object_token_endpoint_response_is_refused_as_malformed(provider, raw_body):
+    sign_in = provider.sign_in(transport=_raw_token_transport(provider, raw_body))
+    started = sign_in.start()
+    code, state = provider.redeem(started.url)
+
+    with pytest.raises(Refused) as finish_refused:
+        run(sign_in.finish(code, state, started.flow))
+    assert finish_refused.value.outcome is Outcome.MALFORMED
+
+    with pytest.raises(Refused) as renew_refused:
+        run(sign_in.renew("renewal-handle"))
+    assert renew_refused.value.outcome is Outcome.MALFORMED
+
+
+@pytest.mark.parametrize("bad_id", [123, ["jwt"], {"jwt": 1}, True])
+def test_non_string_id_token_is_refused_as_malformed(provider, bad_id):
+    provider.token_body = {"id_token": bad_id, "token_type": "Bearer"}
+    sign_in = provider.sign_in()
+    started = sign_in.start()
+    code, state = provider.redeem(started.url)
+
+    with pytest.raises(Refused) as refused:
+        run(sign_in.finish(code, state, started.flow))
+    assert refused.value.outcome is Outcome.MALFORMED
+
+
+@pytest.mark.parametrize("bad_kid", [[1], {"a": 1}, 42])
+def test_jwks_ignores_unhashable_and_non_string_kids(provider, bad_kid):
+    valid_entry = provider.jwks()["keys"][0]
+    provider.jwks = lambda: {"keys": [{"kty": "RSA", "kid": bad_kid}, valid_entry]}
+    sign_in = provider.sign_in()
+
+    person = run(sign_in.administrator_for(provider.id_token()))
+    assert person.subject == ADMIN_SUBJECT
+
+
+@pytest.mark.parametrize("bad_kid", [[1], {"a": 1}])
+def test_jwks_with_only_unhashable_kids_is_provider_unreachable(provider, bad_kid):
+    provider.jwks = lambda: {"keys": [{"kty": "RSA", "kid": bad_kid}]}
+    sign_in = provider.sign_in()
+
+    with pytest.raises(Refused) as refused:
+        run(sign_in.administrator_for(provider.id_token()))
+    assert refused.value.outcome is Outcome.PROVIDER_UNREACHABLE
+
+
+def _b64url_json(value: dict) -> str:
+    raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+@pytest.mark.parametrize("bad_kid", [[1], {"a": 1}, 42])
+def test_jwt_header_with_non_string_kid_is_refused_as_malformed(sign_in, bad_kid):
+    header = _b64url_json({"alg": "RS256", "typ": "JWT", "kid": bad_kid})
+    payload = _b64url_json({"sub": ADMIN_SUBJECT, "iss": ISSUER, "aud": CLIENT_ID})
+    crafted = f"{header}.{payload}.sig"
+    with pytest.raises(Refused) as refused:
+        run(sign_in.administrator_for(crafted))
+    assert refused.value.outcome is Outcome.MALFORMED
+
+
+@pytest.mark.parametrize(
+    "bad_refresh",
+    ["val\r\nSet-Cookie: evil=1", "val\x00nul", "val\u2603snowman", 123, ["val"]],
+)
+def test_unsafe_refresh_token_is_refused_as_malformed(provider, bad_refresh):
+    provider.refresh_token = bad_refresh
+    sign_in = provider.sign_in()
+    started = sign_in.start()
+    code, state = provider.redeem(started.url)
+
+    with pytest.raises(Refused) as finish_refused:
+        run(sign_in.finish(code, state, started.flow))
+    assert finish_refused.value.outcome is Outcome.MALFORMED
+    assert str(bad_refresh) not in str(finish_refused.value)
+
+    with pytest.raises(Refused) as renew_refused:
+        run(sign_in.renew("renewal-handle"))
+    assert renew_refused.value.outcome is Outcome.MALFORMED
+
+
+def test_is_cookie_safe_accepts_ordinary_values_and_rejects_unsafe_ones():
+    assert administrator.is_cookie_safe("abc-123_XYZ.opaque~value") is True
+    assert administrator.is_cookie_safe("val\r\nheader") is False
+    assert administrator.is_cookie_safe("val\x00nul") is False
+    assert administrator.is_cookie_safe("val\x7fdel") is False
+    assert administrator.is_cookie_safe("val\u2603snowman") is False
+
