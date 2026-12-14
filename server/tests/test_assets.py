@@ -649,3 +649,69 @@ def test_status_failure_emits_telemetry_once(tmp_path, monkeypatch, error):
             {"detail": str(error), "seconds": assets.STORAGE_TIMEOUT_S},
         )
     ]
+
+
+def test_list_names_skips_symlink_loop_and_eacces_entries(tmp_path):
+    """Per-entry ELOOP or EACCES must not abort listing or cause false NoSource."""
+    asset_dir = tmp_path / "store"
+    asset_dir.mkdir()
+    (asset_dir / "wall.png").write_bytes(b"ok")
+    (asset_dir / "loop.png").symlink_to(asset_dir / "loop.png")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    secret = locked / "hidden.png"
+    secret.write_bytes(b"secret")
+    (asset_dir / "denied.png").symlink_to(secret)
+    locked.chmod(0o000)
+    try:
+        store = assets.Assets(root=asset_dir, configured=str(asset_dir))
+        assert store.status() == {
+            "directory": str(asset_dir),
+            "readable": True,
+            "assets": 1,
+        }
+        with pytest.raises(assets.Unknown):
+            store.fetch("missing.png")
+    finally:
+        locked.chmod(0o700)
+
+
+def test_fetch_enforces_max_bytes_when_file_grows_after_stat(tmp_path, monkeypatch):
+    """Concurrent growth past MAX_BYTES after stat must raise TooLarge with a bounded read."""
+    target = tmp_path / "wall.png"
+    target.write_bytes(b"a" * 8)
+    monkeypatch.setattr(assets, "MAX_BYTES", 16)
+    real_locate = assets._locate
+    real_read = assets._read_bytes
+    read_sizes: list[int] = []
+
+    def growing_locate(root, name):
+        path, st = real_locate(root, name)
+        path.write_bytes(b"b" * 64)
+        return path, st
+
+    def recording_read(path):
+        data = real_read(path)
+        read_sizes.append(len(data))
+        return data
+
+    monkeypatch.setattr(assets, "_locate", growing_locate)
+    monkeypatch.setattr(assets, "_read_bytes", recording_read)
+    store = assets.Assets(root=tmp_path, configured=str(tmp_path))
+
+    with pytest.raises(assets.TooLarge):
+        store.fetch("wall.png")
+    assert read_sizes == [17]
+
+
+def test_replace_file_cleans_up_temp_file_on_non_oserror(tmp_path, monkeypatch):
+    """Non-OSError failures during upload must still unlink the .upload-* temp file."""
+    def failing_replace(_src, _dst):
+        raise RuntimeError("simulated non-oserror")
+
+    monkeypatch.setattr(assets.os, "replace", failing_replace)
+
+    with pytest.raises(RuntimeError, match="simulated non-oserror"):
+        assets._replace_file(tmp_path, "wall.png", b"payload")
+    assert list(tmp_path.glob(".upload-*")) == []
+

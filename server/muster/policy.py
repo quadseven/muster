@@ -429,7 +429,10 @@ def _is_managed_policy_file(entry: pathlib.Path) -> bool:
     holding only role files must not read as empty - that is what tells a live
     directory from a deleted secret.
     """
-    if not entry.is_file():
+    try:
+        if not entry.is_file():
+            return False
+    except OSError:
         return False
     scope, sep, name = entry.name.partition(".")
     # Only a file some scope can serve. A renamed `old.restrictions` is not
@@ -567,7 +570,12 @@ def _version_of(words: list[str]) -> int | None:
     shaped = len(words) in (7, 8) and words[3] == "sha256" and words[5] == "version"
     # ASCII digits with an optional plus, like the agent's `toLongOrNull` then
     # `code < 0`. Not `str.isdigit`, which says yes to digits `int` refuses.
-    return int(words[6]) if shaped and _VERSION_CODE.fullmatch(words[6]) else None
+    if not (shaped and _VERSION_CODE.fullmatch(words[6])):
+        return None
+    try:
+        return int(words[6])
+    except ValueError:
+        return None
 
 
 # Security types a wifi file may name. The same words the provisioning QR
@@ -811,7 +819,12 @@ class Policies:
         if role:
             refused.append(f"{ROLE_SCOPE_PREFIX}{role}.{WIFI_FILE}")
         for name in refused:
-            if (self.root / name).is_file():
+            shared = self.root / name
+            try:
+                is_shared = shared.is_file()
+            except OSError:
+                is_shared = os.path.lexists(shared)
+            if is_shared:
                 telemetry.event(
                     "muster refuses a shared wifi file: it holds a passphrase "
                     "and is served to one device only",
@@ -819,7 +832,15 @@ class Policies:
                     refused_file=name,
                 )
         mine = self.root / f"{key_id}.{WIFI_FILE}"
-        if not mine.is_file():
+        try:
+            if not mine.is_file():
+                return None
+        except OSError:
+            telemetry.event(
+                "muster will not serve a wifi file it cannot parse",
+                key_id=key_id,
+                reason="the file could not be read as UTF-8 within the policy size limit",
+            )
             return None
         try:
             # Preserve the universal newline handling of read_text.

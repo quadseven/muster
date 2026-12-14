@@ -8,6 +8,7 @@ tells a device which asset to apply.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import hashlib
 import os
 import pathlib
@@ -111,7 +112,8 @@ _storage = concurrent.futures.ThreadPoolExecutor(
 
 def _read_bytes(path: pathlib.Path) -> bytes:
     """Isolated so a test can make it hang, which is the only way to test this."""
-    return path.read_bytes()
+    with path.open("rb") as handle:
+        return handle.read(MAX_BYTES + 1)
 
 
 def _locate(root: pathlib.Path, name: str) -> tuple[pathlib.Path, os.stat_result]:
@@ -158,14 +160,19 @@ def _locate(root: pathlib.Path, name: str) -> tuple[pathlib.Path, os.stat_result
     return path, st
 
 
+def _is_asset_entry(entry: os.DirEntry[str]) -> bool:
+    if not _NAME.match(entry.name):
+        return False
+    try:
+        return entry.is_file(follow_symlinks=True)
+    except OSError:
+        return False
+
+
 def _list_names(root: pathlib.Path) -> list[str]:
     """Isolated for the same reason as `_read_bytes`."""
     with os.scandir(root) as entries:
-        return sorted(
-            entry.name
-            for entry in entries
-            if _NAME.match(entry.name) and entry.is_file(follow_symlinks=True)
-        )
+        return sorted(entry.name for entry in entries if _is_asset_entry(entry))
 
 
 def _fetch_bytes(root: pathlib.Path, name: str) -> bytes:
@@ -195,11 +202,16 @@ def _fetch_bytes(root: pathlib.Path, name: str) -> bytes:
             f"'{name}' is {st.st_size} bytes and muster serves at most {MAX_BYTES}"
         )
     try:
-        return _read_bytes(path)
+        content = _read_bytes(path)
     except OSError as exc:
         raise Unreadable(
             f"'{name}' is in the store and could not be read: {exc}"
         ) from exc
+    if len(content) > MAX_BYTES:
+        raise TooLarge(
+            f"'{name}' exceeds the {MAX_BYTES}-byte limit muster will serve"
+        )
+    return content
 
 
 def _replace_file(root: pathlib.Path, name: str, content: bytes) -> None:
@@ -218,11 +230,9 @@ def _replace_file(root: pathlib.Path, name: str, content: bytes) -> None:
             target.flush()
             os.fsync(target.fileno())
         os.replace(temporary, root / name)
-    except OSError:
-        try:
+    except BaseException:
+        with contextlib.suppress(OSError):
             os.unlink(temporary)
-        except FileNotFoundError:
-            pass
         raise
 
 

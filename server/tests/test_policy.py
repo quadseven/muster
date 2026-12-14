@@ -1234,3 +1234,176 @@ def test_files_held_counts_only_managed_files_across_mixed_entries(tmp_path):
 
     assert policies.files_held() == 4
     assert policies.status()["files"] == 4
+
+
+def test_expected_versions_returns_none_for_oversized_digit_string():
+    """A >4300-digit version code must not raise ValueError from int()."""
+    digest = "a" * 64
+    huge = "9" * 4301
+    text = (
+        f"install app.example.huge huge.apk sha256 {digest} version {huge}\n"
+        f"install app.example.ok ok.apk sha256 {digest} version 42\n"
+    )
+
+    assert policy.expected_versions(text) == {
+        "app.example.huge": None,
+        "app.example.ok": 42,
+    }
+
+
+def test_kith_detail_route_handles_oversized_version_code_without_500(tmp_path):
+    """GET /v1/kith/{key_id} marks oversized version codes unreadable instead of 500."""
+    import datetime as dt
+    from fastapi.testclient import TestClient
+    from muster import console, kith as kith_store
+    from muster.api import State, create_app
+    from muster.ca import Authority
+    from muster.enroll import Enrollment
+    from tests.conftest import FakeProvider
+
+    now = dt.datetime(2026, 8, 19, 12, 0, tzinfo=dt.timezone.utc)
+    digest = "a" * 64
+    huge = "9" * 4301
+    _shared(tmp_path, "install-apps").write_text(
+        f"install app.example.huge huge.apk sha256 {digest} version {huge}\n"
+    )
+    provider = FakeProvider()
+    kith = kith_store.Kith(kith_store.MemoryRecords(), clock=lambda: now)
+    kith.issued(
+        kith_store.Device(
+            key_id=A,
+            fingerprint="AAAA-AAAA",
+            name="pixel",
+            first_seen=now,
+            last_seen=now,
+        ),
+        kith_store.Certificate(
+            serial="1A",
+            request_id="req-1",
+            not_before=now - dt.timedelta(days=1),
+            not_after=now + dt.timedelta(days=89),
+            issued_at=now,
+            certificate_pem="pem",
+        ),
+    )
+    kith.flush()
+    kith.reported(
+        A,
+        steps=(),
+        packages=(kith_store.PackageReport("app.example.huge", 1),),
+    )
+    state = State(
+        enrollment=Enrollment(clock=lambda: now.timestamp()),
+        authority=Authority.create("muster test CA", clock=lambda: now - dt.timedelta(days=1)),
+        kith=kith,
+        policies=policy.Policies(root=tmp_path),
+        sign_in=provider.sign_in(),
+    )
+    with TestClient(create_app(state)) as client:
+        response = client.get(
+            f"/v1/kith/{A}",
+            cookies={console.SESSION_COOKIE: provider.id_token()},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["drift"] == {
+        "known": True,
+        "drifted": 1,
+        "packages": [
+            {
+                "package": "app.example.huge",
+                "expected_version_code": None,
+                "installed_version_code": 1,
+                "state": "unreadable",
+            }
+        ],
+    }
+
+
+def test_files_held_and_for_device_ignore_per_entry_oserror_symlinks(
+    tmp_path, monkeypatch
+):
+    """An unreadable or looping entry must not abort scanning valid policy files."""
+    _shared(tmp_path, "restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+    _own(tmp_path, B, "visible-apps").symlink_to(_own(tmp_path, B, "visible-apps"))
+    denied = _own(tmp_path, B, "telephony")
+    denied.write_text("allow\n")
+    real_is_file = pathlib.Path.is_file
+
+    def guarded_is_file(self, *args, **kwargs):
+        if self == denied:
+            raise PermissionError("permission denied")
+        return real_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "is_file", guarded_is_file)
+    policies = policy.Policies(root=tmp_path)
+
+    assert policies.files_held() == 1
+    assert policies.for_device(A).files == {"restrictions": "DISALLOW_SAFE_BOOT\n"}
+
+
+def test_wifi_text_logs_shared_refusal_on_unreadable_shared_symlink(
+    tmp_path, monkeypatch
+):
+    """An unreadable shared wifi symlink still logs refusal without raising 500."""
+    _shared(tmp_path, "restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+    shared_wifi = _shared(tmp_path, "wifi")
+    shared_wifi.write_text(_WIFI)
+    real_is_file = pathlib.Path.is_file
+    events = []
+
+    def guarded_is_file(self, *args, **kwargs):
+        if self == shared_wifi:
+            raise PermissionError("permission denied")
+        return real_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "is_file", guarded_is_file)
+    monkeypatch.setattr(
+        policy.telemetry, "event", lambda message, **fields: events.append((message, fields))
+    )
+
+    served = policy.Policies(root=tmp_path).for_device(A)
+
+    assert served.files == {"restrictions": "DISALLOW_SAFE_BOOT\n"}
+    assert events == [
+        (
+            "muster refuses a shared wifi file: it holds a passphrase "
+            "and is served to one device only",
+            {"key_id": A, "refused_file": "kith.wifi"},
+        )
+    ]
+
+
+def test_wifi_text_logs_parse_failure_on_unreadable_device_wifi(
+    tmp_path, monkeypatch
+):
+    """An unreadable device wifi file logs the fixed parse failure and returns None."""
+    _shared(tmp_path, "restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+    own_wifi = _own(tmp_path, A, "wifi")
+    own_wifi.write_text(_WIFI)
+    real_is_file = pathlib.Path.is_file
+    events = []
+
+    def guarded_is_file(self, *args, **kwargs):
+        if self == own_wifi:
+            raise PermissionError("permission denied")
+        return real_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "is_file", guarded_is_file)
+    monkeypatch.setattr(
+        policy.telemetry, "event", lambda message, **fields: events.append((message, fields))
+    )
+
+    served = policy.Policies(root=tmp_path).for_device(A)
+
+    assert served.files == {"restrictions": "DISALLOW_SAFE_BOOT\n"}
+    assert events == [
+        (
+            "muster will not serve a wifi file it cannot parse",
+            {
+                "key_id": A,
+                "reason": "the file could not be read as UTF-8 within the policy size limit",
+            },
+        )
+    ]
+
