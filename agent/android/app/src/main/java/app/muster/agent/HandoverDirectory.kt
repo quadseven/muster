@@ -67,7 +67,7 @@ class HandoverDirectory(
         return try {
             file.readText()
         } catch (e: IOException) {
-            onWarn("could not read $name: ${e.message ?: e.javaClass.simpleName}")
+            onWarn("could not read $name: ${e.javaClass.simpleName}")
             null
         }
     }

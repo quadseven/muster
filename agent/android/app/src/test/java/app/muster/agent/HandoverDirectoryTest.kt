@@ -100,7 +100,14 @@ class HandoverDirectoryTest {
             assertNull(files.pairingCode())
             assertNull(files.requestId())
             assertNull(files.serverUrl())
-            assertEquals(3, warnings.size)
+            assertEquals(
+                listOf(
+                    "could not read ${HandoverDirectory.PAIRING_CODE}: FileNotFoundException",
+                    "could not read ${HandoverDirectory.REQUEST_ID}: FileNotFoundException",
+                    "could not read ${HandoverDirectory.SERVER_URL}: FileNotFoundException",
+                ),
+                warnings,
+            )
         } finally {
             pairingFile.setReadable(true)
             requestFile.setReadable(true)
