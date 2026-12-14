@@ -17,8 +17,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import java.io.File
 import java.io.IOException
-import java.security.cert.CertificateFactory
-import java.time.OffsetDateTime
 import java.util.concurrent.Executors
 
 /**
@@ -202,23 +200,23 @@ class StatusActivity : Activity() {
     private fun gather(): DeviceStatus.Facts {
         val store = FileIdentityStore(this)
         val now = System.currentTimeMillis() / 1000
-        val notBefore = certificateNotBefore()
-        val notAfter = store.notAfter()
-        val renewAfter = store.renewAfter()
+        val dates = store.certificateDates()
+        val renewAfterEpoch = EnrollmentEligibility.parseIsoEpoch(store.renewAfter())
+        val stance = EnrollmentEligibility.stanceOf(
+            dates = dates,
+            renewAfter = renewAfterEpoch,
+            now = now,
+        )
         val (telephony, telephonyBlockIncomingRequested) = telephonyInForce()
 
         return DeviceStatus.Facts(
             deviceOwner = MusterDeviceAdminReceiver.isDeviceOwner(this),
             hasIdentity = store.hasIdentity(),
-            stance = IdentityLifecycle.stance(
-                notBefore = notBefore,
-                notAfter = epochOf(notAfter),
-                renewAfter = epochOf(renewAfter),
-                now = now,
-            ),
+            stance = stance,
             revoked = RevocationStore.current(this),
-            notAfter = epochOf(notAfter),
-            renewAfter = epochOf(renewAfter),
+            renewalRefused = RenewalRefusalStore.current(this),
+            notAfter = dates?.notAfter ?: EnrollmentEligibility.parseIsoEpoch(store.notAfter()),
+            renewAfter = renewAfterEpoch,
             serverUrl = serverUrl(),
             restrictions = restrictionsInForce(),
             telephony = telephony,
@@ -229,37 +227,6 @@ class StatusActivity : Activity() {
             now = now,
             screenLockConfigured = getSystemService(KeyguardManager::class.java)?.isDeviceSecure,
         )
-    }
-
-    /**
-     * Read out of the certificate rather than stored beside it.
-     *
-     * IdentityLifecycle needs notBefore to tell ClockBehind from Lapsed, and
-     * that value only exists inside the certificate - a copy written next to it
-     * would be one more thing that can disagree with the thing it describes.
-     */
-    private fun certificateNotBefore(): Long? = try {
-        val pem = File(
-            createDeviceProtectedStorageContext().filesDir, "identity/device.crt"
-        ).takeIf { it.isFile }?.readBytes()
-        pem?.let {
-            val cert = CertificateFactory.getInstance("X.509")
-                .generateCertificate(it.inputStream())
-            cert.let { c ->
-                (c as java.security.cert.X509Certificate).notBefore.time / 1000
-            }
-        }
-    } catch (e: Exception) {
-        Log.w(TAG, "could not read the certificate's start date", e)
-        null
-    }
-
-    /** The server states these as ISO instants; a malformed one is not a crash. */
-    private fun epochOf(iso: String?): Long? = try {
-        iso?.takeIf { it.isNotBlank() }?.let { OffsetDateTime.parse(it).toEpochSecond() }
-    } catch (e: Exception) {
-        Log.w(TAG, "unparseable timestamp: $iso", e)
-        null
     }
 
     private fun serverUrl(): String? =

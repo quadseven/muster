@@ -16,6 +16,7 @@ class RenewalFlow(
     private val keys: EnrollmentFlow.DeviceKeys,
     private val client: RenewalClient,
     private val store: EnrollmentFlow.IdentityStore,
+    private val onTerminalRefusal: () -> Unit = {},
 ) {
     sealed interface Move : StepOutcome {
         object NotDue : Move {
@@ -79,25 +80,30 @@ class RenewalFlow(
         return finish(client.renew(csr), material.publicKey)
     }
 
-    private fun finish(renewed: RenewalClient.Renewed, expectedPublicKey: PublicKey): Move = when (renewed) {
-        is RenewalClient.Renewed.Identity -> saveIdentity(renewed, expectedPublicKey)
-        is RenewalClient.Renewed.NotEnrolled ->
-            Move.Failed("this device has no identity; enroll it with a pairing code")
-        is RenewalClient.Renewed.Unrecognized ->
-            Move.Failed("muster does not recognize this device's certificate; enroll it again with a pairing code")
-        is RenewalClient.Renewed.Revoked ->
-            Move.Failed("this device has been revoked and cannot renew; readmit it in the console or re-enroll")
-        is RenewalClient.Renewed.Unavailable ->
-            Move.Failed("muster is temporarily unavailable${detailSuffix(renewed.detail)}; retry later")
-        is RenewalClient.Renewed.Unreachable ->
-            Move.Failed("muster is unreachable (${renewed.detail}); check network connectivity and retry")
-        is RenewalClient.Renewed.Refused ->
-            Move.Failed(describeRefusal(renewed.status, renewed.detail))
-        is RenewalClient.Renewed.DeviceCannotAsk ->
-            Move.Failed(
-                "this device could not sign the renewal request (${renewed.detail}); " +
-                    "unlock the device and retry, or re-enroll"
-            )
+    private fun finish(renewed: RenewalClient.Renewed, expectedPublicKey: PublicKey): Move {
+        if (EnrollmentEligibility.isTerminalRenewalRefusal(renewed)) {
+            onTerminalRefusal()
+        }
+        return when (renewed) {
+            is RenewalClient.Renewed.Identity -> saveIdentity(renewed, expectedPublicKey)
+            is RenewalClient.Renewed.NotEnrolled ->
+                Move.Failed("this device has no identity; enroll it with a pairing code")
+            is RenewalClient.Renewed.Unrecognized ->
+                Move.Failed("muster does not recognize this device's certificate; enroll it again with a pairing code")
+            is RenewalClient.Renewed.Revoked ->
+                Move.Failed("this device has been revoked and cannot renew; readmit it in the console or re-enroll")
+            is RenewalClient.Renewed.Unavailable ->
+                Move.Failed("muster is temporarily unavailable${detailSuffix(renewed.detail)}; retry later")
+            is RenewalClient.Renewed.Unreachable ->
+                Move.Failed("muster is unreachable (${renewed.detail}); check network connectivity and retry")
+            is RenewalClient.Renewed.Refused ->
+                Move.Failed(describeRefusal(renewed.status, renewed.detail))
+            is RenewalClient.Renewed.DeviceCannotAsk ->
+                Move.Failed(
+                    "this device could not sign the renewal request (${renewed.detail}); " +
+                        "unlock the device and retry, or re-enroll"
+                )
+        }
     }
 
     private fun saveIdentity(

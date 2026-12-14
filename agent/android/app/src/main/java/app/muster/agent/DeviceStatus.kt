@@ -63,6 +63,7 @@ object DeviceStatus {
         val hasIdentity: Boolean,
         val stance: IdentityLifecycle.Stance,
         val revoked: Boolean,
+        val renewalRefused: Boolean = false,
         val notAfter: Long?,
         val renewAfter: Long?,
         val serverUrl: String?,
@@ -117,6 +118,11 @@ object DeviceStatus {
                 detail = "The certificate expired ${humanize(facts.stance.secondsSinceExpiry)} " +
                     "ago and was not renewed. This device has left the kith and must " +
                     "enroll again."
+            }
+            facts.hasIdentity && facts.renewalRefused -> {
+                headline = "Re-enrollment required"
+                detail = "Muster refused to renew this device's certificate. " +
+                    "Enroll it again with a pairing code from the console."
             }
             facts.stance is IdentityLifecycle.Stance.ShouldRenew -> {
                 headline = "Renewal due"
@@ -174,10 +180,14 @@ object DeviceStatus {
             headline = headline,
             detail = detail,
             rows = rows,
-            // Offered only when there is genuinely nothing to enroll with.
-            // Showing it beside a valid identity is what this screen replaced.
-            canEnroll = !facts.revoked &&
-                (!facts.hasIdentity || facts.stance is IdentityLifecycle.Stance.Lapsed),
+            // Shared with EnrollmentFlow and HandsFreeEnrollment so the Enroll
+            // button and the enrollment screen always agree on eligibility.
+            canEnroll = EnrollmentEligibility.canEnroll(
+                hasIdentity = facts.hasIdentity,
+                stance = facts.stance,
+                revoked = facts.revoked,
+                renewalRefused = facts.renewalRefused,
+            ),
         )
     }
 

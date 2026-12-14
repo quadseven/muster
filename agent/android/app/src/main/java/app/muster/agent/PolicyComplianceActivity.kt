@@ -201,14 +201,15 @@ class PolicyComplianceActivity : Activity() {
 
     /** Present and poll until enrolled, refused, or out of time. */
     private fun enroll(): String {
+        val identity = FileIdentityStore(this)
         val flow = EnrollmentFlow(
             keys = AndroidKeystoreKeys(this),
             client = EnrollmentClient(HttpTransport(serverUrl())),
-            store = FileIdentityStore(this),
+            store = identity,
             deviceName = android.os.Build.MODEL ?: "android",
         )
         val hands = HandsFreeEnrollment(
-            flow = { flow }, store = FileHandover(this), identity = FileIdentityStore(this),
+            flow = { flow }, store = FileHandover(this), identity = identity,
         )
         // Its own deadline, and a shorter one than the watchdog's. The watchdog
         // is the guarantee that setup finishes; this is the loop noticing first,

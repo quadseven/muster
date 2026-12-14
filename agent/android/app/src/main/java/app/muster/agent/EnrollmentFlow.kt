@@ -47,6 +47,15 @@ class EnrollmentFlow(
     interface IdentityStore {
         fun save(certificatePem: String, caPem: String, notAfter: String, renewAfter: String)
         fun hasIdentity(): Boolean
+
+        /**
+         * Whether the stored identity currently blocks enrollment.
+         *
+         * Defaults to `hasIdentity()` for simple fakes; production storage
+         * delegates to `EnrollmentEligibility.blocksEnrollment(...)` so lapsed,
+         * unreadable, and terminally renewal-refused certificates can re-enroll.
+         */
+        fun blocksEnrollment(): Boolean = hasIdentity()
     }
 
     sealed interface Step {
@@ -72,7 +81,7 @@ class EnrollmentFlow(
      * screen is open ends the loop, instead of the loop re-presenting a spent
      * code until somebody force-quits (muster#105).
      */
-    fun isEnrolled(): Boolean = store.hasIdentity()
+    fun isEnrolled(): Boolean = store.blocksEnrollment()
 
     /**
      * Present this device against a pairing code.
@@ -87,7 +96,7 @@ class EnrollmentFlow(
         // code gets back on the wire: the first presentation used it, and this
         // one can only be told so. Refused before the keystore is even
         // touched, let alone the network.
-        if (store.hasIdentity()) return Step.Enrolled
+        if (store.blocksEnrollment()) return Step.Enrolled
         val (csr, localFingerprint) = try {
             val material = keys.ensure()
             val csrPem = CertificateRequest.toPem(
@@ -155,7 +164,7 @@ class EnrollmentFlow(
         // waiting for. Checked before the network so a stray poll landing
         // after enrollment cannot overwrite "Enrolled" with "this enrollment
         // is no longer available".
-        if (store.hasIdentity()) return Step.Enrolled
+        if (store.blocksEnrollment()) return Step.Enrolled
         return mapCollected(client.collect(requestId))
     }
 

@@ -40,11 +40,16 @@ class HandsFreeEnrollmentTest {
         }
     }
 
-    private class Identity(var present: Boolean = false) : EnrollmentFlow.IdentityStore {
+    private class Identity(
+        var present: Boolean = false,
+        private var blocking: Boolean? = null,
+    ) : EnrollmentFlow.IdentityStore {
         override fun save(certificatePem: String, caPem: String, notAfter: String, renewAfter: String) {
             present = true
+            blocking = true
         }
         override fun hasIdentity() = present
+        override fun blocksEnrollment() = blocking ?: present
     }
 
     /** The files PolicyComplianceActivity writes, in memory. */
@@ -438,5 +443,26 @@ class HandsFreeEnrollmentTest {
 
         assertTrue(move is HandsFreeEnrollment.Move.Presented)
         assertEquals(1, transport.posted.size)
+    }
+
+    @Test
+    fun aLapsedOrUnreadableStoredIdentityDoesNotBlockHandsFreeReEnrollment() {
+        val keys = Keys()
+        val bundle = TestCertificates.issueBundle(keys.ensure().publicKey)
+        val handover = Handover(code = "re-enroll-code")
+        val identity = Identity(present = true, blocking = false)
+        val (hands, transport, built) = subject(
+            mutableListOf(accepted(), issued(bundle)),
+            handover,
+            identity,
+            keys = keys,
+        )
+
+        assertTrue(hands.advance() is HandsFreeEnrollment.Move.Presented)
+        assertTrue(hands.advance() is HandsFreeEnrollment.Move.Enrolled)
+        assertEquals(1, built.times)
+        assertEquals(1, transport.posted.size)
+        assertNull(handover.pairingCode())
+        assertTrue(identity.blocksEnrollment())
     }
 }
