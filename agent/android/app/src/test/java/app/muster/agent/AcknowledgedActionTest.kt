@@ -205,4 +205,86 @@ class AcknowledgedActionTest {
 
         assertEquals(1, calls)
     }
+
+    @Test
+    fun afterAckRunsAfterMusterAnswersAndBeforeTheAction() {
+        val transport = FakeTransport()
+        var cleanupCalls = 0
+
+        val acted = AcknowledgedAction(ProvenExchange(transport, FakeIdentity()), path, "example")
+            .run(afterAck = {
+                cleanupCalls += 1
+                transport.events += "CLEANUP"
+            }) {
+                transport.events += "ACT"
+            }
+
+        assertEquals(AcknowledgedAction.Acted.Done, acted)
+        assertEquals(1, cleanupCalls)
+        assertEquals(
+            listOf("post ${ProvenExchange.CHALLENGE_PATH}", "post $path", "CLEANUP", "ACT"),
+            transport.events,
+        )
+    }
+
+    @Test
+    fun afterAckDoesNotRunWhenAcknowledgementFails() {
+        val cases = mapOf(
+            "refused acknowledgement" to (FakeTransport(acknowledgement = reply(409, "pending")) to FakeIdentity()),
+            "other success status" to (FakeTransport(acknowledgement = reply(202)) to FakeIdentity()),
+            "unrecognized" to (FakeTransport(acknowledgement = reply(401)) to FakeIdentity()),
+            "revoked" to (FakeTransport(acknowledgement = reply(403)) to FakeIdentity()),
+            "refused challenge" to (FakeTransport(challenge = reply(503)) to FakeIdentity()),
+            "unreachable challenge" to (FakeTransport(throwingOn = ProvenExchange.CHALLENGE_PATH) to FakeIdentity()),
+            "unreachable acknowledgement" to (FakeTransport(throwingOn = path) to FakeIdentity()),
+            "no identity" to (FakeTransport() to FakeIdentity(certificate = null)),
+            "signing fails" to (FakeTransport() to FakeIdentity(signingThrows = true)),
+        )
+        for ((name, pair) in cases) {
+            val (transport, identity) = pair
+            val acted = AcknowledgedAction(ProvenExchange(transport, identity), path, "example")
+                .run(afterAck = { transport.events += "CLEANUP" }) {
+                    transport.events += "ACT"
+                }
+            assertTrue("$name: $acted", acted is AcknowledgedAction.Acted.NotAcknowledged)
+            assertTrue("$name ran cleanup: ${transport.events}", "CLEANUP" !in transport.events)
+            assertTrue("$name acted: ${transport.events}", "ACT" !in transport.events)
+        }
+    }
+
+    @Test
+    fun afterAckStillRunsWhenTheActionThrows() {
+        val transport = FakeTransport()
+        val failure = IllegalStateException("ongoing call")
+
+        val acted = AcknowledgedAction(ProvenExchange(transport, FakeIdentity()), path, "example")
+            .run(afterAck = { transport.events += "CLEANUP" }) {
+                throw failure
+            }
+
+        assertEquals(AcknowledgedAction.Acted.ActionFailed(failure), acted)
+        assertEquals(
+            listOf("post ${ProvenExchange.CHALLENGE_PATH}", "post $path", "CLEANUP"),
+            transport.events,
+        )
+    }
+
+    @Test
+    fun aThrowingAfterAckDoesNotBlockTheAction() {
+        val transport = FakeTransport()
+
+        val acted = AcknowledgedAction(ProvenExchange(transport, FakeIdentity()), path, "example")
+            .run(afterAck = {
+                transport.events += "CLEANUP"
+                throw RuntimeException("storage error")
+            }) {
+                transport.events += "ACT"
+            }
+
+        assertEquals(AcknowledgedAction.Acted.Done, acted)
+        assertEquals(
+            listOf("post ${ProvenExchange.CHALLENGE_PATH}", "post $path", "CLEANUP", "ACT"),
+            transport.events,
+        )
+    }
 }

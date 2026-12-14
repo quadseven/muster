@@ -65,7 +65,8 @@ class RebootSteward(private val context: Context) {
     fun configFile(): File = File(filesDir(), RebootPolicy.FILE_NAME)
 
     fun reconcile(): Outcome {
-        val plan = RebootPolicy.plan(read(configFile()))
+        val file = configFile()
+        val plan = RebootPolicy.plan(read(file))
         if (!plan.reboot) return Outcome(plan = plan, kept = plan.reason)
 
         val dpm = context.getSystemService(DevicePolicyManager::class.java)
@@ -100,7 +101,11 @@ class RebootSteward(private val context: Context) {
         // wipeData() call is: AcknowledgedAction's test proves the order with
         // a recorder, and a fake reboot() would prove only that the code
         // reached a line.
-        return when (val acted = flow.run { dpm.reboot(MusterDeviceAdminReceiver.component(context)) }) {
+        return when (
+            val acted = flow.run(afterAck = { clear(file) }) {
+                dpm.reboot(MusterDeviceAdminReceiver.component(context))
+            }
+        ) {
             AcknowledgedAction.Acted.Done ->
                 Outcome(plan = plan, acknowledged = true, rebootRequested = true)
             is AcknowledgedAction.Acted.NotAcknowledged -> Outcome(plan = plan, kept = acted.reason)
@@ -123,6 +128,16 @@ class RebootSteward(private val context: Context) {
     } catch (e: Exception) {
         Log.w(TAG, "could not read ${file.name}; treating it as no reboot instruction", e)
         null
+    }
+
+    private fun clear(file: File) {
+        try {
+            if (!file.delete() && file.isFile) {
+                Log.w(TAG, "could not delete ${file.name} after acknowledgement")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "could not delete ${file.name} after acknowledgement: ${e.javaClass.simpleName}")
+        }
     }
 
     companion object {

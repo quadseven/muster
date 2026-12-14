@@ -38,9 +38,17 @@ class AcknowledgedAction(
         data class ActionFailed(val error: Exception) : Acted
     }
 
-    fun run(action: () -> Unit): Acted {
+    fun run(action: () -> Unit): Acted = run(afterAck = {}, action = action)
+
+    fun run(afterAck: () -> Unit, action: () -> Unit): Acted {
         val refusal = acknowledge()
         if (refusal != null) return Acted.NotAcknowledged(refusal)
+        try {
+            afterAck()
+        } catch (_: Exception) {
+            // Cleanup is best-effort; callers log their own failures and a
+            // cleanup error must never block the acknowledged action.
+        }
         return try {
             action()
             Acted.Done
