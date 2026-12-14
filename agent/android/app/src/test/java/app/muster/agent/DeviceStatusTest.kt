@@ -24,6 +24,7 @@ class DeviceStatusTest {
         deviceOwner: Boolean = true,
         stance: Stance = Stance.Current,
         revoked: Boolean = false,
+        renewalRefused: Boolean = false,
         lastCheckIn: Long? = 1_000_000L,
         restrictions: List<String> = listOf("no_safe_boot"),
         telephony: List<String> = listOf("no_outgoing_calls"),
@@ -37,6 +38,7 @@ class DeviceStatusTest {
         hasIdentity = hasIdentity,
         stance = stance,
         revoked = revoked,
+        renewalRefused = renewalRefused,
         notAfter = 1_795_000_000L,
         renewAfter = 1_792_000_000L,
         serverUrl = "https://enroll.muster.example",
@@ -61,9 +63,24 @@ class DeviceStatusTest {
     @Test
     fun aCertificateWithUnreadableDatesIsNotMistakenForAnUnenrolledDevice() {
         val view = DeviceStatus.render(facts(stance = Stance.Unenrolled, hasIdentity = true))
-        assertFalse(view.canEnroll)
+        assertTrue(view.canEnroll)
         assertEquals("Identity status unavailable", view.headline)
         assertEquals("unavailable", view.rows.single { it.label == "Identity stance" }.value)
+    }
+
+    @Test
+    fun aTerminalRenewalRefusalOffersReEnrollment() {
+        val view = DeviceStatus.render(facts(stance = Stance.Current, renewalRefused = true))
+        assertTrue(view.canEnroll)
+        assertEquals("Re-enrollment required", view.headline)
+        assertTrue(view.detail.contains("Muster refused to renew"))
+    }
+
+    @Test
+    fun aRevokedDeviceStaysBlockedEvenWithRenewalRefusal() {
+        val view = DeviceStatus.render(facts(stance = Stance.Current, revoked = true, renewalRefused = true))
+        assertFalse(view.canEnroll)
+        assertEquals("Device revoked", view.headline)
     }
 
     @Test

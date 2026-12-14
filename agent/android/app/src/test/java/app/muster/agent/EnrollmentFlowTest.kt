@@ -39,12 +39,19 @@ class EnrollmentFlowTest {
         }
     }
 
-    private class RecordingStore : EnrollmentFlow.IdentityStore {
+    private class RecordingStore(
+        private var blocking: Boolean? = null,
+    ) : EnrollmentFlow.IdentityStore {
         var saved: List<String>? = null
         override fun save(certificatePem: String, caPem: String, notAfter: String, renewAfter: String) {
             saved = listOf(certificatePem, caPem, notAfter, renewAfter)
+            blocking = true
         }
         override fun hasIdentity() = saved != null
+        override fun blocksEnrollment() = blocking ?: hasIdentity()
+        fun markBlocking(value: Boolean) {
+            blocking = value
+        }
     }
 
     private class ScriptedTransport(
@@ -433,6 +440,52 @@ class EnrollmentFlowTest {
         // The certificate arrives by another route: provisioning finishes, a
         // second screen enrolls, the setup wizard hands over.
         store.saved = listOf("CERT", "CA", "not-after", "renew-after")
+
+        assertSame(EnrollmentFlow.Step.Enrolled, subject.collect(presented.requestId))
+    }
+
+    @Test
+    fun aLapsedUnreadableOrRefusedIdentityCanReEnrollAndReplaceStoredCert() {
+        val keys = CountingKeys()
+        val existing = listOf("EXPIRED_CERT", "OLD_CA", "old-not-after", "old-renew-after")
+        val replacement = TestCertificates.issueBundle(keys.ensure().publicKey)
+        val store = RecordingStore(blocking = false).also { it.saved = existing }
+        val (subject, _, _) = flow(mutableListOf(accepted(), issued(replacement)), keys = keys, store = store)
+
+        assertFalse(subject.isEnrolled())
+        val presented = subject.present("714908") as EnrollmentFlow.Step.AwaitingVouch
+        assertSame(EnrollmentFlow.Step.Enrolled, subject.collect(presented.requestId))
+        assertTrue(subject.isEnrolled())
+        assertEquals(1, keys.generated)
+        assertEquals(
+            listOf(replacement.certificatePem, replacement.caPem, replacement.notAfter, replacement.renewAfter),
+            store.saved,
+        )
+    }
+
+    @Test
+    fun abandoningReEnrollmentBeforeSaveLeavesExistingCertificateIntact() {
+        val existing = listOf("LAPSED_CERT", "OLD_CA", "old-not-after", "old-renew-after")
+        val store = RecordingStore(blocking = false).also { it.saved = existing }
+        val (subject, _, _) = flow(
+            mutableListOf(accepted(), EnrollmentClient.Transport.Reply(404, "{}")),
+            store = store,
+        )
+
+        val presented = subject.present("714908") as EnrollmentFlow.Step.AwaitingVouch
+        assertTrue(subject.collect(presented.requestId) is EnrollmentFlow.Step.Stopped)
+        assertEquals(existing, store.saved)
+    }
+
+    @Test
+    fun aUsableCertificateArrivingMidReEnrollmentEndsThePoll() {
+        val store = RecordingStore(blocking = false).also {
+            it.saved = listOf("LAPSED_CERT", "OLD_CA", "old-not-after", "old-renew-after")
+        }
+        val (subject, _, _) = flow(mutableListOf(accepted()), store = store)
+
+        val presented = subject.present("714908") as EnrollmentFlow.Step.AwaitingVouch
+        store.markBlocking(true)
 
         assertSame(EnrollmentFlow.Step.Enrolled, subject.collect(presented.requestId))
     }

@@ -114,10 +114,10 @@ class HandsFreeEnrollment(
      * enrolled, and there is no way for them to tell it is a duplicate.
      */
     fun advance(): Move {
-        if (identity.hasIdentity()) {
+        if (identity.blocksEnrollment()) {
             // Belt and braces: whatever is left of the handover is dead the
-            // moment a certificate exists, and this is the one place that runs
-            // on a device which enrolled some other way (typed, or a cable).
+            // moment a usable certificate exists, and this is the one place that
+            // runs on a device which enrolled some other way (typed, or a cable).
             store.forget()
             return Move.AlreadyEnrolled
         }

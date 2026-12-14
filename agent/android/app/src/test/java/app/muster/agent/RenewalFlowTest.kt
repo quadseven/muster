@@ -194,6 +194,7 @@ class RenewalFlowTest {
         identity: ConfigurationClient.Identity = Identity(),
         keys: EnrollmentFlow.DeviceKeys = Keys(),
         store: EnrollmentFlow.IdentityStore = Store(),
+        onTerminalRefusal: () -> Unit = {},
     ): RenewalFlow.Move {
         val transport = object : EnrollmentClient.Transport {
             override fun post(path: String, body: String): EnrollmentClient.Transport.Reply {
@@ -204,7 +205,7 @@ class RenewalFlowTest {
             override fun get(path: String): EnrollmentClient.Transport.Reply =
                 throw AssertionError("renewal never GETs")
         }
-        return RenewalFlow(keys, RenewalClient(transport, identity), store)
+        return RenewalFlow(keys, RenewalClient(transport, identity), store, onTerminalRefusal)
             .advance(IdentityLifecycle.Stance.ShouldRenew(60))
     }
 
@@ -395,6 +396,41 @@ class RenewalFlowTest {
                 forbiddenSecret = secretPayload,
             )
             assertNull("invalid renewal must keep existing identity intact", store.saved)
+        }
+    }
+
+    @Test
+    fun terminalRenewalRefusalsInvokeTheRefusalCallback() {
+        val terminalReplies = listOf(
+            EnrollmentClient.Transport.Reply(401, "cert-not-ours"),
+            EnrollmentClient.Transport.Reply(403, "{\"detail\":\"this device is not in the kith and must enroll first\"}"),
+            EnrollmentClient.Transport.Reply(403, "{\"detail\":\"the CSR carries a different public key\"}"),
+            EnrollmentClient.Transport.Reply(409, "{\"detail\":\"certificate expired; enroll again with a pairing code\"}"),
+            EnrollmentClient.Transport.Reply(422, "{\"detail\":\"the presented certificate has no common name\"}"),
+        )
+        for (reply in terminalReplies) {
+            var recorded = 0
+            val move = runRenewal(renewalReply = reply, onTerminalRefusal = { recorded += 1 })
+            assertTrue("expected Failed for ${reply.status}", move is RenewalFlow.Move.Failed)
+            assertEquals("expected terminal refusal callback for ${reply.status}", 1, recorded)
+        }
+    }
+
+    @Test
+    fun transientRevokedAndSuccessfulRenewalsDoNotInvokeTerminalRefusalCallback() {
+        val keys = Keys()
+        val valid = TestCertificates.issueBundle(keys.pair.public)
+        val nonTerminalReplies = listOf(
+            issuedReply(valid),
+            EnrollmentClient.Transport.Reply(403, "{\"detail\":\"this device has been revoked\"}"),
+            EnrollmentClient.Transport.Reply(408, "{\"detail\":\"challenge nonce has expired\"}"),
+            EnrollmentClient.Transport.Reply(409, "{\"detail\":\"too early; this certificate may be renewed later\"}"),
+            EnrollmentClient.Transport.Reply(503, "{\"detail\":\"the kith store is unreachable\"}"),
+        )
+        for (reply in nonTerminalReplies) {
+            var recorded = 0
+            runRenewal(renewalReply = reply, keys = keys, onTerminalRefusal = { recorded += 1 })
+            assertEquals("unexpected terminal refusal callback for ${reply.status}", 0, recorded)
         }
     }
 }

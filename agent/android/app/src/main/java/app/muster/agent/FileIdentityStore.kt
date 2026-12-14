@@ -16,9 +16,11 @@ import java.io.File
  */
 class FileIdentityStore(context: Context) : EnrollmentFlow.IdentityStore {
 
+    private val deviceProtectedContext = context.createDeviceProtectedStorageContext()
     private val dir = File(
-        context.createDeviceProtectedStorageContext().filesDir, "identity"
+        deviceProtectedContext.filesDir, "identity"
     ).apply { mkdirs() }
+    private val certificateFile = File(dir, "device.crt")
 
     override fun save(
         certificatePem: String,
@@ -26,26 +28,46 @@ class FileIdentityStore(context: Context) : EnrollmentFlow.IdentityStore {
         notAfter: String,
         renewAfter: String,
     ) {
-        // Staged and renamed, each one (muster#229). Renewal runs inside a
+        // Staged and renamed, each one. Renewal runs inside a
         // boot broadcast that may run out of time, and a device.crt cut off
         // part way is an identity the server refuses with no way back on the
         // device. A failed write throws and leaves the previous file whole.
-        StagedWrite.replace(File(dir, "device.crt"), certificatePem)
+        StagedWrite.replace(certificateFile, certificatePem)
         StagedWrite.replace(File(dir, "ca.crt"), caPem)
         // One line each, so a human reading it over adb gets an answer rather
         // than a parsing exercise.
         StagedWrite.replace(File(dir, "not-after"), notAfter)
         StagedWrite.replace(File(dir, "renew-after"), renewAfter)
+        // Clear terminal renewal refusal only after all four staged files
+        // replaced cleanly (and after IssuedIdentityValidator already passed).
+        RenewalRefusalStore.clear(deviceProtectedContext)
     }
 
-    override fun hasIdentity(): Boolean = File(dir, "device.crt").isFile
+    override fun hasIdentity(): Boolean = certificateFile.isFile
+
+    override fun blocksEnrollment(): Boolean = EnrollmentEligibility.blocksEnrollment(
+        hasIdentity = hasIdentity(),
+        stance = stance(),
+        revoked = RevocationStore.current(deviceProtectedContext),
+        renewalRefused = RenewalRefusalStore.current(deviceProtectedContext),
+    )
+
+    fun certificateDates(): EnrollmentEligibility.CertificateDates? =
+        EnrollmentEligibility.readCertificateDates(certificateFile)
+
+    fun stance(now: Long = System.currentTimeMillis() / 1000): IdentityLifecycle.Stance =
+        EnrollmentEligibility.stanceOf(
+            certificateFile = certificateFile,
+            renewAfterIso = renewAfter(),
+            now = now,
+        )
 
     fun notAfter(): String? = File(dir, "not-after").takeIf { it.isFile }?.readText()?.trim()
 
     fun renewAfter(): String? = File(dir, "renew-after").takeIf { it.isFile }?.readText()?.trim()
 
     /**
-     * The file a check-in's renew-after replaces (muster#22), or null when
+     * The file a check-in's renew-after replaces, or null when
      * there is nothing to replace: no identity yet, or the value is unchanged.
      * The write itself is ConfigurationSteward's, the one staged-and-renamed
      * write the fetch already has, so a reader never sees half a timestamp.
