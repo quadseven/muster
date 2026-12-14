@@ -11,6 +11,7 @@ import base64
 import hashlib
 import json
 import pathlib
+import struct
 import zipfile
 
 import pytest
@@ -119,6 +120,47 @@ def test_the_checksum_is_stable_across_rebuilds(tmp_path):
     assert _expected(signer[1]) == signature_checksum(first)
 
 
+def _apk_with_corrupt_deflate(path: pathlib.Path) -> pathlib.Path:
+    """An APK whose META-INF/CERT.RSA entry has an invalid deflate stream."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr("META-INF/CERT.RSA", b"A" * 256)
+    raw = bytearray(path.read_bytes())
+    name_len, extra_len = struct.unpack_from("<HH", raw, 26)
+    data_offset = 30 + name_len + extra_len
+    raw[data_offset : data_offset + 4] = b"\xff\xff\xff\xff"
+    path.write_bytes(raw)
+    return path
+
+
+def _apk_with_encrypted_signature(path: pathlib.Path) -> pathlib.Path:
+    """An APK whose META-INF/CERT.RSA entry has the encrypted bit flag set."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as z:
+        z.writestr("META-INF/CERT.RSA", b"not-decrypted")
+    raw = bytearray(path.read_bytes())
+    local_flags = struct.unpack_from("<H", raw, 6)[0] | 0x1
+    struct.pack_into("<H", raw, 6, local_flags)
+    cd_offset = raw.index(b"PK\x01\x02")
+    cd_flags = struct.unpack_from("<H", raw, cd_offset + 8)[0] | 0x1
+    struct.pack_into("<H", raw, cd_offset + 8, cd_flags)
+    path.write_bytes(raw)
+    return path
+
+
+def _apk_with_unsupported_compression(path: pathlib.Path) -> pathlib.Path:
+    """An APK whose META-INF/CERT.RSA entry declares compression method 99."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as z:
+        z.writestr("META-INF/CERT.RSA", b"unsupported-method")
+    raw = bytearray(path.read_bytes())
+    struct.pack_into("<H", raw, 8, 99)
+    cd_offset = raw.index(b"PK\x01\x02")
+    struct.pack_into("<H", raw, cd_offset + 10, 99)
+    path.write_bytes(raw)
+    return path
+
+
 def test_an_apk_with_no_v1_signature_raises_rather_than_guessing(tmp_path):
     """A checksum computed from the wrong thing produces a QR that fails on the
     handset with no diagnosis - the worst possible place to find out. Our own
@@ -130,6 +172,41 @@ def test_an_apk_with_no_v1_signature_raises_rather_than_guessing(tmp_path):
     assert "v2/v3" in message
     assert str(tmp_path) not in message
     assert "agent.apk" not in message
+
+
+@pytest.mark.parametrize(
+    ("builder", "filename"),
+    [
+        (_apk_with_corrupt_deflate, "corrupt-deflate.apk"),
+        (_apk_with_encrypted_signature, "encrypted.apk"),
+        (_apk_with_unsupported_compression, "unsupported-method.apk"),
+    ],
+)
+def test_unreadable_signature_block_raises_bad_zip_without_path(
+    tmp_path, builder, filename
+):
+    apk = builder(tmp_path / filename)
+    with pytest.raises(zipfile.BadZipFile) as caught:
+        signature_checksum(apk)
+    message = str(caught.value)
+    assert str(tmp_path) not in message
+    assert filename not in message
+
+
+def test_truncated_signature_block_eof_raises_bad_zip_without_path(
+    tmp_path, monkeypatch
+):
+    apk, _cert = _fake_apk(tmp_path / "truncated.apk")
+
+    def _raise_eof(self, name, pwd=None):
+        raise EOFError("unexpected end of archive")
+
+    monkeypatch.setattr(zipfile.ZipFile, "read", _raise_eof)
+    with pytest.raises(zipfile.BadZipFile) as caught:
+        signature_checksum(apk)
+    message = str(caught.value)
+    assert str(tmp_path) not in message
+    assert "truncated.apk" not in message
 
 
 # ---- the payload ---------------------------------------------------------
