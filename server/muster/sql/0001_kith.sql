@@ -323,6 +323,14 @@ CREATE TABLE IF NOT EXISTS ceremony_pending (
 );
 CREATE INDEX IF NOT EXISTS ceremony_pending_presented_at ON ceremony_pending (presented_at);
 
+-- Bounded cross-replica signing lease on a vouched pending request. NULL means
+-- waiting for an administrator to vouch; a timestamp ahead of `now` means one
+-- replica has claimed the request and is signing its certificate, so peer
+-- replicas keep answering HTTP 202 on collect while list_pending and decline
+-- hide it. Additive and nullable, touching no existing rows.
+ALTER TABLE ceremony_pending
+    ADD COLUMN IF NOT EXISTS issuing_until double precision;
+
 -- CROSS-REPLICA ADMINISTRATOR REFRESH COORDINATION (muster#250).
 --
 -- Two replicas receiving concurrent requests with the same expired session and

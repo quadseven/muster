@@ -359,6 +359,37 @@ def test_a_route_refusal_after_the_proof_is_uncached(state):
         assert answer.headers["Cache-Control"] == "no-store", answer.text
 
 
+def test_oversized_device_report_does_not_burn_rate_limit_slot(state):
+    """An oversized report returns 413 before taking the 60-second slot, so an
+    immediate valid retry returns 202."""
+    client = _proof_client(state)
+    key, identity, _ = _enrolled(state, record=True)
+
+    oversized_steps = [
+        {"name": f"step-{i}", "outcome": "ok", "concerns": ["x" * 240] * 4}
+        for i in range(32)
+    ]
+    refused = _signed(
+        client,
+        key,
+        identity,
+        "/v1/device/report",
+        steps=oversized_steps,
+        packages=[],
+    )
+    assert refused.status_code == 413, refused.text
+
+    retry = _signed(
+        client,
+        key,
+        identity,
+        "/v1/device/report",
+        steps=[{"name": "step-0", "outcome": "ok", "concerns": []}],
+        packages=[],
+    )
+    assert retry.status_code == 202, retry.text
+
+
 def test_the_refusal_helper_maps_an_outage_to_an_uncached_503(state):
     from fastapi import HTTPException
 

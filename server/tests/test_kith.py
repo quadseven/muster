@@ -1766,6 +1766,50 @@ def test_kith_schema_indexes_ceremony_pending_presented_at():
         "CREATE INDEX IF NOT EXISTS ceremony_pending_presented_at"
         " ON ceremony_pending (presented_at);"
     ) in schema
+    assert "ADD COLUMN IF NOT EXISTS issuing_until double precision;" in schema
+
+
+def test_postgres_claim_and_complete_pending_sql():
+    connection = FakeConnection(rows=[(*_pending_row(), 1060.0)])
+    records = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: connection
+    )
+    claimed = records.claim_pending("req-1", 1000.0, 60.0)
+    assert claimed is not None
+    assert claimed.request_id == "req-1"
+    assert claimed.issuing_until == 1060.0
+
+    update_sql, update_params = next(
+        (sql, params)
+        for sql, params in connection.log
+        if "UPDATE ceremony_pending" in sql
+    )
+    assert "issuing_until IS NULL OR issuing_until <= %s" in update_sql
+    assert "RETURNING" in update_sql
+    assert update_params == (1060.0, "req-1", 1000.0)
+
+    records.complete_pending("req-1")
+    delete_sql, delete_params = next(
+        (sql, params)
+        for sql, params in connection.log
+        if "DELETE FROM ceremony_pending" in sql
+    )
+    assert "WHERE request_id = %s" in delete_sql
+    assert delete_params == ("req-1",)
+
+
+def test_postgres_record_reboot_acknowledged_guards_revoked_and_wipe_pending():
+    connection = FakeConnection(rows=[])
+    records = kith_store.PostgresRecords(
+        "postgresql://x", connect=lambda dsn, timeout: connection
+    )
+    records.record_reboot_acknowledged("abc")
+    sql = next(
+        s for s, _ in connection.log if "SET reboot_requested_at = NULL" in s
+    )
+    assert "reboot_requested_at IS NOT NULL" in sql
+    assert "revoked_at IS NULL" in sql
+    assert "wipe_pending_at IS NULL" in sql
 
 
 def test_a_stale_connection_is_retried_once_on_a_fresh_one():
@@ -2049,6 +2093,10 @@ def test_every_statement_is_something_postgresql_can_actually_parse():
     records.take_challenge("n-parse")
     records.sweep_challenges(2000.0)
     records.list_challenges()
+    records.claim_pending("req-1", 1000.0, 60.0)
+    records.complete_pending("req-1")
+    records.take_pending("req-1")
+    records.take_pending("req-1", 1000.0)
 
     statements = [sql for sql, _ in connection.log]
     assert len(statements) >= 20, statements
