@@ -251,3 +251,16 @@ async def http_exception_handler(
         retryable=retryable,
         headers=exc.headers,
     )
+
+
+async def unhandled_exception_handler(
+    _request: Request, _exc: Exception
+) -> JSONResponse:
+    """Catch-all 500 handler returning the shared JSON envelope without leaking details."""
+    return error_response(
+        500,
+        "internal server error",
+        code="internal-error",
+        retryable=False,
+        headers={"Cache-Control": "no-store"},
+    )
