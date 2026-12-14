@@ -32,6 +32,62 @@ package app.muster.agent
 object WallpaperPolicy {
 
     /**
+     * Fallback bound (in pixels per axis) when WallpaperManager and display
+     * metrics report zero or negative dimensions, such as during locked boot.
+     */
+    const val DEFAULT_TARGET_DIMENSION: Int = 2048
+
+    /**
+     * Hard decoded pixel ceiling (16 Mi pixels, ~64 MiB in ARGB_8888).
+     *
+     * Bounds memory even when target dimensions are unusually large or an
+     * image has an extreme aspect ratio, while letting normal high-resolution
+     * wallpapers decode at `inSampleSize = 1`.
+     */
+    const val MAX_DECODE_PIXELS: Long = 16L * 1024L * 1024L
+
+    /**
+     * Choose a positive target dimension, falling back from WallpaperManager's
+     * desired minimum to display metrics and finally [DEFAULT_TARGET_DIMENSION].
+     */
+    fun targetDimension(desired: Int, display: Int): Int = when {
+        desired > 0 -> desired
+        display > 0 -> display
+        else -> DEFAULT_TARGET_DIMENSION
+    }
+
+    /**
+     * Smallest power-of-two `BitmapFactory.Options.inSampleSize` that fits both
+     * target dimensions and [maxPixels].
+     *
+     * Returns `null` when [imageWidth] or [imageHeight] is zero or negative so
+     * callers reject non-image files before allocating a bitmap.
+     */
+    fun sampleSize(
+        imageWidth: Int,
+        imageHeight: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+        maxPixels: Long = MAX_DECODE_PIXELS,
+    ): Int? {
+        if (imageWidth <= 0 || imageHeight <= 0) return null
+        val boundWidth = if (targetWidth > 0) targetWidth.toLong() else DEFAULT_TARGET_DIMENSION.toLong()
+        val boundHeight = if (targetHeight > 0) targetHeight.toLong() else DEFAULT_TARGET_DIMENSION.toLong()
+        val pixelCap = if (maxPixels > 0L) maxPixels else MAX_DECODE_PIXELS
+
+        var sample = 1
+        while (sample <= Int.MAX_VALUE / 2) {
+            val sampledWidth = (imageWidth.toLong() + sample - 1L) / sample
+            val sampledHeight = (imageHeight.toLong() + sample - 1L) / sample
+            if (sampledWidth <= boundWidth && sampledHeight <= boundHeight && sampledWidth * sampledHeight <= pixelCap) {
+                return sample
+            }
+            sample *= 2
+        }
+        return sample
+    }
+
+    /**
      * The file this is read from, under the name muster serves it by and
      * ConfigurationSteward writes it as. One spelling, so a device
      * configured over the air holds the same file as one configured by hand.

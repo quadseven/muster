@@ -278,4 +278,52 @@ class WallpaperPolicyTest {
         )
         assertTrue(outcome.toString(), outcome.toString().contains("system"))
     }
+
+    // ---- decode sizing ----------------------------------------------------
+
+    @Test
+    fun imageWithinScreenBoundsDecodesAtFullResolution() {
+        assertEquals(1, WallpaperPolicy.sampleSize(1080, 2400, 1080, 2400))
+        assertEquals(1, WallpaperPolicy.sampleSize(800, 600, 1080, 2400))
+    }
+
+    @Test
+    fun oversizedImageUsesSmallestPowerOfTwoToFitTargetBounds() {
+        assertEquals(2, WallpaperPolicy.sampleSize(2160, 4800, 1080, 2400))
+        assertEquals(4, WallpaperPolicy.sampleSize(4000, 3000, 1080, 2400))
+        assertEquals(8, WallpaperPolicy.sampleSize(8000, 6000, 1080, 2400))
+    }
+
+    @Test
+    fun extremeAspectRatioIsBoundedByTotalPixelCeiling() {
+        // 100000x500 fits a generous single-axis target but exceeds 16 Mi pixels
+        // (50,000,000 > 16,777,216), so sampleSize must still downsample.
+        assertEquals(2, WallpaperPolicy.sampleSize(100_000, 500, 100_000, 2400))
+        // 10000x10000 is 100 MP; sample=2 is 25 MP (> 16 Mi), sample=4 is 6.25 MP.
+        assertEquals(4, WallpaperPolicy.sampleSize(10_000, 10_000, 20_000, 20_000))
+    }
+
+    @Test
+    fun nonPositiveImageDimensionsReturnNull() {
+        assertNull(WallpaperPolicy.sampleSize(0, 1080, 1080, 2400))
+        assertNull(WallpaperPolicy.sampleSize(1080, 0, 1080, 2400))
+        assertNull(WallpaperPolicy.sampleSize(-1, -1, 1080, 2400))
+    }
+
+    @Test
+    fun nonPositiveTargetDimensionsFallBackToDefaultBound() {
+        // Locked boot can report zero or negative bounds; default bound is 2048.
+        assertEquals(1, WallpaperPolicy.sampleSize(2048, 2048, 0, -1))
+        assertEquals(2, WallpaperPolicy.sampleSize(4096, 4096, 0, -1))
+        assertEquals(4, WallpaperPolicy.sampleSize(8192, 8192, -10, 0))
+    }
+
+    @Test
+    fun targetDimensionFallsBackFromDesiredToDisplayToDefault() {
+        assertEquals(2160, WallpaperPolicy.targetDimension(2160, 1080))
+        assertEquals(1080, WallpaperPolicy.targetDimension(0, 1080))
+        assertEquals(1080, WallpaperPolicy.targetDimension(-1, 1080))
+        assertEquals(2048, WallpaperPolicy.targetDimension(0, 0))
+        assertEquals(2048, WallpaperPolicy.targetDimension(-1, -5))
+    }
 }

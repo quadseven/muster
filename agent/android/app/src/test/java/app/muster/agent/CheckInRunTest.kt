@@ -31,6 +31,29 @@ class CheckInRunTest {
     }
 
     @Test
+    fun outOfMemoryStepIsIsolatedAndLaterStepsStillRun() {
+        val ran = mutableListOf<String>()
+        val thrown = mutableListOf<Pair<String, Throwable>>()
+        val report = CheckInRun.run(
+            listOf(
+                CheckInRun.NamedStep("wallpaper") {
+                    ran.add("wallpaper")
+                    throw OutOfMemoryError("bitmap too large")
+                },
+                CheckInRun.NamedStep("apps") { ran.add("apps"); Fake() },
+                CheckInRun.NamedStep("install-self") { ran.add("install-self"); Fake() },
+            ),
+            onThrow = { name, error -> thrown.add(name to error) },
+        )
+        assertEquals(listOf("wallpaper", "apps", "install-self"), ran)
+        assertEquals(1, thrown.size)
+        assertEquals("wallpaper", thrown[0].first)
+        assertTrue(thrown[0].second is OutOfMemoryError)
+        assertEquals(SyncReport.Threw("wallpaper", "bitmap too large"), report.steps[0].outcome)
+        assertEquals(listOf("wallpaper: failed - bitmap too large"), report.view.concerns)
+    }
+
+    @Test
     fun concernsKeepStepAndWithinStepOrdering() {
         val report = CheckInRun.run(
             listOf(
