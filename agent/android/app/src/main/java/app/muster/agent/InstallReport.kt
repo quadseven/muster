@@ -17,12 +17,13 @@ import android.util.Log
  * but the news has to go somewhere, and a sender pointing at nothing means the
  * outcome of every install is lost.
  *
- * WHAT IT IS NOT is the thing that decides whether an install worked. The next
- * reconcile asks the PLATFORM what version is installed, which is the answer
- * that cannot go stale and cannot be missed because a process died - and for
- * muster's own package this receiver is running inside the app being replaced,
- * so it may never be delivered at all. This is a log line, deliberately, and
- * the comment is here so nobody later builds a decision on top of it.
+ * WHAT IT IS NOT is the thing that confirms an install succeeded. PackageManager
+ * is the sole confirmation of success — the answer that cannot go stale and
+ * cannot be missed because a process died (and for muster's own package this
+ * receiver is running inside the app being replaced, so it may never be
+ * delivered at all). What this receiver records is the platform's classified
+ * verdict so `AppInstallSteward` can detect signature conflicts and stop
+ * polling immediately on a terminal refusal.
  */
 class InstallReport : BroadcastReceiver() {
 
@@ -50,20 +51,20 @@ class InstallReport : BroadcastReceiver() {
                 Log.e(TAG, "install-apps: '$packageName' failed, status=$status $message")
         }
         // RECORDED, because the reason a platform refused is not recoverable
-        // any other way and one caller needs it to decide whether removing an
-        // application is justified. Inferring "it refused because the signer
-        // differs" from "it refused, and the signers differ" misdiagnoses every
-        // OTHER refusal - a full disk, a transient package-manager error - as a
-        // signature conflict, and the action that follows deletes the app's
-        // data.
-        if (packageName.isNotEmpty()) lastStatus[packageName] = status to message
+        // any other way and `AppInstallSteward` needs it both to exit polling
+        // early on terminal failures and to decide whether removing an
+        // application on a signature conflict is justified.
+        if (packageName.isNotEmpty()) {
+            lastVerdict[packageName] = InstallVerdict.classify(status, message)
+        }
     }
 
     companion object {
         private const val TAG = "muster"
 
         /**
-         * The most recent platform verdict per package, in this process.
+         * The most recent classified platform verdict per package, in this
+         * process.
          *
          * IN MEMORY DELIBERATELY. It is read seconds after it is written, by
          * the pass that committed the session, and a value that outlived the
@@ -71,12 +72,21 @@ class InstallReport : BroadcastReceiver() {
          * update ends this process, and that is the one case where no caller
          * survives to read this anyway.
          */
-        private val lastStatus = java.util.concurrent.ConcurrentHashMap<String, Pair<Int, String>>()
+        private val lastVerdict =
+            java.util.concurrent.ConcurrentHashMap<String, InstallVerdict.Verdict>()
 
         /** Forget any previous verdict, so a stale one cannot be read as this one. */
         fun forget(packageName: String) {
-            lastStatus.remove(packageName)
+            lastVerdict.remove(packageName)
         }
+
+        /** The latest classified verdict for [packageName], or Pending if none arrived. */
+        fun verdict(packageName: String): InstallVerdict.Verdict =
+            lastVerdict[packageName] ?: InstallVerdict.Verdict.Pending
+
+        /** True once the platform has reported a terminal failure for [packageName]. */
+        fun isTerminalFailure(packageName: String): Boolean =
+            InstallVerdict.isTerminalFailure(verdict(packageName))
 
         /**
          * Did the platform refuse this because the installed copy is signed by
@@ -87,13 +97,8 @@ class InstallReport : BroadcastReceiver() {
          * no verdict has arrived yet - which is NOT a refusal, and must not be
          * read as one.
          */
-        fun refusedForSignature(packageName: String): Boolean? {
-            val (status, message) = lastStatus[packageName] ?: return null
-            if (status == PackageInstaller.STATUS_SUCCESS) return false
-            return status == PackageInstaller.STATUS_FAILURE_CONFLICT ||
-                message.contains("UPDATE_INCOMPATIBLE") ||
-                message.contains("SIGNATURE")
-        }
+        fun refusedForSignature(packageName: String): Boolean? =
+            InstallVerdict.refusedForSignature(verdict(packageName))
         const val ACTION = "app.muster.agent.INSTALL_REPORT"
 
         /**

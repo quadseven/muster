@@ -313,10 +313,11 @@ class AppInstallSteward(
      * Did the install actually land, at the version asked for?
      *
      * `commit` returning true means the SESSION was committed, not that the
-     * package changed - installation is asynchronous and a refusal arrives
-     * later, through a broadcast this process is not listening for. Asking the
-     * platform what it now carries is the answer that cannot be stale, and it
-     * is what tells a refusal apart from a success.
+     * package changed - installation is asynchronous. PackageManager's
+     * `longVersionCode >= wanted` remains the sole confirmation of success so a
+     * stale broadcast never marks an unlanded install as succeeded, while a
+     * terminal failure recorded by `InstallReport` exits the loop immediately
+     * instead of sleeping the full 60 seconds.
      */
     private fun installTook(packageName: String, wanted: Long): Boolean {
         for (attempt in 1..240) {
@@ -324,10 +325,14 @@ class AppInstallSteward(
             val at = try {
                 @Suppress("DEPRECATION")
                 context.packageManager.getPackageInfo(packageName, 0).longVersionCode
-            } catch (e: PackageManager.NameNotFoundException) {
-                continue
+            } catch (_: PackageManager.NameNotFoundException) {
+                null
             }
-            if (at >= wanted) return true
+            when (InstallVerdict.pollInstall(at, wanted, InstallReport.verdict(packageName))) {
+                InstallVerdict.WaitAction.SUCCEEDED -> return true
+                InstallVerdict.WaitAction.FAILED -> return false
+                InstallVerdict.WaitAction.CONTINUE -> Unit
+            }
         }
         return false
     }
@@ -453,10 +458,9 @@ class AppInstallSteward(
     private fun uninstall(packageName: String): Boolean {
         Log.w(TAG, "install-apps: REMOVING $packageName - its data will be lost")
         return try {
-            // THE SAME SENDER THE INSTALL USES. A Device Owner uninstall needs
-            // no approval, so the result is only ever news - and the loop below
-            // asks the platform directly rather than trusting a broadcast this
-            // process may not live to receive.
+            // Forget any earlier install failure verdict before uninstalling so
+            // the poll loop below only reacts to this uninstall's outcome.
+            InstallReport.forget(packageName)
             context.packageManager.packageInstaller.uninstall(
                 packageName,
                 InstallReport.intentSender(context, packageName),
@@ -464,14 +468,26 @@ class AppInstallSteward(
             // THE CALL IS ASYNCHRONOUS, so this waits for the package to go
             // rather than assuming it did. Committing an install over a package
             // that is still present fails exactly as before, and would read as
-            // the uninstall having been pointless.
+            // the uninstall having been pointless. A terminal failure verdict
+            // exits early instead of burning the 30-second budget.
             for (attempt in 1..120) {
                 Thread.sleep(250)
-                try {
+                val present = try {
                     context.packageManager.getPackageInfo(packageName, 0)
-                } catch (e: PackageManager.NameNotFoundException) {
-                    Log.i(TAG, "install-apps: $packageName removed")
-                    return true
+                    true
+                } catch (_: PackageManager.NameNotFoundException) {
+                    false
+                }
+                when (InstallVerdict.pollUninstall(present, InstallReport.verdict(packageName))) {
+                    InstallVerdict.WaitAction.SUCCEEDED -> {
+                        Log.i(TAG, "install-apps: $packageName removed")
+                        return true
+                    }
+                    InstallVerdict.WaitAction.FAILED -> {
+                        Log.e(TAG, "install-apps: platform refused to remove $packageName")
+                        return false
+                    }
+                    InstallVerdict.WaitAction.CONTINUE -> Unit
                 }
             }
             Log.e(TAG, "install-apps: $packageName was still installed after thirty seconds")

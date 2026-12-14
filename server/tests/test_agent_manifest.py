@@ -277,6 +277,7 @@ def test_direct_boot_components_run_while_locked():
     )
     assert install_report, "InstallReport is not declared as a receiver"
     assert 'android:directBootAware="true"' in install_report.group(0)
+    assert 'android:exported="false"' in install_report.group(0)
 
 
 def test_ci_reads_every_declared_permission_back_from_the_apk():

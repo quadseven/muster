@@ -91,6 +91,7 @@ class ProvisioningManifestTest {
         val receiver = componentNamed("receiver", ".InstallReport")
         assertNotNull("InstallReport receiver is missing from AndroidManifest.xml", receiver)
         assertEquals("true", receiver!!.getAttributeNS(android, "directBootAware"))
+        assertEquals("false", receiver.getAttributeNS(android, "exported"))
     }
 
     @Test
