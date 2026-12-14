@@ -41,6 +41,24 @@ FRESHNESS = dt.timedelta(minutes=5)
 CLOCK_SKEW = dt.timedelta(minutes=5)
 
 
+class InvalidRevocationData(Exception):
+    """A stored revocation record cannot be encoded into a valid CRL."""
+
+
+def _parse_revoked_serial(raw: str) -> int:
+    try:
+        serial = int(raw, 16)
+    except (TypeError, ValueError) as exc:
+        raise InvalidRevocationData(
+            f"revoked certificate serial {raw!r} is not valid hex"
+        ) from exc
+    if serial <= 0:
+        raise InvalidRevocationData(
+            f"revoked certificate serial {raw!r} must be positive"
+        )
+    return serial
+
+
 @dataclass(frozen=True)
 class Artifact:
     content: bytes
@@ -72,12 +90,13 @@ class Responder:
         this_update = now - CLOCK_SKEW
         next_update = now + self._freshness
         statuses = self._kith.unexpired_revocations(now)
+        revoked = [
+            (_parse_revoked_serial(status.certificate.serial), status.revoked_at)
+            for status in statuses
+            if status.revoked_at is not None
+        ]
         content = self._authority.crl(
-            [
-                (int(status.certificate.serial, 16), status.revoked_at)
-                for status in statuses
-                if status.revoked_at is not None
-            ],
+            revoked,
             this_update=this_update,
             next_update=next_update,
         )

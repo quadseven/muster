@@ -40,7 +40,9 @@ def _cache_headers(artifact: revocation.Artifact) -> dict[str, str]:
     """
     if artifact.next_update is None or artifact.produced_at is None:
         return {"Cache-Control": "no-store"}
-    max_age = int((artifact.next_update - artifact.produced_at).total_seconds())
+    max_age = max(
+        0, int((artifact.next_update - artifact.produced_at).total_seconds())
+    )
     return {
         "Cache-Control": f"public, max-age={max_age}, must-revalidate",
         "Expires": format_datetime(artifact.next_update, usegmt=True),
@@ -65,7 +67,7 @@ def register(app: FastAPI, state: State) -> None:
     async def crl(_request: Request) -> Response:
         try:
             artifact = await run_in_threadpool(_responder().crl)
-        except kith_store.Unreachable as exc:
+        except (kith_store.Unreachable, revocation.InvalidRevocationData) as exc:
             # AN EMPTY CRL IS AN AUTHORITATIVE LIE. During a store outage the
             # only safe answer is no artifact, so a cache cannot replace a
             # previously complete list with a freshly signed empty one.

@@ -12,6 +12,7 @@ import base64
 import datetime as dt
 import urllib.parse
 
+import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -161,3 +162,86 @@ def test_ocsp_routes_offload_to_threadpool(monkeypatch):
     assert post_resp.headers["content-type"] == "application/ocsp-response"
     assert get_resp.headers["content-type"] == "application/ocsp-response"
     assert calls == [("ocsp", request_der), ("ocsp", request_der)]
+
+
+def _record_revoked_serial(kith: kith_store.Kith, key_id: str, serial: str) -> None:
+    kith.issued(
+        kith_store.Device(
+            key_id=key_id,
+            fingerprint="AAAA-AAAA",
+            name="pixel",
+            first_seen=NOW,
+            last_seen=NOW,
+        ),
+        kith_store.Certificate(
+            serial=serial,
+            request_id=f"req-{serial}",
+            not_before=NOW - dt.timedelta(days=1),
+            not_after=NOW + dt.timedelta(days=89),
+            issued_at=NOW,
+            certificate_pem="pem",
+        ),
+    )
+    kith.flush()
+    kith.set_revoked(key_id, True)
+
+
+@pytest.mark.parametrize("bad_serial", ["not-hex", "0", "-1"])
+def test_crl_fails_closed_on_corrupt_or_non_positive_serial(bad_serial):
+    """Corrupt or non-positive revoked serials must raise instead of being dropped."""
+    authority = Authority.create(
+        "muster test CA", clock=lambda: NOW - dt.timedelta(days=1)
+    )
+    kith = kith_store.Kith(kith_store.MemoryRecords(), clock=lambda: NOW)
+    _record_revoked_serial(kith, "a" * 64, "1A")
+    _record_revoked_serial(kith, "b" * 64, bad_serial)
+    responder = revocation.Responder(authority, kith, clock=lambda: NOW)
+
+    with pytest.raises(revocation.InvalidRevocationData):
+        responder.crl()
+
+
+@pytest.mark.parametrize("bad_serial", ["not-hex", "0", "-1"])
+def test_crl_route_returns_503_and_records_telemetry_on_invalid_serial(
+    bad_serial, monkeypatch
+):
+    """GET / CRL route fails closed with 503 no-store on invalid revocation data."""
+    authority, state, app = _revocation_app()
+    _record_revoked_serial(state.kith, "b" * 64, bad_serial)
+    events = []
+    counts = []
+    monkeypatch.setattr(
+        routes_revocation.telemetry,
+        "event",
+        lambda message, **fields: events.append((message, fields)),
+    )
+    monkeypatch.setattr(state.telemetry, "count", counts.append)
+    crl_url = urllib.parse.urlsplit(authority.crl_url)
+
+    with TestClient(app) as client:
+        response = client.get(
+            crl_url.path or "/",
+            headers={"host": crl_url.hostname or ""},
+        )
+
+    assert response.status_code == 503
+    assert response.headers["cache-control"] == "no-store"
+    assert len(events) == 1
+    assert events[0][0] == "the CRL could not be built"
+    assert events[0][1]["surface"] == "crl"
+    assert counts == ["revocation.crl.unreachable"]
+
+
+def test_cache_headers_clamps_negative_max_age_to_zero():
+    """next_update < produced_at must emit max-age=0 rather than a negative value."""
+    artifact = revocation.Artifact(
+        content=b"der",
+        this_update=NOW - dt.timedelta(minutes=5),
+        next_update=NOW - dt.timedelta(seconds=30),
+        produced_at=NOW,
+    )
+
+    headers = _cache_headers(artifact)
+
+    assert headers["Cache-Control"] == "public, max-age=0, must-revalidate"
+
