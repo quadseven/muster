@@ -242,12 +242,21 @@ object RestrictionPolicy {
      *
      * @param inForce restrictions actually in effect on the device
      * @param setByUs restrictions this admin has recorded as its own
+     * @param protectedKeys restriction keys requested by a sibling policy (such as
+     *   [TelephonyPolicy]) that must not be cleared by this plan
      */
-    fun plan(desired: Desired, inForce: Set<String>, setByUs: Set<String>): Plan {
+    fun plan(
+        desired: Desired,
+        inForce: Set<String>,
+        setByUs: Set<String>,
+        protectedKeys: Set<String> = emptySet(),
+    ): Plan {
         val add = desired.keys.filterNot { it in inForce }
-        // Only ever withdraw from the managed vocabulary, and only what muster
-        // itself put there.
-        val clear = MANAGED.values.filter { it in setByUs && it !in desired.keys }
+        // Only ever withdraw from the managed vocabulary, only what muster
+        // itself put there, and never what a sibling policy still asks for.
+        val clear = MANAGED.values.filter {
+            it in setByUs && it !in desired.keys && it !in protectedKeys
+        }
         return Plan(add = add, clear = clear, refused = desired.refused)
     }
 }

@@ -379,4 +379,35 @@ class BootPlanTest {
         assertTrue(names.all { it.isNotBlank() })
         assertTrue(names.toSet().size == names.size)
     }
+
+    @Test
+    fun restrictionAndTelephonyStewardsCoordinateClearingWithSiblingFile() {
+        val restriction = readCode("RestrictionSteward.kt")
+        assertTrue(
+            "RestrictionSteward must read sibling telephony file via TelephonyPolicy.FILE_NAME",
+            restriction.contains("TelephonyPolicy.FILE_NAME"),
+        )
+        assertTrue(
+            "RestrictionSteward must pass protectedKeys to RestrictionPolicy.plan",
+            restriction.contains("protectedKeys ="),
+        )
+        assertTrue(
+            "RestrictionSteward must fail closed on IOException using TelephonyPolicy.MANAGED.values.toSet()",
+            restriction.contains("TelephonyPolicy.MANAGED.values.toSet()"),
+        )
+
+        val telephony = readCode("TelephonySteward.kt")
+        assertTrue(
+            "TelephonySteward must read sibling restrictions file via RestrictionPolicy.FILE_NAME",
+            telephony.contains("RestrictionPolicy.FILE_NAME"),
+        )
+        assertTrue(
+            "TelephonySteward must pass protectedKeys to TelephonyPolicy.plan",
+            telephony.contains("protectedKeys ="),
+        )
+        assertTrue(
+            "TelephonySteward must fail closed on IOException using RestrictionPolicy.MANAGED.values.toSet()",
+            telephony.contains("RestrictionPolicy.MANAGED.values.toSet()"),
+        )
+    }
 }

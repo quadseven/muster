@@ -192,9 +192,14 @@ gets recorded - AOSP has no user restriction that refuses an INCOMING call,
 and voicemail is a service the CARRIER'S network provides, not anything
 running on the handset. No restriction is a lever for either. Incoming calls
 have one other route on the handset, the call screener behind `block-incoming`
-in [the telephony file](#the-telephony-file); voicemail has none. What
-actually stops voicemail, and the calls the screener is never shown, is one
-of:
+in [the telephony file](#the-telephony-file); voicemail has none. Combining
+`DISALLOW_OUTGOING_CALLS` in `restrictions` with `block-incoming` in
+`telephony` is safe: outgoing-call blocking is the union of
+`DISALLOW_OUTGOING_CALLS` and `block-outgoing`, so `no_outgoing_calls` stays
+active whenever either file asks for it and is cleared only when neither file
+does and any present sibling file is readable (if a sibling file exists on disk
+but cannot be read, the steward fails closed and keeps the key active). What
+actually stops voicemail, and the calls the screener is never shown, is one of:
 
 - dropping voice from the line entirely at the carrier, for a data-only SIM
 - deactivating conditional call forwarding on the handset itself (the
@@ -340,10 +345,13 @@ The same distinction as the restrictions file, and the same reason: a first
 boot on an unconfigured device must not be indistinguishable from a deliberate
 instruction to withdraw.
 
-Reconciling goes **both ways**. A `block-outgoing` line deleted from the file
-has `no_outgoing_calls` cleared at the next boot. Policy that only ever adds
-is a ratchet, and the only way to undo a ratchet on a Device Owner is a
-factory reset.
+Reconciling goes **both ways**. Outgoing-call blocking is the union of
+`block-outgoing` in `telephony` and `DISALLOW_OUTGOING_CALLS` in `restrictions`:
+`no_outgoing_calls` stays active while either file requests it, and is cleared
+at the next boot once neither file requests it and any present sibling file is
+readable (if a sibling file exists on disk but cannot be read, the steward fails
+closed and keeps the key active). Policy that only ever adds is a ratchet, and
+the only way to undo a ratchet on a Device Owner is a factory reset.
 
 ### What the status screen shows
 
