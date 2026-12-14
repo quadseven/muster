@@ -253,10 +253,8 @@ class PolicyComplianceActivity : Activity() {
             ).toString()
         }
 
-        private fun serverUrl(appContext: Context): String {
-            val file = File(appContext.createDeviceProtectedStorageContext().filesDir, "server-url")
-            return if (file.isFile) file.readText().trim() else ""
-        }
+        private fun serverUrl(appContext: Context): String =
+            FileHandover(appContext).serverUrl() ?: ""
 
         private fun logWorkerError(t: Throwable) {
             val kind = t.javaClass.simpleName.ifEmpty { "Throwable" }

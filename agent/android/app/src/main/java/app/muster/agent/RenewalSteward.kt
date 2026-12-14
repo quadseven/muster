@@ -7,14 +7,15 @@ class RenewalSteward(private val context: Context) {
 
     fun reconcile(): RenewalFlow.Move {
         val store = FileIdentityStore(context)
-        if (!store.hasIdentity()) return RenewalFlow.Move.NotDue
-        val dates = store.certificateDates()
+        val snapshot = store.snapshot()
+        if (!snapshot.hasIdentity) return RenewalFlow.Move.NotDue
+        val dates = snapshot.dates
             ?: return RenewalFlow.Move.Failed(
                 "could not read this device's identity certificate; re-enroll this device with a pairing code"
             )
         val stance = EnrollmentEligibility.stanceOf(
             dates = dates,
-            renewAfter = EnrollmentEligibility.parseIsoEpoch(store.renewAfter()),
+            renewAfter = EnrollmentEligibility.parseIsoEpoch(snapshot.renewAfter),
             now = System.currentTimeMillis() / 1000,
         )
         if (!RenewalFlow.asks(stance)) {

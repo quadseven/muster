@@ -8,7 +8,6 @@ import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
-import java.io.File
 import java.util.concurrent.Executors
 
 /**
@@ -72,10 +71,7 @@ class EnrollActivity : Activity() {
      * A hostname baked into an APK is one that cannot change without a release,
      * and on a Device Owner app a release eventually means a factory reset.
      */
-    private fun serverBaseUrl(): String {
-        val file = File(createDeviceProtectedStorageContext().filesDir, "server-url")
-        return if (file.isFile) file.readText().trim() else ""
-    }
+    private fun serverBaseUrl(): String = FileHandover(this).serverUrl() ?: ""
 
     // A BLOCK body, not an expression one. `handle` reaches itself through the
     // Retry branch, and an inferred return type on a recursive function is
