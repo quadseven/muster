@@ -2073,5 +2073,193 @@ def test_console_polling_never_overlaps_under_2500ms_slow_responses():
     assert summary["devicesMaxInFlight"] == 1
 
 
+# ---- OIDC boundary error normalization ------------------------------------
+
+
+def _assert_session_cookies_cleared(response) -> None:
+    headers = response.headers.get_list("set-cookie")
+    assert any(
+        h.startswith(f"{console.SESSION_COOKIE}=") and "Max-Age=0" in h
+        for h in headers
+    ), headers
+    assert any(
+        h.startswith(f"{console.RENEWAL_COOKIE}=") and "Max-Age=0" in h
+        for h in headers
+    ), headers
+
+
+def _raw_token_body_transport(provider, raw_body: bytes) -> httpx.MockTransport:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if str(request.url).startswith(TOKEN_URL):
+            return httpx.Response(
+                200,
+                content=raw_body,
+                headers={"content-type": "application/json"},
+            )
+        return provider.handler(request)
+
+    return httpx.MockTransport(handle)
+
+
+def test_callback_with_non_ascii_state_returns_403_and_clears_cookies(
+    client, state, provider
+):
+    started = client.get("/auth/signin", follow_redirects=False)
+    assert started.status_code == 303
+
+    refused = client.get(
+        "/auth/callback?code=an-authorization-code&state=%C3%A9",
+        follow_redirects=False,
+    )
+
+    assert refused.status_code == 403
+    _assert_session_cookies_cleared(refused)
+    assert any(
+        h.startswith(f"{console.FLOW_COOKIE}=") and "Max-Age=0" in h
+        for h in refused.headers.get_list("set-cookie")
+    )
+    assert "custom.muster.auth.signin.refused:1|c|#reason:no-such-flow" in (
+        state.telemetry.sent
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"state": "s", "nonce": "n"},
+        {"state": "s", "verifier": "v"},
+        ["not", "an", "object"],
+    ],
+)
+def test_callback_with_malformed_sealed_flow_cookie_returns_403(provider, payload):
+    from cryptography.fernet import Fernet
+
+    seal = Fernet(Fernet.generate_key())
+    state = build_state(
+        provider,
+        sign_in=provider.sign_in(clock=lambda: 1000.0, flow_seal=seal),
+    )
+    client = TestClient(create_app(state))
+    sealed = seal.encrypt_at_time(json.dumps(payload).encode("utf-8"), 1000).decode()
+    client.cookies.set(console.FLOW_COOKIE, sealed, path="/auth")
+
+    refused = client.get(
+        "/auth/callback?code=an-authorization-code&state=s",
+        follow_redirects=False,
+    )
+
+    assert refused.status_code == 403
+    _assert_session_cookies_cleared(refused)
+    assert "custom.muster.auth.signin.refused:1|c|#reason:no-such-flow" in (
+        state.telemetry.sent
+    )
+
+
+@pytest.mark.parametrize("raw_body", [b"[]", b"null", b"123"])
+def test_non_object_token_response_refuses_callback_and_degrades_renewal(
+    provider, raw_body
+):
+    state = build_state(
+        provider,
+        sign_in=provider.sign_in(
+            transport=_raw_token_body_transport(provider, raw_body)
+        ),
+    )
+    client = TestClient(create_app(state))
+    started = client.get("/auth/signin", follow_redirects=False)
+    code, flow = provider.redeem(started.headers["location"])
+
+    refused = client.get(
+        f"/auth/callback?code={code}&state={urllib.parse.quote(flow)}",
+        follow_redirects=False,
+    )
+    assert refused.status_code == 403
+    assert "custom.muster.auth.signin.refused:1|c|#reason:malformed-token" in (
+        state.telemetry.sent
+    )
+
+    client.cookies.set(console.SESSION_COOKIE, provider.id_token(expires_in=-60))
+    client.cookies.set(console.RENEWAL_COOKIE, "renewal-handle")
+    session = client.get("/v1/session")
+    assert session.status_code == 200
+    assert session.json()["signed_in"] is False
+    _assert_session_cookies_cleared(session)
+    assert "custom.muster.auth.session.refused:1|c|#reason:malformed-token" in (
+        state.telemetry.sent
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_refresh",
+    ["val\r\nSet-Cookie: evil=1", "val\u2603snowman"],
+)
+def test_unsafe_refresh_token_refuses_callback_and_degrades_renewal(
+    client, state, provider, bad_refresh
+):
+    provider.refresh_token = bad_refresh
+    started = client.get("/auth/signin", follow_redirects=False)
+    code, flow = provider.redeem(started.headers["location"])
+
+    refused = client.get(
+        f"/auth/callback?code={code}&state={urllib.parse.quote(flow)}",
+        follow_redirects=False,
+    )
+    assert refused.status_code == 403
+    assert bad_refresh not in refused.text
+    assert "custom.muster.auth.signin.refused:1|c|#reason:malformed-token" in (
+        state.telemetry.sent
+    )
+
+    client.cookies.set(console.SESSION_COOKIE, provider.id_token(expires_in=-60))
+    client.cookies.set(console.RENEWAL_COOKIE, "renewal-handle")
+    session = client.get("/v1/session")
+    assert session.status_code == 200
+    assert session.json()["signed_in"] is False
+    _assert_session_cookies_cleared(session)
+    assert "custom.muster.auth.session.refused:1|c|#reason:malformed-token" in (
+        state.telemetry.sent
+    )
+
+
+@pytest.mark.parametrize("bad_kid", [[1], {"a": 1}])
+def test_jwks_unhashable_kid_does_not_500_session_or_renewal(provider, bad_kid):
+    valid_entry = provider.jwks()["keys"][0]
+    provider.jwks = lambda: {"keys": [{"kty": "RSA", "kid": bad_kid}, valid_entry]}
+    state = build_state(provider)
+    client = TestClient(create_app(state))
+
+    client.cookies.set(console.SESSION_COOKIE, provider.id_token())
+    active = client.get("/v1/session")
+    assert active.status_code == 200
+    assert active.json()["signed_in"] is True
+
+    client.cookies.set(console.SESSION_COOKIE, provider.id_token(expires_in=-60))
+    client.cookies.set(console.RENEWAL_COOKIE, "renewal-handle")
+    renewed = client.get("/v1/session")
+    assert renewed.status_code == 200
+    assert renewed.json()["signed_in"] is True
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["val\r\nSet-Cookie: evil=1", "val\u2603snowman"],
+)
+def test_set_session_cookies_refuses_unsafe_values_without_mutating_response(bad_value):
+    from fastapi.responses import Response
+
+    from muster.administrator import Outcome, Refused, Tokens
+
+    response = Response()
+    with pytest.raises(Refused) as refused:
+        console.set_session_cookies(
+            response,
+            Tokens(session="valid-session-value", renewal=bad_value),
+            secure=False,
+        )
+    assert refused.value.outcome is Outcome.MALFORMED
+    assert response.headers.getlist("set-cookie") == []
+
+
+
 
 

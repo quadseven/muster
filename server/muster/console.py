@@ -38,6 +38,7 @@ import pathlib
 import secrets
 import urllib.parse
 from dataclasses import dataclass
+from http.cookies import CookieError
 from typing import TYPE_CHECKING
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -160,6 +161,14 @@ def cross_origin_refusal(request: Request, base_url: str) -> str:
     return ""
 
 
+def _validate_cookie_value(value: str) -> None:
+    if not admin_module.is_cookie_safe(value):
+        raise admin_module.Refused(
+            admin_module.Outcome.MALFORMED,
+            "the identity provider returned a token that cannot be stored in a cookie",
+        )
+
+
 def set_session_cookies(
     response: Response, tokens: admin_module.Tokens, *, secure: bool
 ) -> None:
@@ -172,23 +181,35 @@ def set_session_cookies(
     cross-site with the cookie attached, because Lax does send cookies on
     top-level GET navigation.
     """
-    response.set_cookie(
-        SESSION_COOKIE,
-        tokens.session,
-        httponly=True,
-        secure=secure,
-        samesite="lax",
-        path="/",
-    )
+    _validate_cookie_value(tokens.session)
     if tokens.renewal:
-        response.set_cookie(
-            RENEWAL_COOKIE,
-            tokens.renewal,
+        _validate_cookie_value(tokens.renewal)
+    staged = Response()
+    try:
+        staged.set_cookie(
+            SESSION_COOKIE,
+            tokens.session,
             httponly=True,
             secure=secure,
             samesite="lax",
             path="/",
         )
+        if tokens.renewal:
+            staged.set_cookie(
+                RENEWAL_COOKIE,
+                tokens.renewal,
+                httponly=True,
+                secure=secure,
+                samesite="lax",
+                path="/",
+            )
+    except (CookieError, UnicodeEncodeError) as exc:
+        raise admin_module.Refused(
+            admin_module.Outcome.MALFORMED,
+            "the identity provider returned a token that cannot be stored in a cookie",
+        ) from exc
+    for value in staged.headers.getlist("set-cookie"):
+        response.headers.append("set-cookie", value)
 
 
 def clear_session_cookies(response: Response, *, secure: bool) -> None:
@@ -262,7 +283,11 @@ class AdministratorMiddleware(BaseHTTPMiddleware):
         if handler_set_the_session:
             return response
         if renewed is not None:
-            set_session_cookies(response, renewed, secure=self.state.cookie_secure)
+            try:
+                set_session_cookies(response, renewed, secure=self.state.cookie_secure)
+            except admin_module.Refused as refused:
+                if self._note(refused, "session renewal refused"):
+                    clear_session_cookies(response, secure=self.state.cookie_secure)
         elif clear:
             # A session that cannot be verified is cleared rather than left to
             # fail on every subsequent request. Without this a cookie from a
@@ -540,13 +565,13 @@ def _register_sign_in_routes(app: FastAPI, state: "State") -> None:
             )
         try:
             person, tokens = await state.sign_in.finish(code, flow, sealed)
+            response = RedirectResponse("/", status_code=303)
+            set_session_cookies(response, tokens, secure=state.cookie_secure)
         except admin_module.Refused as refused:
             return _refusal(state, refused.outcome, str(refused))
 
         state.telemetry.count("auth.signin.completed")
         telemetry.event("administrator signed in", actor=person.subject)
-        response = RedirectResponse("/", status_code=303)
-        set_session_cookies(response, tokens, secure=state.cookie_secure)
         _clear_flow_cookie(response, secure=state.cookie_secure)
         return response
 

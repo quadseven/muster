@@ -282,6 +282,32 @@ def _b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
+def _non_empty_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def is_cookie_safe(value: str) -> bool:
+    """True when every character can be serialized into an HTTP cookie header
+    without raising CookieError (control characters) or UnicodeEncodeError
+    (characters outside Latin-1)."""
+    return all(
+        0x20 <= ord(ch) <= 0xFF and not (0x7F <= ord(ch) <= 0x9F)
+        for ch in value
+    )
+
+
+def _validated_renewal(granted: dict) -> str | None:
+    raw = granted.get("refresh_token")
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str) and is_cookie_safe(raw):
+        return raw
+    raise Refused(
+        Outcome.MALFORMED,
+        "the provider returned an unusable refresh token",
+    )
+
+
 class _NotOursToClose(httpx.AsyncBaseTransport):
     """Pass requests to a transport somebody else owns.
 
@@ -440,19 +466,28 @@ class SignIn:
             Outcome.NO_SUCH_FLOW,
             "this sign-in did not start here, or it took too long",
         )
-        if not sealed or not state:
+        if _non_empty_str(sealed) is None or _non_empty_str(state) is None:
             raise refused
         try:
             opened = json.loads(
                 self._flow_seal.decrypt_at_time(
-                    sealed.encode(), int(FLOW_TTL_S), int(self.clock())
+                    sealed.encode("utf-8"), int(FLOW_TTL_S), int(self.clock())
                 )
             )
         except (InvalidToken, ValueError) as error:
             raise refused from error
-        if not hmac.compare_digest(str(opened.get("state", "")), state):
+        if not isinstance(opened, dict):
             raise refused
-        return _Flow(state=state, verifier=opened["verifier"], nonce=opened["nonce"])
+        expected_state = _non_empty_str(opened.get("state"))
+        verifier = _non_empty_str(opened.get("verifier"))
+        nonce = _non_empty_str(opened.get("nonce"))
+        if expected_state is None or verifier is None or nonce is None:
+            raise refused
+        if not hmac.compare_digest(
+            expected_state.encode("utf-8"), state.encode("utf-8")
+        ):
+            raise refused
+        return _Flow(state=state, verifier=verifier, nonce=nonce)
 
     # ---- finishing --------------------------------------------------------
 
@@ -522,9 +557,13 @@ class SignIn:
         administrator, tokens = await self._session_from(
             granted, expect_nonce=None
         )
-        return administrator, Tokens(
-            session=tokens.session, renewal=tokens.renewal or renewal_token
-        )
+        renewal = tokens.renewal or renewal_token
+        if renewal and not is_cookie_safe(renewal):
+            raise Refused(
+                Outcome.MALFORMED,
+                "the session renewal token cannot be stored in a cookie",
+            )
+        return administrator, Tokens(session=tokens.session, renewal=renewal)
 
     def _seal_renewal(
         self, administrator: Administrator, tokens: Tokens, now: float
@@ -706,15 +745,20 @@ class SignIn:
                 "callback URL, or retry sign-in",
             )
         try:
-            return response.json()
+            body = response.json()
         except ValueError as exc:
             raise Refused(Outcome.MALFORMED, "the token response was not JSON") from exc
+        if not isinstance(body, dict):
+            raise Refused(
+                Outcome.MALFORMED, "the token response was not a JSON object"
+            )
+        return body
 
     async def _session_from(
         self, granted: dict, expect_nonce: str | None
     ) -> tuple[Administrator, Tokens]:
-        token = granted.get("id_token") or ""
-        if not token:
+        token = _non_empty_str(granted.get("id_token"))
+        if token is None:
             raise Refused(
                 Outcome.MALFORMED,
                 "the provider returned no id token - check that the client is "
@@ -728,9 +772,8 @@ class SignIn:
             # authorization code produces.
             raise Refused(Outcome.WRONG_NONCE, "this token belongs to another sign-in")
         self._require_administrator(administrator)
-        return administrator, Tokens(
-            session=token, renewal=granted.get("refresh_token") or None
-        )
+        renewal = _validated_renewal(granted)
+        return administrator, Tokens(session=token, renewal=renewal)
 
     # ---- checking a session ------------------------------------------------
 
@@ -764,8 +807,8 @@ class SignIn:
                 Outcome.MALFORMED,
                 "the session token header could not be read; sign in again",
             ) from exc
-        kid = header.get("kid")
-        if not kid:
+        kid = _non_empty_str(header.get("kid"))
+        if kid is None:
             raise Refused(Outcome.MALFORMED, "the token names no signing key")
         key = await self._signing_key(kid)
 
@@ -832,8 +875,8 @@ class SignIn:
             raise Refused(
                 Outcome.MALFORMED, f"this is a {purpose} token, not a sign-in"
             )
-        subject = claims.get("sub") or ""
-        if not subject:
+        subject = _non_empty_str(claims.get("sub"))
+        if subject is None:
             raise Refused(Outcome.MALFORMED, "the token names no subject")
         return (
             Administrator(
@@ -923,7 +966,7 @@ class SignIn:
         self._keys = {
             key["kid"]: key
             for key in keys
-            if isinstance(key, dict) and key.get("kid")
+            if isinstance(key, dict) and _non_empty_str(key.get("kid")) is not None
         }
 
     def end_session_url(self, after: str) -> str:
