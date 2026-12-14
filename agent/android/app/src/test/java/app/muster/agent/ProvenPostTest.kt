@@ -600,4 +600,25 @@ class ProvenPostTest {
         assertEquals(ProvenExchange.Outcome.Answered(408, nonExpiredBody), outcome)
         assertEquals(listOf(ProvenExchange.CHALLENGE_PATH, path), transport.paths)
     }
+
+    @Test
+    fun aPayloadCopyFailureReturnsCannotSignWithoutSendingProof() {
+        val transport = FakeTransport()
+        val inconsistentPayload = object : JSONObject() {
+            private var gets = 0
+            override fun get(name: String): Any {
+                gets += 1
+                if (gets > 1) throw JSONException("missing key")
+                return super.get(name)
+            }
+        }.put("name", "wallpaper")
+
+        val outcome = ProvenExchange(transport, FakeIdentity()).post(path, inconsistentPayload)
+
+        assertEquals(
+            ProvenExchange.Outcome.CannotSign("could not sign muster's nonce (unreadable server reply)"),
+            outcome,
+        )
+        assertEquals(listOf(ProvenExchange.CHALLENGE_PATH), transport.paths)
+    }
 }

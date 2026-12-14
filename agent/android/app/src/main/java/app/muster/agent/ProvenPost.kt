@@ -117,11 +117,15 @@ class ProvenExchange(
             } catch (e: Exception) {
                 return Outcome.CannotSign("$SIGNING_FAILED (${describeFailure(e)})")
             }
-            val body = copyJsonObject(fields)
-                .put("nonce", nonce)
-                .put("signature_b64", signature)
-                .put("certificate_pem", certificate)
-                .put("proof_version", PROOF_VERSION)
+            val body = try {
+                copyJsonObject(fields)
+                    .put("nonce", nonce)
+                    .put("signature_b64", signature)
+                    .put("certificate_pem", certificate)
+                    .put("proof_version", PROOF_VERSION)
+            } catch (e: Exception) {
+                return Outcome.CannotSign("$SIGNING_FAILED (${describeFailure(e)})")
+            }
             val reply = try {
                 send(path, body.toString())
             } catch (e: Exception) {
