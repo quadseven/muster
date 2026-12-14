@@ -11,6 +11,7 @@ device_channel.py with the other routes that call `_proven_device`.
 from __future__ import annotations
 
 import datetime as dt
+import math
 import os
 from typing import TYPE_CHECKING, Callable
 
@@ -687,14 +688,22 @@ def _unrecorded(state: State) -> list[dict]:
 
 def _report_freshness(
     report: kith_store.Report | kith_store.ReportSummary | None,
-    interval_s: int | None,
+    interval_s: int | float | None,
     now: dt.datetime,
 ) -> str:
     """Use the report's receipt time. A later check-in may omit its report."""
-    if report is None or not interval_s or report.received_at > now:
+    if (
+        report is None
+        or interval_s is None
+        or isinstance(interval_s, bool)
+        or (isinstance(interval_s, float) and not math.isfinite(interval_s))
+        or interval_s <= 0
+        or report.received_at > now
+    ):
         return "unknown"
-    threshold = dt.timedelta(seconds=interval_s * CHECK_IN_STALE_AFTER_PERIODS)
-    return "stale" if now - report.received_at > threshold else "fresh"
+    elapsed_s = (now - report.received_at).total_seconds()
+    threshold_s = interval_s * CHECK_IN_STALE_AFTER_PERIODS
+    return "stale" if elapsed_s > threshold_s else "fresh"
 
 
 def _member(

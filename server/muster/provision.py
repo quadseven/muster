@@ -212,6 +212,12 @@ def _parse_accounts(account_dump: str) -> tuple:
     return tuple(sorted(set(re.findall(r"Account \{name=([^,]+),", account_dump))))
 
 
+def _parse_sdk(raw: str) -> int:
+    """Parse an ASCII integer SDK level, returning 0 when absent or non-ASCII."""
+    stripped = raw.strip()
+    return int(stripped) if stripped.isascii() and stripped.isdigit() else 0
+
+
 def preflight(adb: Adb, serial: str) -> Preflight:
     """Can this device be provisioned right now?
 
@@ -235,8 +241,7 @@ def preflight(adb: Adb, serial: str) -> Preflight:
             "on the screen.",
         )
 
-    sdk_raw = adb.shell(serial, "getprop ro.build.version.sdk").strip()
-    sdk = int(sdk_raw) if sdk_raw.isdigit() else 0
+    sdk = _parse_sdk(adb.shell(serial, "getprop ro.build.version.sdk"))
     if sdk and sdk < MIN_SDK:
         return Preflight(
             Verdict.API_TOO_OLD,
@@ -319,7 +324,9 @@ def installed_package(adb: Adb, serial: str, package: str) -> Installed:
             version_name = line.split("=", 1)[1].strip()
         elif line.startswith("versionCode=") and not version_code:
             # `versionCode=107 minSdk=29 targetSdk=36` - take the first field.
-            version_code = line.split("=", 1)[1].split()[0].strip()
+            parts = line.split("=", 1)[1].split()
+            if parts:
+                version_code = parts[0].strip()
     return Installed(package=package, version_name=version_name, version_code=version_code)
 
 
@@ -345,12 +352,11 @@ def device_state(adb: Adb, serial: str, packages: tuple = ()) -> DeviceState:
     a wipe that did not clear an account. Reading the device afterwards is the
     only answer that cannot be stale.
     """
-    sdk_raw = adb.shell(serial, "getprop ro.build.version.sdk").strip()
     return DeviceState(
         serial=serial,
         owner=_parse_owner(adb.shell(serial, "dumpsys device_policy")),
         packages=tuple(installed_package(adb, serial, p) for p in packages),
-        sdk=int(sdk_raw) if sdk_raw.isdigit() else 0,
+        sdk=_parse_sdk(adb.shell(serial, "getprop ro.build.version.sdk")),
     )
 
 

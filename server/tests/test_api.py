@@ -835,6 +835,36 @@ def test_an_ordinary_ttl_still_mints(client, state):
     assert state.enrollment.codes[response.json()["code"]].ttl_s == 120.0
 
 
+@pytest.mark.parametrize("raw_ttl,expected", [("60", 60.0), ("300.0", 300.0)])
+def test_integer_and_float_ttls_still_mint(client, state, raw_ttl, expected):
+    response = client.post(
+        "/v1/enroll/codes",
+        content=b'{"ttl_s": ' + raw_ttl.encode() + b"}",
+        headers={"content-type": "application/json"},
+        cookies=ADMIN,
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["ttl_s"] == expected
+    assert state.enrollment.codes[response.json()["code"]].ttl_s == expected
+
+
+@pytest.mark.parametrize("raw_bool", ["true", "false"])
+def test_boolean_ttl_is_rejected_with_422_and_mints_nothing(state, raw_bool):
+    client = pooled_client(state, raise_server_exceptions=False)
+    client.cookies.update(ADMIN)
+    response = client.post(
+        "/v1/enroll/codes",
+        content=b'{"ttl_s": ' + raw_bool.encode() + b"}",
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 422, response.text
+    body = response.json()
+    assert body["code"] == "validation-error"
+    assert isinstance(body["detail"], list)
+    assert all("input" not in item for item in body["detail"])
+    assert state.enrollment.codes == {}
+
+
 def test_a_reused_code_is_409(client):
     code = client.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
     csr_pem, _ = _csr_pem()
@@ -1556,6 +1586,36 @@ def test_report_freshness_uses_report_time_not_last_seen(state, monkeypatch):
     state.kith.seen(device_id, interval_s=900)
     state.kith.flush()
     assert_freshness("stale")
+
+
+@pytest.mark.parametrize(
+    "interval_s,elapsed_s,expected",
+    [
+        (None, 10, "unknown"),
+        (False, 10, "unknown"),
+        (True, 10, "unknown"),
+        (0, 10, "unknown"),
+        (-900, 10, "unknown"),
+        (float("nan"), 10, "unknown"),
+        (float("inf"), 10, "unknown"),
+        (float("-inf"), 10, "unknown"),
+        (10**18, 10, "fresh"),
+        (10**400, 10, "fresh"),
+        (1e308, 10, "fresh"),
+        (900, 1800, "fresh"),
+        (900, 1801, "stale"),
+    ],
+)
+def test_report_freshness_guards_invalid_huge_and_boundary_intervals(
+    monkeypatch, interval_s, elapsed_s, expected
+):
+    from muster import routes_kith
+
+    monkeypatch.setattr(routes_kith, "CHECK_IN_STALE_AFTER_PERIODS", 2)
+    received = dt.datetime(2026, 8, 18, 12, 0, 0, tzinfo=dt.timezone.utc)
+    now = received + dt.timedelta(seconds=elapsed_s)
+    report = kith_store.ReportSummary(received_at=received)
+    assert routes_kith._report_freshness(report, interval_s, now) == expected
 
 
 _INSTALL_OK_STEPS = [{"name": "install-apps", "outcome": "ok", "concerns": []}]
@@ -4905,6 +4965,47 @@ def test_asset_upload_requires_an_administrator_session(state, tmp_path):
     state.assets = _asset_store(tmp_path)
     response = pooled_client(state).put("/v1/assets/new.png", content=b"x")
     assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "raw_headers",
+    [
+        [(b"content-length", b"-1")],
+        [(b"content-length", b"abc")],
+        [(b"content-length", "\u00b2".encode())],
+        [(b"content-length", b"10"), (b"content-length", b"10")],
+        [(b"content-length", b"10"), (b"content-length", b"20")],
+    ],
+)
+def test_upload_asset_rejects_malformed_or_duplicate_content_length(
+    state, tmp_path, raw_headers
+):
+    import asyncio
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    state.assets = _asset_store(tmp_path)
+    app = create_app(state)
+    endpoint = next(
+        route.endpoint
+        for route in app.routes
+        if getattr(route, "path", None) == "/v1/assets/{name}"
+    )
+
+    async def receive():
+        return {"type": "http.request", "body": b"x", "more_body": False}
+
+    scope = {
+        "type": "http",
+        "method": "PUT",
+        "path": "/v1/assets/new.png",
+        "headers": raw_headers,
+    }
+    request = Request(scope, receive)
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(endpoint("new.png", request))
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "invalid content length"
 
 
 def test_an_asset_is_not_served_to_a_caller_with_no_identity(state, tmp_path):

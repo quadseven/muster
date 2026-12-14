@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from cryptography.hazmat.primitives import serialization
 from fastapi import Body, FastAPI, HTTPException, Response
+from pydantic import StrictFloat, StrictInt
 
 from muster import errors
 from muster import kith as kith_store
@@ -363,9 +364,18 @@ def _parse_and_validate_csr(csr_pem: str) -> tuple[bytes, bytes]:
 
 def register(app: FastAPI, state: State, admin) -> None:
     """The administrator's enrollment routes, then the device's."""
+    _register_admin_routes(app, state, admin)
+    _register_present_route(app, state)
+    _register_collect_route(app, state)
+
+
+def _register_admin_routes(app: FastAPI, state: State, admin) -> None:
+    """Administrator-only enrollment endpoints."""
 
     @app.post("/v1/enroll/codes", status_code=201, dependencies=[admin])
-    def mint_code(ttl_s: float = Body(default=DEFAULT_CODE_TTL_S, embed=True)):
+    def mint_code(
+        ttl_s: StrictInt | StrictFloat = Body(default=DEFAULT_CODE_TTL_S, embed=True),
+    ):
         """A TYPED pairing code, for the path where somebody holds the phone.
 
         This endpoint mints only that shape and takes no parameter to change it.
@@ -380,23 +390,26 @@ def register(app: FastAPI, state: State, admin) -> None:
         # CHECKED BY HAND rather than with constraints on Body: a pydantic
         # refusal quotes the input back, and a NaN or Infinity in a JSON
         # response fails to render, so a constrained field turns the bad value
-        # into a 500 anyway (muster#272). This detail names no value.
-        if not (math.isfinite(ttl_s) and 0 < ttl_s <= MAX_CODE_TTL_S):
+        # into a 500 anyway. This detail names no value.
+        if not (0 < ttl_s <= MAX_CODE_TTL_S and math.isfinite(ttl_s)):
             raise errors.refusal(
                 422,
                 "ttl_s must be a finite number of seconds, more than 0 "
                 f"and at most {MAX_CODE_TTL_S:g}",
                 code="validation-error",
             )
+        ttl_seconds = float(ttl_s)
         try:
-            code = state.enrollment.mint(ttl_s=ttl_s, shape=Shape.TYPED)
+            code = state.enrollment.mint(ttl_s=ttl_seconds, shape=Shape.TYPED)
         except CeremonyUnreachable as unreachable:
             raise _store_down(state) from unreachable
-        telemetry.event("pairing code minted", ttl_s=ttl_s, shape=Shape.TYPED.value)
+        telemetry.event(
+            "pairing code minted", ttl_s=ttl_seconds, shape=Shape.TYPED.value
+        )
         state.telemetry.count(
             "enroll.code.minted", tags=[f"shape:{Shape.TYPED.value}"]
         )
-        return {"code": code, "ttl_s": ttl_s}
+        return {"code": code, "ttl_s": ttl_seconds}
 
     @app.get("/v1/enroll/requests", dependencies=[admin])
     def list_pending():
@@ -486,6 +499,10 @@ def register(app: FastAPI, state: State, admin) -> None:
         return {"request_id": pending.request_id, "device_name": pending.device_name}
 
     # ---- device ----------------------------------------------------------
+
+
+def _register_present_route(app: FastAPI, state: State) -> None:
+    """Device presentation endpoint."""
 
     @app.post("/v1/enroll/requests", status_code=202)
     def present(
@@ -593,6 +610,10 @@ def register(app: FastAPI, state: State, admin) -> None:
             "request_id": pending.request_id,
             "fingerprint": pending.fingerprint,
         }
+
+
+def _register_collect_route(app: FastAPI, state: State) -> None:
+    """Device identity collection endpoint."""
 
     @app.get("/v1/enroll/requests/{request_id}/identity")
     def collect(request_id: str, response: Response):
