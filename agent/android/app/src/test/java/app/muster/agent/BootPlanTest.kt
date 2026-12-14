@@ -410,4 +410,15 @@ class BootPlanTest {
             telephony.contains("RestrictionPolicy.MANAGED.values.toSet()"),
         )
     }
+
+    @Test
+    fun wipeAndRebootStewardsClearTheirInstructionFileAfterAcknowledgement() {
+        for (steward in listOf("WipeSteward.kt", "RebootSteward.kt")) {
+            val code = readCode(steward)
+            assertTrue(
+                "$steward must pass afterAck to flow.run so acknowledged instruction files are deleted before the platform call",
+                code.contains("flow.run(afterAck ="),
+            )
+        }
+    }
 }

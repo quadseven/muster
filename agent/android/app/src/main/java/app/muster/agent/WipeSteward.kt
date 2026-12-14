@@ -65,7 +65,8 @@ class WipeSteward(private val context: Context) {
     fun configFile(): File = File(filesDir(), WipePolicy.FILE_NAME)
 
     fun reconcile(): Outcome {
-        val plan = WipePolicy.plan(read(configFile()))
+        val file = configFile()
+        val plan = WipePolicy.plan(read(file))
         if (!plan.wipe) return Outcome(plan = plan, kept = plan.reason)
 
         val dpm = context.getSystemService(DevicePolicyManager::class.java)
@@ -103,7 +104,11 @@ class WipeSteward(private val context: Context) {
         // proves only that the code reached a line, and a test that proves a
         // plan and reads as if it proved the wipe is the failure mode
         // documented in WipePolicy and docs/state-of-play.md.
-        return when (val acted = flow.run { dpm.wipeData(0) }) {
+        return when (
+            val acted = flow.run(afterAck = { clear(file) }) {
+                dpm.wipeData(0)
+            }
+        ) {
             AcknowledgedAction.Acted.Done ->
                 Outcome(plan = plan, acknowledged = true, wipeRequested = true)
             is AcknowledgedAction.Acted.NotAcknowledged -> Outcome(plan = plan, kept = acted.reason)
@@ -123,6 +128,16 @@ class WipeSteward(private val context: Context) {
     } catch (e: Exception) {
         Log.w(TAG, "could not read ${file.name}; treating it as no wipe instruction", e)
         null
+    }
+
+    private fun clear(file: File) {
+        try {
+            if (!file.delete() && file.isFile) {
+                Log.w(TAG, "could not delete ${file.name} after acknowledgement")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "could not delete ${file.name} after acknowledgement: ${e.javaClass.simpleName}")
+        }
     }
 
     companion object {
