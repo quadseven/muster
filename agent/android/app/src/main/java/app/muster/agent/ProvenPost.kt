@@ -86,7 +86,11 @@ class ProvenExchange(
         }
 
     /**
-     * Sign a fresh nonce, add the proof to [fields], and send it with [send].
+     * Sign a fresh nonce, copy [fields] with the proof added, and send it with [send].
+     *
+     * Caller [fields] are never mutated. If the proven leg answers HTTP 408
+     * with a `nonce-expired` or absent error code, the challenge, sign, and
+     * send sequence is retried once with a fresh nonce.
      *
      * [send] is the proven leg only; the challenge always goes over the
      * transport this was built with.
@@ -101,32 +105,61 @@ class ProvenExchange(
         } catch (_: Exception) {
             return Outcome.CannotSign(IDENTITY_UNAVAILABLE)
         }
-        val nonce = when (val challenged = challenge()) {
-            is Challenged.Nonce -> challenged.value
-            is Challenged.Failed -> return challenged.why
-        }
         val payloadSha256 = sha256Hex(canonicalJson(fields))
-        val signingMessage = "muster-proof-v2\nPOST\n$path\n$nonce\n$payloadSha256"
-        val signature = try {
-            identity.signBase64(signingMessage)
-        } catch (e: Exception) {
-            return Outcome.CannotSign("$SIGNING_FAILED (${describeFailure(e)})")
+        for (attempt in 0..MAX_EXPIRED_NONCE_RETRIES) {
+            val nonce = when (val challenged = challenge()) {
+                is Challenged.Nonce -> challenged.value
+                is Challenged.Failed -> return challenged.why
+            }
+            val signingMessage = "muster-proof-v2\nPOST\n$path\n$nonce\n$payloadSha256"
+            val signature = try {
+                identity.signBase64(signingMessage)
+            } catch (e: Exception) {
+                return Outcome.CannotSign("$SIGNING_FAILED (${describeFailure(e)})")
+            }
+            val body = try {
+                copyJsonObject(fields)
+                    .put("nonce", nonce)
+                    .put("signature_b64", signature)
+                    .put("certificate_pem", certificate)
+                    .put("proof_version", PROOF_VERSION)
+            } catch (e: Exception) {
+                return Outcome.CannotSign("$SIGNING_FAILED (${describeFailure(e)})")
+            }
+            val reply = try {
+                send(path, body.toString())
+            } catch (e: Exception) {
+                return Outcome.Unreachable(describeFailure(e))
+            }
+            if (attempt < MAX_EXPIRED_NONCE_RETRIES && isExpiredNonce(reply)) {
+                continue
+            }
+            return classifyReply(reply)
         }
-        fields.put("nonce", nonce)
-            .put("signature_b64", signature)
-            .put("certificate_pem", certificate)
-            .put("proof_version", PROOF_VERSION)
-        val reply = try {
-            send(path, fields.toString())
-        } catch (e: Exception) {
-            return Outcome.Unreachable(describeFailure(e))
+        error("unreachable")
+    }
+
+    private fun copyJsonObject(source: JSONObject): JSONObject {
+        val copy = JSONObject()
+        val keys = source.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            copy.put(key, source.get(key))
         }
-        return when (reply.status) {
-            401 -> Outcome.Unrecognized
-            403 -> classifyForbidden(reply.detail)
-            503 -> Outcome.Unavailable(parseDetail(reply.detail))
-            else -> Outcome.Answered(reply.status, reply.body)
-        }
+        return copy
+    }
+
+    private fun <B> isExpiredNonce(reply: Raw<B>): Boolean {
+        if (reply.status != 408) return false
+        val code = parseError(reply.detail).code
+        return code == null || code == CODE_NONCE_EXPIRED
+    }
+
+    private fun <B> classifyReply(reply: Raw<B>): Outcome<B> = when (reply.status) {
+        401 -> Outcome.Unrecognized
+        403 -> classifyForbidden(reply.detail)
+        503 -> Outcome.Unavailable(parseDetail(reply.detail))
+        else -> Outcome.Answered(reply.status, reply.body)
     }
 
     private fun classifyForbidden(rawDetail: String): Outcome<Nothing> {
@@ -195,6 +228,8 @@ class ProvenExchange(
         const val UNREADABLE_CHALLENGE = "unreadable challenge"
         const val UNEXPECTED_RESPONSE = "unexpected server response"
         const val CODE_DEVICE_REVOKED = "device-revoked"
+        const val CODE_NONCE_EXPIRED = "nonce-expired"
+        private const val MAX_EXPIRED_NONCE_RETRIES = 1
 
         /**
          * What this client expects each proof-layer HTTP status and machine

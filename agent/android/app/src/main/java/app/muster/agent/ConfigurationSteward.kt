@@ -86,7 +86,8 @@ class ConfigurationSteward(private val context: Context) {
         val baseUrl = KeystoreIdentity.serverBaseUrl(context)
         if (baseUrl.isBlank()) {
             return Outcome(
-                kept = "no muster server configured on this device; provision or set the server URL"
+                kept = "no muster server configured on this device; provision or set the server URL",
+                musterAnswered = true,
             )
         }
 
@@ -117,10 +118,7 @@ class ConfigurationSteward(private val context: Context) {
         val configuration = ConfigurationPolicy.instruction(fetched)
             ?: return Outcome(
                 kept = why(fetched),
-                musterAnswered = fetched !is ConfigurationClient.Fetched.Unreachable &&
-                    fetched !is ConfigurationClient.Fetched.Unavailable &&
-                    fetched !is ConfigurationClient.Fetched.DeviceCannotAsk &&
-                    fetched !is ConfigurationClient.Fetched.NotEnrolled,
+                musterAnswered = !ConfigurationPolicy.needsCatchUp(fetched),
             )
         // WHEN TO RENEW, as muster says it today (muster#22). The renewal step
         // reads this file on the next pass, so an administrator's decision
