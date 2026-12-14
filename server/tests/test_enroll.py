@@ -1041,3 +1041,41 @@ def test_a_name_with_no_edge_whitespace_comes_back_exactly(name):
     # The check refuses; it never rewrites. Punctuation and markup-looking text
     # are a device's own words and are returned unchanged (muster#275 review).
     assert clean_device_name(name) == name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "a" * 64,
+        "é" * 32,
+        "😀" * 16,
+        "Pixel 6a",
+    ],
+)
+def test_device_name_up_to_64_utf8_bytes_is_accepted_unchanged(name):
+    assert clean_device_name(name) == name
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "a" * 65,
+        "é" * 33,
+        "😀" * 17,
+    ],
+)
+def test_device_name_over_64_utf8_bytes_is_refused(bad):
+    with pytest.raises(ValueError, match="64 UTF-8 bytes"):
+        clean_device_name(bad)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "Pixel\ud8006a",
+        "é" * 33 + "\ud800",
+    ],
+)
+def test_lone_surrogate_raises_explicit_surrogate_error_before_utf8_length_check(bad):
+    with pytest.raises(ValueError, match="lone surrogate"):
+        clean_device_name(bad)

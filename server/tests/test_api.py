@@ -38,6 +38,8 @@ from muster.enroll import (
     DEFAULT_SCANNED_CODE_TTL_S,
     MAX_ATTEMPTS,
     Enrollment,
+    Pending,
+    Shape,
     fingerprint,
 )
 from muster.proof import Proofs, payload_digest, signing_message
@@ -3325,6 +3327,94 @@ def test_a_lone_surrogate_or_c1_control_in_a_name_is_refused_at_the_door():
         assert response.status_code == 400, f"{why} was accepted: {response.text}"
 
     assert records.roll() == [], "a refused name still reached the kith"
+
+
+def test_oversized_multibyte_name_refused_without_burning_scanned_code(client, state):
+    code = state.enrollment.mint(shape=Shape.SCANNED)
+    csr, _key = _csr_pem()
+
+    refused = client.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": csr, "device_name": "é" * 33},
+    )
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["code"] == "malformed-request"
+
+    retried = client.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": csr, "device_name": "é" * 32},
+    )
+    assert retried.status_code == 202, retried.text
+    request_id = retried.json()["request_id"]
+
+    identity = client.get(f"/v1/enroll/requests/{request_id}/identity")
+    assert identity.status_code == 200, identity.text
+    cert = x509.load_pem_x509_certificate(identity.json()["certificate_pem"].encode())
+    cn = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+    assert cn == "é" * 32
+
+
+def test_oversized_multibyte_name_refused_without_burning_typed_code(client):
+    code = client.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
+    csr, _key = _csr_pem()
+
+    refused = client.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": csr, "device_name": "é" * 33},
+    )
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["code"] == "malformed-request"
+
+    retried = client.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": csr, "device_name": "é" * 32},
+    )
+    assert retried.status_code == 202, retried.text
+    presented = retried.json()
+
+    vouched = client.post(
+        f"/v1/enroll/requests/{presented['request_id']}/vouch",
+        json={"fingerprint": presented["fingerprint"]},
+        cookies=ADMIN,
+    )
+    assert vouched.status_code == 200, vouched.text
+
+
+def test_vouching_oversized_pending_device_name_returns_422_and_counts_refusal(
+    client, state
+):
+    csr_pem, key = _csr_pem()
+    csr_der = x509.load_pem_x509_csr(csr_pem.encode()).public_bytes(
+        serialization.Encoding.DER
+    )
+    pub_der = key.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    fp = fingerprint(pub_der)
+    request_id = "legacy-oversized-name"
+    state.enrollment.store.put_pending(
+        Pending(
+            request_id=request_id,
+            csr_der=csr_der,
+            public_key_der=pub_der,
+            device_name="é" * 33,
+            presented_at=state.enrollment.clock(),
+            fingerprint=fp,
+        )
+    )
+
+    refused = client.post(
+        f"/v1/enroll/requests/{request_id}/vouch",
+        json={"fingerprint": fp},
+        cookies=ADMIN,
+    )
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["code"] == "malformed-request"
+    assert (
+        "custom.muster.ca.issue.refused:1|c|#reason:invalid-device-name"
+        in state.telemetry.sent
+    )
 
 
 def test_the_flusher_runs_for_the_life_of_the_app_and_no_longer():
