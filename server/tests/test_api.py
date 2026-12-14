@@ -38,6 +38,8 @@ from muster.enroll import (
     DEFAULT_SCANNED_CODE_TTL_S,
     MAX_ATTEMPTS,
     Enrollment,
+    Pending,
+    Shape,
     fingerprint,
 )
 from muster.proof import Proofs, payload_digest, signing_message
@@ -3334,6 +3336,94 @@ def test_a_lone_surrogate_or_c1_control_in_a_name_is_refused_at_the_door():
     assert records.roll() == [], "a refused name still reached the kith"
 
 
+def test_oversized_multibyte_name_refused_without_burning_scanned_code(client, state):
+    code = state.enrollment.mint(shape=Shape.SCANNED)
+    csr, _key = _csr_pem()
+
+    refused = client.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": csr, "device_name": "é" * 33},
+    )
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["code"] == "malformed-request"
+
+    retried = client.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": csr, "device_name": "é" * 32},
+    )
+    assert retried.status_code == 202, retried.text
+    request_id = retried.json()["request_id"]
+
+    identity = client.get(f"/v1/enroll/requests/{request_id}/identity")
+    assert identity.status_code == 200, identity.text
+    cert = x509.load_pem_x509_certificate(identity.json()["certificate_pem"].encode())
+    cn = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+    assert cn == "é" * 32
+
+
+def test_oversized_multibyte_name_refused_without_burning_typed_code(client):
+    code = client.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
+    csr, _key = _csr_pem()
+
+    refused = client.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": csr, "device_name": "é" * 33},
+    )
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["code"] == "malformed-request"
+
+    retried = client.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": csr, "device_name": "é" * 32},
+    )
+    assert retried.status_code == 202, retried.text
+    presented = retried.json()
+
+    vouched = client.post(
+        f"/v1/enroll/requests/{presented['request_id']}/vouch",
+        json={"fingerprint": presented["fingerprint"]},
+        cookies=ADMIN,
+    )
+    assert vouched.status_code == 200, vouched.text
+
+
+def test_vouching_oversized_pending_device_name_returns_422_and_counts_refusal(
+    client, state
+):
+    csr_pem, key = _csr_pem()
+    csr_der = x509.load_pem_x509_csr(csr_pem.encode()).public_bytes(
+        serialization.Encoding.DER
+    )
+    pub_der = key.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    fp = fingerprint(pub_der)
+    request_id = "legacy-oversized-name"
+    state.enrollment.store.put_pending(
+        Pending(
+            request_id=request_id,
+            csr_der=csr_der,
+            public_key_der=pub_der,
+            device_name="é" * 33,
+            presented_at=state.enrollment.clock(),
+            fingerprint=fp,
+        )
+    )
+
+    refused = client.post(
+        f"/v1/enroll/requests/{request_id}/vouch",
+        json={"fingerprint": fp},
+        cookies=ADMIN,
+    )
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["code"] == "malformed-request"
+    assert (
+        "custom.muster.ca.issue.refused:1|c|#reason:invalid-device-name"
+        in state.telemetry.sent
+    )
+
+
 def test_the_flusher_runs_for_the_life_of_the_app_and_no_longer():
     """The retry thread has to be STARTED, and a test suite is where that gets
     forgotten: nothing else in this file enters the lifespan, so a `start_flushing`
@@ -3680,12 +3770,12 @@ def test_a_certificate_that_is_not_text_is_refused_rather_than_a_500(state, meth
 
 
 @pytest.mark.parametrize(
-    "value", ["NaN", "Infinity", "-Infinity", "1e999", '["\\ud800"]']
+    "value", ["NaN", "Infinity", "-Infinity", "1e999"]
 )
 def test_a_value_the_422_cannot_echo_back_is_still_a_422(state, value):
-    """muster#296. FastAPI's 422 puts the offending input in its body, and the
-    response is rendered as strict JSON in UTF-8: a non-finite number or a lone
-    surrogate there raised while the refusal was being written, and the request
+    """FastAPI's 422 puts the offending input in its body, and the
+    response is rendered as strict JSON in UTF-8: a non-finite number
+    there raised while the refusal was being written, and the request
     that should have been told what was wrong got a 500 instead."""
     client = pooled_client(state, raise_server_exceptions=False)
     json_body = {"Content-Type": "application/json"}
@@ -3714,6 +3804,36 @@ def test_a_value_the_422_cannot_echo_back_is_still_a_422(state, value):
     reporting_errors = reporting.json()["detail"]
     assert reporting_errors[0]["loc"] == ["body", "nonce"]
     assert all("input" not in err for err in reporting_errors)
+    assert reporting.headers["Cache-Control"] == "no-store"
+
+
+def test_a_lone_surrogate_in_json_is_refused_with_400_at_ingress(state):
+    """Lone UTF-16 surrogates in JSON bodies are rejected with 400 by the
+    JSON UTF-8 ingress middleware before FastAPI schema validation runs."""
+    client = pooled_client(state, raise_server_exceptions=False)
+    json_body = {"Content-Type": "application/json"}
+
+    enrolling = client.post(
+        "/v1/enroll/requests",
+        content=b'{"code": ["\\ud800"], "csr_pem": "x", "device_name": "p"}',
+        headers=json_body,
+    )
+    assert enrolling.status_code == 400, enrolling.text
+    assert enrolling.json()["code"] == "malformed-request"
+    assert enrolling.json()["retryable"] is False
+    assert enrolling.headers["Cache-Control"] == "no-store"
+
+    reporting = client.post(
+        "/v1/device/report",
+        content=(
+            b'{"nonce": ["\\ud800"], "signature_b64": "", "certificate_pem": "",'
+            b' "steps": [], "packages": []}'
+        ),
+        headers=json_body,
+    )
+    assert reporting.status_code == 400, reporting.text
+    assert reporting.json()["code"] == "malformed-request"
+    assert reporting.json()["retryable"] is False
     assert reporting.headers["Cache-Control"] == "no-store"
 
 

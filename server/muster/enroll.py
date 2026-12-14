@@ -324,7 +324,7 @@ def clean_device_name(name: str) -> str:
     """The name a device may be certified and recorded under. Raises ValueError.
 
     UNAUTHENTICATED INPUT that lands in two places which both care. It becomes
-    the Common Name of a certificate, where 64 characters is the limit the
+    the Common Name of a certificate, where 64 UTF-8 bytes is the limit the
     standard sets and a control character is a well-worn way of making one
     string print as another. And it becomes a Postgres `text` value, which
     cannot hold a NUL byte at all.
@@ -340,11 +340,6 @@ def clean_device_name(name: str) -> str:
     cleaned = name.strip()
     if not cleaned:
         raise ValueError("a device must present a name")
-    if len(cleaned) > MAX_DEVICE_NAME:
-        raise ValueError(
-            f"a device name may be at most {MAX_DEVICE_NAME} characters, "
-            f"which is the limit a certificate's Common Name has"
-        )
     # Cc is every control character: C0, DEL and C1 (U+0080 to U+009F, where
     # U+0085 is a line break and U+009B opens an escape sequence). Cs is a
     # lone surrogate, which a JSON escape can carry but UTF-8 cannot encode, so
@@ -358,6 +353,11 @@ def clean_device_name(name: str) -> str:
                 "a device name may not contain a lone surrogate, "
                 "which is not a character"
             )
+    if len(cleaned.encode("utf-8")) > MAX_DEVICE_NAME:
+        raise ValueError(
+            f"a device name may be at most {MAX_DEVICE_NAME} UTF-8 bytes, "
+            f"which is the limit a certificate's Common Name has"
+        )
     return cleaned
 
 

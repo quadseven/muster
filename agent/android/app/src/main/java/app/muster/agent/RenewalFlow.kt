@@ -8,9 +8,10 @@ import java.security.PublicKey
  * THE EXISTING KEY IS USED TWICE. It signs the CSR through [DeviceKeys], and
  * [RenewalClient] signs muster's nonce through the same keystore identity used
  * by configuration fetches. There is no key-generation option here. On Android
- * both adapters use `AndroidKeystoreKeys.DEFAULT_ALIAS`, whose `ensure` call is
- * idempotent; changing that alias would change the device's key_id and the
- * server would refuse the CSR rather than rotate it by accident.
+ * both adapters use `AndroidKeystoreKeys.DEFAULT_ALIAS` via read-only
+ * `loadExisting`; changing that alias or generating a fresh key would change
+ * the device's key_id and the server would refuse the CSR rather than rotate it
+ * by accident.
  */
 class RenewalFlow(
     private val keys: EnrollmentFlow.DeviceKeys,
@@ -61,7 +62,7 @@ class RenewalFlow(
 
     private fun renew(): Move {
         val material = try {
-            keys.ensure()
+            keys.loadExisting()
         } catch (e: Exception) {
             return Move.Failed(
                 "could not use the enrolled key (${ProvenExchange.describeFailure(e)}); " +

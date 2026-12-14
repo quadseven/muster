@@ -38,6 +38,9 @@ class HandsFreeEnrollmentTest {
             signer.initSign(pair.private)
             return EnrollmentFlow.DeviceKeys.Material(pair.public, signer).also { material = it }
         }
+
+        override fun loadExisting(): EnrollmentFlow.DeviceKeys.Material =
+            material ?: throw java.security.KeyStoreException("device key alias is absent")
     }
 
     private class Identity(
@@ -464,5 +467,84 @@ class HandsFreeEnrollmentTest {
         assertEquals(1, transport.posted.size)
         assertNull(handover.pairingCode())
         assertTrue(identity.blocksEnrollment())
+    }
+
+    // ---- cooperative cancellation ----------------------------------------
+
+    @Test
+    fun cancellationBeforeFirstAdvanceMakesNoRequestAndKeepsHandover() {
+        val handover = Handover(code = "scanned", request = "req-existing")
+        val (hands, transport, built) = subject(mutableListOf(), handover)
+        val slept = mutableListOf<Long>()
+
+        val move = hands.runUntil(
+            deadlineMillis = 90_000,
+            now = { 0L },
+            sleep = { slept.add(it) },
+            isCancelled = { true },
+        )
+
+        assertTrue(move is HandsFreeEnrollment.Move.Retry)
+        assertTrue(transport.posted.isEmpty() && transport.fetched.isEmpty())
+        assertTrue(slept.isEmpty())
+        assertEquals(0, built.times)
+        assertEquals("req-existing", handover.requestId())
+        assertEquals(0, handover.forgotten)
+    }
+
+    @Test
+    fun cancellationAfterPresentStopsBeforeSleepingAndKeepsRequestId() {
+        val handover = Handover(code = "scanned")
+        val (hands, transport, _built) = subject(
+            mutableListOf(accepted("req-keep"), EnrollmentClient.Transport.Reply(202, "{}")),
+            handover,
+        )
+        var cancelled = false
+        val slept = mutableListOf<Long>()
+
+        val move = hands.runUntil(
+            deadlineMillis = 90_000,
+            now = { 0L },
+            sleep = { slept.add(it) },
+            isCancelled = {
+                val currently = cancelled
+                if (handover.requestId() != null) cancelled = true
+                currently || handover.requestId() != null
+            },
+        )
+
+        assertTrue(move is HandsFreeEnrollment.Move.Presented)
+        assertEquals(1, transport.posted.size)
+        assertTrue(transport.fetched.isEmpty())
+        assertTrue(slept.isEmpty())
+        assertEquals("req-keep", handover.requestId())
+        assertEquals(0, handover.forgotten)
+    }
+
+    @Test
+    fun cancellationDuringSleepStopsBeforeNextPollWithoutForgettingHandover() {
+        val handover = Handover(code = "scanned")
+        val (hands, transport, _built) = subject(
+            mutableListOf(accepted("req-keep"), EnrollmentClient.Transport.Reply(202, "{}")),
+            handover,
+        )
+        var cancelled = false
+        var clock = 0L
+
+        val move = hands.runUntil(
+            deadlineMillis = 90_000,
+            now = { clock },
+            sleep = {
+                clock += it
+                cancelled = true
+            },
+            isCancelled = { cancelled },
+        )
+
+        assertTrue(move is HandsFreeEnrollment.Move.Presented)
+        assertEquals(1, transport.posted.size)
+        assertTrue(transport.fetched.isEmpty())
+        assertEquals("req-keep", handover.requestId())
+        assertEquals(0, handover.forgotten)
     }
 }

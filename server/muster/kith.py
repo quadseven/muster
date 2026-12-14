@@ -1116,6 +1116,10 @@ class PostgresRecords:
             # edit is, rather than leaving it to be inferred from a class
             # hierarchy in another library.
             return False
+        if isinstance(exc, UnicodeEncodeError):
+            # A string UTF-8 cannot encode (such as a lone UTF-16 surrogate) can
+            # never be transmitted to PostgreSQL regardless of connection health.
+            return True
         try:
             import psycopg
         except ImportError:

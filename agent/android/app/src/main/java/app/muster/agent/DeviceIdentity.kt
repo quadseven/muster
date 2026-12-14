@@ -29,7 +29,7 @@ class KeystoreIdentity(private val context: Context) : ConfigurationClient.Ident
             ?.takeIf { it.isNotBlank() }
 
     override fun signBase64(nonce: String): String {
-        val signer: Signature = AndroidKeystoreKeys(context).ensure().signer
+        val signer: Signature = AndroidKeystoreKeys(context).loadExisting().signer
         signer.update(nonce.toByteArray())
         // `getEncoder`, NOT `getMimeEncoder`, and not android.util.Base64 with
         // its default flags. Both of those wrap at 76 characters, and the

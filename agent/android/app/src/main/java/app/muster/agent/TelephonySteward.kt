@@ -114,7 +114,13 @@ class TelephonySteward(private val context: Context) {
         // What THIS admin recorded setting, which is what may be withdrawn.
         val setByUs = dpm.getUserRestrictions(admin).asKeys()
 
-        val plan = TelephonyPolicy.plan(desired, inForce = inForce, setByUs = setByUs)
+        val protectedKeys = siblingProtectedKeys()
+        val plan = TelephonyPolicy.plan(
+            desired,
+            inForce = inForce,
+            setByUs = setByUs,
+            protectedKeys = protectedKeys,
+        )
         for (refusal in plan.refused) {
             Log.w(TAG, "telephony refused: ${refusal.line} - ${refusal.why}")
         }
@@ -149,6 +155,24 @@ class TelephonySteward(private val context: Context) {
             blockIncomingRequested = plan.blockIncoming,
             incomingScreened = IncomingCallScreen.roleHeld(context),
         )
+    }
+
+    private fun siblingProtectedKeys(): Set<String> {
+        val sibling = File(
+            context.createDeviceProtectedStorageContext().filesDir,
+            RestrictionPolicy.FILE_NAME,
+        )
+        if (!sibling.isFile) return emptySet()
+        return try {
+            RestrictionPolicy.read(sibling.readText()).keys
+        } catch (e: IOException) {
+            // Fail closed: if the sibling file exists on disk but cannot be
+            // read (e.g. at LOCKED_BOOT_COMPLETED before first unlock), keep
+            // every key the sibling policy manages rather than clearing one it
+            // may still ask for.
+            Log.w(TAG, "could not read sibling restrictions file at ${sibling.absolutePath}; keeping its managed keys", e)
+            RestrictionPolicy.MANAGED.values.toSet()
+        }
     }
 
     companion object {

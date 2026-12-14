@@ -40,6 +40,15 @@ class EnrollmentFlow(
          */
         fun ensure(): Material
 
+        /**
+         * Read-only lookup of the existing device key without generating one.
+         *
+         * Throws `KeyStoreException` when the alias is absent or unreadable so
+         * signing, renewal, and certificate verification never overwrite an
+         * enrolled hardware identity.
+         */
+        fun loadExisting(): Material
+
         data class Material(val publicKey: PublicKey, val signer: Signature)
     }
 
@@ -186,7 +195,7 @@ class EnrollmentFlow(
 
     private fun acceptIssued(outcome: EnrollmentClient.Collected.Issued): Step {
         val material = try {
-            keys.ensure()
+            keys.loadExisting()
         } catch (e: Exception) {
             return retryWithBackoff(
                 "could not verify issued certificate against device key " +
