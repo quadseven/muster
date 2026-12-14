@@ -197,8 +197,9 @@ in [the telephony file](#the-telephony-file); voicemail has none. Combining
 `telephony` is safe: outgoing-call blocking is the union of
 `DISALLOW_OUTGOING_CALLS` and `block-outgoing`, so `no_outgoing_calls` stays
 active whenever either file asks for it and is cleared only when neither file
-does. What actually stops voicemail, and the calls the screener is never shown,
-is one of:
+does and any present sibling file is readable (if a sibling file exists on disk
+but cannot be read, the steward fails closed and keeps the key active). What
+actually stops voicemail, and the calls the screener is never shown, is one of:
 
 - dropping voice from the line entirely at the carrier, for a data-only SIM
 - deactivating conditional call forwarding on the handset itself (the
@@ -347,9 +348,10 @@ instruction to withdraw.
 Reconciling goes **both ways**. Outgoing-call blocking is the union of
 `block-outgoing` in `telephony` and `DISALLOW_OUTGOING_CALLS` in `restrictions`:
 `no_outgoing_calls` stays active while either file requests it, and is cleared
-at the next boot once neither file requests it. Policy that only ever adds is a
-ratchet, and the only way to undo a ratchet on a Device Owner is a factory
-reset.
+at the next boot once neither file requests it and any present sibling file is
+readable (if a sibling file exists on disk but cannot be read, the steward fails
+closed and keeps the key active). Policy that only ever adds is a ratchet, and
+the only way to undo a ratchet on a Device Owner is a factory reset.
 
 ### What the status screen shows
 
