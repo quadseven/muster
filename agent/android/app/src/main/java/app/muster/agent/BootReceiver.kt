@@ -115,6 +115,9 @@ class BootReceiver : BroadcastReceiver() {
         // the one moment guaranteed to come round again. `ensureScheduled` is
         // idempotent precisely so this can be called without thinking.
         CheckInJob.ensureScheduled(context)
+        if (CheckInSchedulePolicy.scheduleCatchUp(report.needsCatchUp, isCatchUpRun = false)) {
+            CheckInJob.scheduleCatchUp(context)
+        }
     }
 
     companion object {

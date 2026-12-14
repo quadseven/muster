@@ -187,9 +187,11 @@
         <!-- Where the platform reports an install muster committed. Not
              exported: the only sender is muster's own PendingIntent, and an
              exported receiver here would let any app on the device fabricate
-             install results in muster's log. -->
+             install results in muster's log. directBootAware so locked-mode
+             installs still report their platform verdict. -->
         <receiver
             android:name=".InstallReport"
+            android:directBootAware="true"
             android:exported="false">
             <intent-filter>
                 <action android:name="app.muster.agent.INSTALL_REPORT" />
@@ -198,10 +200,13 @@
 
         <!-- Reconciles the device on a timer rather than only at boot
              (muster#58). BIND_JOB_SERVICE is required by the platform and is
-             what stops any other app scheduling work into this service. -->
+             what stops any other app scheduling work into this service.
+             directBootAware so periodic and catch-up check-ins run on a locked
+             appliance after reboot. -->
         <service
             android:name=".CheckInJob"
             android:permission="android.permission.BIND_JOB_SERVICE"
+            android:directBootAware="true"
             android:exported="false" />
 
         <!-- Enforces `block-incoming` (see IncomingCallScreen). Exported

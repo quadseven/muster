@@ -134,6 +134,22 @@ class CheckInSchedulePolicyTest {
     }
 
     @Test
+    fun aFailedBootRunSchedulesOneCatchUp() {
+        val needsCatchUp = CheckInSchedulePolicy.needsCatchUp(fetchReachedMuster = false)
+        assertTrue(
+            CheckInSchedulePolicy.scheduleCatchUp(needsCatchUp = needsCatchUp, isCatchUpRun = false)
+        )
+    }
+
+    @Test
+    fun aHealthyBootRunSchedulesNoCatchUp() {
+        val needsCatchUp = CheckInSchedulePolicy.needsCatchUp(fetchReachedMuster = true)
+        assertFalse(
+            CheckInSchedulePolicy.scheduleCatchUp(needsCatchUp = needsCatchUp, isCatchUpRun = false)
+        )
+    }
+
+    @Test
     fun theCatchUpIsADIFFERENTJobFromThePeriodicOne() {
         // Sharing an id would make scheduling the catch-up REPLACE the periodic
         // job - the device would recover once and then never reconcile again,

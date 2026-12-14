@@ -295,6 +295,32 @@ class BootPlanTest {
     }
 
     @Test
+    fun bootReceiverSchedulesCatchUpWhenFetchFails() {
+        val code = readCode("BootReceiver.kt")
+        val ensure = code.indexOf("CheckInJob.ensureScheduled(context)")
+        val decision = code.indexOf(
+            "CheckInSchedulePolicy.scheduleCatchUp(report.needsCatchUp, isCatchUpRun = false)"
+        )
+        val catchUp = code.indexOf("CheckInJob.scheduleCatchUp(context)")
+        assertTrue("BootReceiver must ensure the periodic check-in is scheduled", ensure >= 0)
+        assertTrue("BootReceiver must consult CheckInSchedulePolicy on report.needsCatchUp", decision > ensure)
+        assertTrue("BootReceiver must schedule catch-up after ensureScheduled", catchUp > decision)
+    }
+
+    @Test
+    fun appInstallStewardStagesArchivesInDeviceProtectedCache() {
+        val code = readCode("AppInstallSteward.kt")
+        assertFalse(
+            "AppInstallSteward must not access credential-encrypted context.cacheDir",
+            code.contains("context.cacheDir"),
+        )
+        assertTrue(
+            "AppInstallSteward must stage temporary APKs in device-protected cacheDir",
+            code.contains("context.createDeviceProtectedStorageContext().cacheDir"),
+        )
+    }
+
+    @Test
     fun everyCheckInThatRunsThePlanReportsWhatItDid() {
         // muster#146. A report nothing sends is the same as no report: the
         // console stays as blind as it was. Both places that run the plan and
