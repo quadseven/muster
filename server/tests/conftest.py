@@ -14,8 +14,11 @@ is worried about.
 from __future__ import annotations
 
 import base64
+import hashlib
+import io
 import time
 import urllib.parse
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 import httpx
@@ -24,6 +27,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from muster import administrator
+from tests.app_pool import AppPool, set_active_pool
 
 ISSUER = "https://identity.example.test/pool"
 JWKS_URL = "https://identity.example.test/pool/keys"
@@ -198,3 +202,63 @@ def provider(provider_rsa_key: rsa.RSAPrivateKey) -> FakeProvider:
 @pytest.fixture()
 def sign_in(provider: FakeProvider) -> administrator.SignIn:
     return provider.sign_in()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "real_qr: exercise real segno QR SVG rendering instead of the fast test stub",
+    )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _app_pool_session() -> Iterator[AppPool]:
+    pool = AppPool()
+    set_active_pool(pool)
+    try:
+        yield pool
+    finally:
+        set_active_pool(None)
+        pool.close()
+
+
+@pytest.fixture(autouse=True)
+def _release_pooled_clients(_app_pool_session: AppPool) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        _app_pool_session.release_all()
+
+
+class _StubQR:
+    """Fast deterministic SVG stand-in for non-QR-contract tests.
+
+    Hashes the encoded payload instead of echoing it so tests verifying that
+    secrets (Wi-Fi passwords, pairing codes) never appear in plaintext JSON or
+    SVG responses keep their exact contract while distinct payloads still yield
+    distinct SVG output.
+    """
+
+    def __init__(self, content: object, **_kwargs: object) -> None:
+        raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+        self._digest = hashlib.sha256(raw).hexdigest()
+
+    def save(self, out: io.BytesIO, **_kwargs: object) -> None:
+        svg = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            f'<svg xmlns="http://www.w3.org/2000/svg" data-digest="{self._digest}"/>'
+        )
+        out.write(svg.encode("utf-8"))
+
+
+@pytest.fixture(autouse=True)
+def _stub_segno_qr(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if request.node.get_closest_marker("real_qr") is not None:
+        return
+    import segno
+
+    monkeypatch.setattr(segno, "make", _StubQR)
+

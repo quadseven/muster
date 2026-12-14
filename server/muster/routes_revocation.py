@@ -57,13 +57,14 @@ def register(app: FastAPI, state: State) -> None:
     route keeps identical paths separate and is inserted ahead of FastAPI's
     console `/` route so the intended hostname wins.
     """
-    responder = revocation.Responder(
-        state.authority, state.kith, clock=state.kith.now
-    )
+    def _responder() -> revocation.Responder:
+        return revocation.Responder(
+            state.authority, state.kith, clock=state.kith.now
+        )
 
     async def crl(_request: Request) -> Response:
         try:
-            artifact = await run_in_threadpool(responder.crl)
+            artifact = await run_in_threadpool(_responder().crl)
         except kith_store.Unreachable as exc:
             # AN EMPTY CRL IS AN AUTHORITATIVE LIE. During a store outage the
             # only safe answer is no artifact, so a cache cannot replace a
@@ -96,7 +97,7 @@ def register(app: FastAPI, state: State) -> None:
         )
 
     async def ocsp_post(request: Request) -> Response:
-        return await _ocsp_response(request, responder, await request.body())
+        return await _ocsp_response(request, _responder(), await request.body())
 
     async def ocsp_get(request: Request) -> Response:
         # RFC 5019 puts the RFC 4648 base64 request in the final path segment.
@@ -107,7 +108,7 @@ def register(app: FastAPI, state: State) -> None:
             request_der = base64.b64decode(encoded, validate=True)
         except ValueError:
             request_der = b""
-        return await _ocsp_response(request, responder, request_der)
+        return await _ocsp_response(request, _responder(), request_der)
 
     # PLAIN HTTP, REQUIRED, and until 2026-09-01 this check required the
     # opposite. A relying party checking a certificate against these URLs is
