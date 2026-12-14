@@ -455,4 +455,27 @@ class BootPlanTest {
             rollback.contains("Log.e(TAG,"),
         )
     }
+
+    @Test
+    fun appConfigStewardGatesWakesAndSurfacesWakeFailures() {
+        val code = readCode("AppConfigSteward.kt")
+        assertTrue(
+            "AppConfigSteward must pass failedPackages to AppConfigPolicy.shouldWake",
+            code.contains("failedPackages = failedPackages"),
+        )
+        assertTrue(
+            "AppConfigSteward.Outcome must emit AppConfigPolicy.wakeConcerns(wakeFailed)",
+            code.contains("AppConfigPolicy.wakeConcerns(wakeFailed)"),
+        )
+        val wakeBody = code.substringAfter("private fun wake(")
+            .substringBefore("private fun exemptionState(")
+        assertTrue(
+            "AppConfigSteward.wake must guard getApplicationEnabledSetting in try/catch",
+            wakeBody.contains("try {\npm.getApplicationEnabledSetting("),
+        )
+        assertTrue(
+            "AppConfigSteward.wake must guard getComponentEnabledSetting in try/catch",
+            wakeBody.contains("try {\npm.getComponentEnabledSetting("),
+        )
+    }
 }

@@ -794,4 +794,90 @@ class AppConfigPolicyTest {
         )
     }
 
+    @Test
+    fun `a package whose configuration or grant failed is not woken`() {
+        val wake = AppConfigPolicy.Wake("app.zippie.companion", "app.zippie.companion/.W", "a.WAKE")
+        assertFalse(
+            "a package in failedPackages must not be woken on this pass",
+            AppConfigPolicy.shouldWake(
+                wake = wake,
+                installed = setOf("app.zippie.companion"),
+                wokenFor = null,
+                fingerprint = "abc123",
+                failedPackages = setOf("app.zippie.companion"),
+            ),
+        )
+    }
+
+    @Test
+    fun `a failed package does not block waking a sibling package`() {
+        val wakeA = AppConfigPolicy.Wake("app.a", "app.a/.W", "a.WAKE")
+        val wakeB = AppConfigPolicy.Wake("app.b", "app.b/.W", "b.WAKE")
+        val installed = setOf("app.a", "app.b")
+        val failed = setOf("app.a")
+        assertFalse(
+            AppConfigPolicy.shouldWake(
+                wake = wakeA,
+                installed = installed,
+                wokenFor = null,
+                fingerprint = "fp-a",
+                failedPackages = failed,
+            ),
+        )
+        assertTrue(
+            "a sibling package not in failedPackages must still be woken",
+            AppConfigPolicy.shouldWake(
+                wake = wakeB,
+                installed = installed,
+                wokenFor = null,
+                fingerprint = "fp-b",
+                failedPackages = failed,
+            ),
+        )
+    }
+
+    @Test
+    fun `a previously failed package is woken once the failure clears`() {
+        val wake = AppConfigPolicy.Wake("app.zippie.companion", "app.zippie.companion/.W", "a.WAKE")
+        val installed = setOf("app.zippie.companion")
+        val fingerprint = "abc123"
+        assertFalse(
+            AppConfigPolicy.shouldWake(
+                wake = wake,
+                installed = installed,
+                wokenFor = null,
+                fingerprint = fingerprint,
+                failedPackages = setOf("app.zippie.companion"),
+            ),
+        )
+        // Because the wake was skipped, WakeLedger recorded nothing, so wokenFor stays null.
+        assertTrue(
+            "once failedPackages clears, the next pass must retry the wake",
+            AppConfigPolicy.shouldWake(
+                wake = wake,
+                installed = installed,
+                wokenFor = null,
+                fingerprint = fingerprint,
+                failedPackages = emptySet(),
+            ),
+        )
+    }
+
+    @Test
+    fun `wakeConcerns formats each wake delivery failure and is empty when none failed`() {
+        assertTrue(AppConfigPolicy.wakeConcerns(emptyList()).isEmpty())
+        assertEquals(
+            listOf(
+                "WAKE_FAILED app.a/.W: disabled",
+                "WAKE_FAILED app.b/.W: IllegalArgumentException",
+            ),
+            AppConfigPolicy.wakeConcerns(
+                listOf(
+                    "app.a/.W: disabled",
+                    "app.b/.W: IllegalArgumentException",
+                ),
+            ),
+        )
+    }
+
 }

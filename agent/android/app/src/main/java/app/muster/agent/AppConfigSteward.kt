@@ -68,6 +68,8 @@ class AppConfigSteward(private val context: Context) {
         val batteryConcerns: List<String> = emptyList(),
         /** Components poked so a freshly configured app acts on its config. */
         val woken: List<String> = emptyList(),
+        /** Wake targets whose delivery failed, with reason (never values). */
+        val wakeFailed: List<String> = emptyList(),
         val inert: String? = null,
     ) : StepOutcome {
 
@@ -78,12 +80,14 @@ class AppConfigSteward(private val context: Context) {
             // Reported, never fixed here - see AppConfigPolicy.batteryConcerns
             // for why muster states something it has no API to change.
             addAll(batteryConcerns)
+            addAll(AppConfigPolicy.wakeConcerns(wakeFailed))
         }
         override fun toString(): String = when {
             inert != null -> "nothing done: $inert"
             else -> buildString {
                 append("configured=$configured granted=$granted")
                 if (woken.isNotEmpty()) append(" woken=$woken")
+                if (wakeFailed.isNotEmpty()) append(" WAKE_FAILED=$wakeFailed")
                 if (refused.isNotEmpty()) append(" REFUSED=${refused.map { it.line }}")
                 if (didNotTake.isNotEmpty()) append(" DID_NOT_TAKE=$didNotTake")
             }
@@ -132,16 +136,19 @@ class AppConfigSteward(private val context: Context) {
             // changes nothing. Returning here without reconciling wakes would
             // have made the ledger unreachable on the ONE path it was written
             // for - a fix that is correct in isolation and inert in place.
+            val wakeOutcome = reconcileWakes(desired, emptySet())
             return Outcome(
                 refused = plan.refused,
                 batteryConcerns = battery,
-                woken = reconcileWakes(desired),
+                woken = wakeOutcome.woken,
+                wakeFailed = wakeOutcome.failed,
             )
         }
 
         val configured = mutableListOf<String>()
         val granted = mutableListOf<String>()
         val didNotTake = mutableListOf<String>()
+        val failedPackages = mutableSetOf<String>()
 
         for (write in plan.writes) {
             // GUARDED PER APP, not once around the loop. An app that is not
@@ -158,7 +165,12 @@ class AppConfigSteward(private val context: Context) {
                 // distinguishes the cases that matter anyway - SecurityException
                 // is "not device owner", and everything else is worth a bug.
                 Log.e(TAG, "app config for ${write.packageName} was refused: ${e.javaClass.simpleName}")
-                didNotTake += write.values.keys.map { "${write.packageName} $it" }
+                failedPackages.add(write.packageName)
+                if (write.values.isEmpty()) {
+                    didNotTake.add(write.packageName)
+                } else {
+                    didNotTake += write.values.keys.map { "${write.packageName} $it" }
+                }
                 continue
             }
 
@@ -173,6 +185,9 @@ class AppConfigSteward(private val context: Context) {
             val leftOver = after.keys.filter { it !in write.values.keys }
 
             configured.add("${write.packageName} set=${write.setKeys} dropped=${write.droppedKeys}")
+            if (wrong.isNotEmpty() || leftOver.isNotEmpty()) {
+                failedPackages.add(write.packageName)
+            }
             for (key in wrong) {
                 val named = "${write.packageName} $key"
                 didNotTake.add(named)
@@ -210,6 +225,7 @@ class AppConfigSteward(private val context: Context) {
             if (asked && isInForce(dpm, admin, grant)) {
                 granted.add(named)
             } else {
+                failedPackages.add(grant.packageName)
                 didNotTake.add(named)
                 Log.e(TAG, "'$named' was granted and the app does not hold the permission")
             }
@@ -220,10 +236,11 @@ class AppConfigSteward(private val context: Context) {
         // THE SAME HELPER the steady-state branch above calls. One
         // implementation, so a wake cannot be reconciled on one path and
         // skipped on the other.
-        val woken = reconcileWakes(desired)
+        val wakeOutcome = reconcileWakes(desired, failedPackages)
 
         return Outcome(
-            woken = woken,
+            woken = wakeOutcome.woken,
+            wakeFailed = wakeOutcome.failed,
             batteryConcerns = battery,
             configured = configured,
             granted = granted,
@@ -292,22 +309,47 @@ class AppConfigSteward(private val context: Context) {
      * next pass the configuration already matches. Reconciling wakes only when
      * something changed makes that miss permanent.
      */
-    private fun reconcileWakes(desired: AppConfigPolicy.Desired): List<String> {
+    private data class WakeOutcome(
+        val woken: List<String>,
+        val failed: List<String>,
+    )
+
+    private sealed class WakeResult {
+        data class Woken(val component: String) : WakeResult()
+        data class Failed(val component: String, val reason: String) : WakeResult()
+    }
+
+    private fun reconcileWakes(
+        desired: AppConfigPolicy.Desired,
+        failedPackages: Set<String>,
+    ): WakeOutcome {
         val installedNow = desired.wakes
             .map { it.packageName }
             .filter { isInstalled(it) }
             .toSet()
-        return desired.wakes.mapNotNull { w ->
+        val woken = mutableListOf<String>()
+        val failed = mutableListOf<String>()
+        for (w in desired.wakes) {
             val fingerprint = AppConfigPolicy.fingerprintFor(w, desired)
             val should = AppConfigPolicy.shouldWake(
                 wake = w,
                 installed = installedNow,
                 wokenFor = WakeLedger.wokenFor(context, WakeLedger.key(w)),
                 fingerprint = fingerprint,
+                failedPackages = failedPackages,
             )
-            if (!should) null
-            else wake(w)?.also { WakeLedger.record(context, WakeLedger.key(w), fingerprint) }
+            if (!should) continue
+            when (val result = wake(w)) {
+                is WakeResult.Woken -> {
+                    WakeLedger.record(context, WakeLedger.key(w), fingerprint)
+                    woken.add(result.component)
+                }
+                is WakeResult.Failed -> {
+                    failed.add("${result.component}: ${result.reason}")
+                }
+            }
         }
+        return WakeOutcome(woken = woken, failed = failed)
     }
 
     /**
@@ -325,14 +367,14 @@ class AppConfigSteward(private val context: Context) {
         false
     }
 
-    private fun wake(w: AppConfigPolicy.Wake): String? {
+    private fun wake(w: AppConfigPolicy.Wake): WakeResult {
         val component = ComponentName.unflattenFromString(w.component)
         if (component == null) {
             // Refused at read time too; belt and braces, because the platform
             // answers a malformed component with null rather than an exception
             // and the resulting silence is indistinguishable from success.
             Log.e(TAG, "app config: '${w.component}' is not a component; not waking")
-            return null
+            return WakeResult.Failed(w.component, "not a component")
         }
         // RESOLVE THE RECEIVER, not just the string. `unflattenFromString`
         // is a PARSE: it succeeds for any well-formed "pkg/Class" whether or
@@ -346,7 +388,10 @@ class AppConfigSteward(private val context: Context) {
             context.packageManager.getReceiverInfo(component, 0)
         } catch (e: android.content.pm.PackageManager.NameNotFoundException) {
             Log.e(TAG, "app config: ${w.component} is not a receiver on this device; not waking")
-            return null
+            return WakeResult.Failed(w.component, "receiver not found")
+        } catch (e: Exception) {
+            Log.e(TAG, "app config: could not resolve ${w.component}: ${e.javaClass.simpleName}")
+            return WakeResult.Failed(w.component, e.javaClass.simpleName)
         }
         // NOT EXPORTED IS THE FOURTH SILENT DROP. An explicit broadcast from
         // another UID to a receiver declared `android:exported="false"` is
@@ -360,7 +405,7 @@ class AppConfigSteward(private val context: Context) {
                 "app config: ${w.component} is not exported, so a broadcast from " +
                     "muster cannot reach it; not waking",
             )
-            return null
+            return WakeResult.Failed(w.component, "receiver not exported")
         }
         // THE MANIFEST VALUE IS NOT THE RUNTIME STATE. `ComponentInfo.enabled`
         // is the merged `android:enabled` attribute as DECLARED; it does not
@@ -380,12 +425,29 @@ class AppConfigSteward(private val context: Context) {
         fun off(setting: Int) = setting !=
             android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED &&
             setting != android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
-        val appOff = !receiver.applicationInfo.enabled ||
-            off(pm.getApplicationEnabledSetting(component.packageName))
-        val componentOff = off(pm.getComponentEnabledSetting(component))
+        val appEnabledSetting = try {
+            pm.getApplicationEnabledSetting(component.packageName)
+        } catch (e: Exception) {
+            Log.e(
+                TAG,
+                "app config: could not check application enabled state for ${w.component}: ${e.javaClass.simpleName}",
+            )
+            return WakeResult.Failed(w.component, e.javaClass.simpleName)
+        }
+        val componentEnabledSetting = try {
+            pm.getComponentEnabledSetting(component)
+        } catch (e: Exception) {
+            Log.e(
+                TAG,
+                "app config: could not check component enabled state for ${w.component}: ${e.javaClass.simpleName}",
+            )
+            return WakeResult.Failed(w.component, e.javaClass.simpleName)
+        }
+        val appOff = !receiver.applicationInfo.enabled || off(appEnabledSetting)
+        val componentOff = off(componentEnabledSetting)
         if (!receiver.isEnabled || appOff || componentOff) {
             Log.e(TAG, "app config: ${w.component} is disabled; not waking")
-            return null
+            return WakeResult.Failed(w.component, "disabled")
         }
         return try {
             context.sendBroadcast(
@@ -394,10 +456,11 @@ class AppConfigSteward(private val context: Context) {
                     .addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
             )
             Log.i(TAG, "app config: woke ${w.component} with ${w.action}")
-            w.component
+            WakeResult.Woken(w.component)
         } catch (e: Exception) {
-            Log.e(TAG, "app config: could not wake ${w.component}", e)
-            null
+            // The class name only, matching the no-value-logging invariant.
+            Log.e(TAG, "app config: could not wake ${w.component}: ${e.javaClass.simpleName}")
+            WakeResult.Failed(w.component, e.javaClass.simpleName)
         }
     }
 

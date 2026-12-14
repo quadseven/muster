@@ -151,4 +151,25 @@ class SyncReportTest {
         val unconfiguredView = report("apps" to unconfigured)
         assertEquals(listOf("apps: nothing enforced - no visible-apps file"), unconfiguredView.concerns)
     }
+
+    @Test
+    fun wakeDeliveryFailuresSurfaceAsAppConfigConcerns() {
+        val failed = object : StepOutcome {
+            override fun concerns(): List<String> =
+                AppConfigPolicy.wakeConcerns(listOf("app.a/.W: receiver not exported"))
+            override fun toString(): String = "configured=[] granted=[] WAKE_FAILED=[app.a/.W: receiver not exported]"
+        }
+        val clean = object : StepOutcome {
+            override fun concerns(): List<String> = AppConfigPolicy.wakeConcerns(emptyList())
+            override fun toString(): String = "configured=[] granted=[]"
+        }
+
+        val failedView = report("app-config" to failed)
+        assertEquals(listOf("app-config: WAKE_FAILED app.a/.W: receiver not exported"), failedView.concerns)
+        assertTrue(failedView.headline, failedView.headline.contains("need attention"))
+
+        val cleanView = report("app-config" to clean)
+        assertTrue(cleanView.concerns.isEmpty())
+        assertTrue(cleanView.headline, cleanView.headline.contains("nothing to report"))
+    }
 }
