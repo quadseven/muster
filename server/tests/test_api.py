@@ -4903,6 +4903,7 @@ def test_provision_qr_rejects_invalid_role_when_hands_free_is_false(state, tmp_p
     assert len(state.enrollment.codes) == 1
 
 
+@pytest.mark.real_qr
 @pytest.mark.parametrize("hands_free", [True, False])
 def test_provision_qr_oversized_wifi_ssid_returns_400_with_zero_minted_codes(
     state, tmp_path, hands_free
