@@ -321,6 +321,36 @@ class BootPlanTest {
     }
 
     @Test
+    fun appInstallStewardFailsFastOnInstallReportVerdicts() {
+        val steward = readCode("AppInstallSteward.kt")
+        val installTook = steward.substringAfter("private fun installTook(")
+            .substringBefore("private fun signerCheck(")
+        assertTrue(
+            "installTook must consult InstallVerdict.pollInstall with InstallReport.verdict",
+            installTook.contains("InstallVerdict.pollInstall(at, wanted, InstallReport.verdict(packageName))"),
+        )
+
+        val uninstall = steward.substringAfter("private fun uninstall(")
+            .substringBefore("private fun installedVersions(")
+        val forgetIdx = uninstall.indexOf("InstallReport.forget(packageName)")
+        val callIdx = uninstall.indexOf("packageInstaller.uninstall(")
+        assertTrue(
+            "uninstall must forget stale InstallReport verdicts before calling packageInstaller.uninstall",
+            forgetIdx >= 0 && callIdx > forgetIdx,
+        )
+        assertTrue(
+            "uninstall must consult InstallVerdict.pollUninstall with InstallReport.verdict",
+            uninstall.contains("InstallVerdict.pollUninstall(present, InstallReport.verdict(packageName))"),
+        )
+
+        val report = readCode("InstallReport.kt")
+        assertTrue(
+            "InstallReport must classify broadcasts through InstallVerdict.classify",
+            report.contains("InstallVerdict.classify(status, message)"),
+        )
+    }
+
+    @Test
     fun everyCheckInThatRunsThePlanReportsWhatItDid() {
         // muster#146. A report nothing sends is the same as no report: the
         // console stays as blind as it was. Both places that run the plan and
