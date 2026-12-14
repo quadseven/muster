@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.UserManager
 import android.util.Log
 import java.io.File
+import java.io.IOException
 
 /**
  * Put the device's user restrictions where the config file says they should be.
@@ -86,7 +87,13 @@ class RestrictionSteward(private val context: Context) {
         // Another admin's restriction is not ours to clear.
         val setByUs = dpm.getUserRestrictions(admin).asKeys()
 
-        val plan = RestrictionPolicy.plan(desired, inForce = inForce, setByUs = setByUs)
+        val protectedKeys = siblingProtectedKeys()
+        val plan = RestrictionPolicy.plan(
+            desired,
+            inForce = inForce,
+            setByUs = setByUs,
+            protectedKeys = protectedKeys,
+        )
         for (refusal in plan.refused) {
             Log.w(TAG, "restriction refused: ${refusal.line} - ${refusal.why}")
         }
@@ -121,6 +128,24 @@ class RestrictionSteward(private val context: Context) {
             refused = plan.refused,
             didNotTake = didNotTake,
         )
+    }
+
+    private fun siblingProtectedKeys(): Set<String> {
+        val sibling = File(
+            context.createDeviceProtectedStorageContext().filesDir,
+            TelephonyPolicy.FILE_NAME,
+        )
+        if (!sibling.isFile) return emptySet()
+        return try {
+            TelephonyPolicy.read(sibling.readText()).keys
+        } catch (e: IOException) {
+            // Fail closed: if the sibling file exists on disk but cannot be
+            // read (e.g. at LOCKED_BOOT_COMPLETED before first unlock), keep
+            // every key the sibling policy manages rather than clearing one it
+            // may still ask for.
+            Log.w(TAG, "could not read sibling telephony file at ${sibling.absolutePath}; keeping its managed keys", e)
+            TelephonyPolicy.MANAGED.values.toSet()
+        }
     }
 
     companion object {

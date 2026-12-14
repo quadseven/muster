@@ -181,6 +181,117 @@ class RestrictionPolicyTest {
         assertTrue(plan.clear.isEmpty())
     }
 
+    @Test
+    fun protectedKeysKeepsSiblingRestrictionFromBeingCleared() {
+        val plan = RestrictionPolicy.plan(
+            RestrictionPolicy.read(""),
+            inForce = setOf("no_outgoing_calls", "no_set_wallpaper"),
+            setByUs = setOf("no_outgoing_calls", "no_set_wallpaper"),
+            protectedKeys = setOf("no_outgoing_calls"),
+        )
+        assertEquals(listOf("no_set_wallpaper"), plan.clear)
+        assertFalse("no_outgoing_calls" in plan.clear)
+    }
+
+    @Test
+    fun protectedKeysDoesNotPreventAddingMissingDesiredKeys() {
+        val plan = RestrictionPolicy.plan(
+            RestrictionPolicy.read("DISALLOW_OUTGOING_CALLS\nDISALLOW_SET_WALLPAPER"),
+            inForce = emptySet(),
+            setByUs = emptySet(),
+            protectedKeys = setOf("no_outgoing_calls"),
+        )
+        assertEquals(listOf("no_outgoing_calls", "no_set_wallpaper"), plan.add)
+        assertTrue(plan.clear.isEmpty())
+    }
+
+    @Test
+    fun failClosedSiblingManagedKeysProtectOutgoingCalls() {
+        val plan = RestrictionPolicy.plan(
+            RestrictionPolicy.read(""),
+            inForce = setOf("no_outgoing_calls", "no_set_wallpaper"),
+            setByUs = setOf("no_outgoing_calls", "no_set_wallpaper"),
+            protectedKeys = TelephonyPolicy.MANAGED.values.toSet(),
+        )
+        assertEquals(listOf("no_set_wallpaper"), plan.clear)
+        assertFalse("no_outgoing_calls" in plan.clear)
+    }
+
+    @Test
+    fun allFourOutgoingCallCombinationsSettleInBootPlanOrder() {
+        data class Case(
+            val restrictionsText: String,
+            val telephonyText: String,
+            val expectOutgoingBlocked: Boolean,
+        )
+
+        val cases = listOf(
+            Case("DISALLOW_OUTGOING_CALLS", "block-outgoing", expectOutgoingBlocked = true),
+            Case("DISALLOW_OUTGOING_CALLS", "block-incoming", expectOutgoingBlocked = true),
+            Case("", "block-outgoing", expectOutgoingBlocked = true),
+            Case("", "block-incoming", expectOutgoingBlocked = false),
+        )
+
+        for (initial in listOf(emptySet<String>(), setOf("no_outgoing_calls"))) {
+            for (case in cases) {
+                val restrictionsDesired = RestrictionPolicy.read(case.restrictionsText)
+                val telephonyDesired = TelephonyPolicy.read(case.telephonyText)
+                val inForce = initial.toMutableSet()
+                val setByUs = initial.toMutableSet()
+
+                // First pass in BootPlan order: RestrictionSteward, then TelephonySteward.
+                val firstRestrictions = RestrictionPolicy.plan(
+                    restrictionsDesired,
+                    inForce = inForce,
+                    setByUs = setByUs,
+                    protectedKeys = telephonyDesired.keys,
+                )
+                inForce.addAll(firstRestrictions.add)
+                setByUs.addAll(firstRestrictions.add)
+                inForce.removeAll(firstRestrictions.clear.toSet())
+                setByUs.removeAll(firstRestrictions.clear.toSet())
+
+                val firstTelephony = TelephonyPolicy.plan(
+                    telephonyDesired,
+                    inForce = inForce,
+                    setByUs = setByUs,
+                    protectedKeys = restrictionsDesired.keys,
+                )
+                inForce.addAll(firstTelephony.add)
+                setByUs.addAll(firstTelephony.add)
+                inForce.removeAll(firstTelephony.clear.toSet())
+                setByUs.removeAll(firstTelephony.clear.toSet())
+
+                assertEquals(
+                    "case=$case initial=$initial",
+                    case.expectOutgoingBlocked,
+                    "no_outgoing_calls" in inForce,
+                )
+                assertEquals(
+                    "case=$case initial=$initial",
+                    case.expectOutgoingBlocked,
+                    "no_outgoing_calls" in setByUs,
+                )
+
+                // Second pass must be a no-op (no per-check-in add-and-clear thrashing).
+                val secondRestrictions = RestrictionPolicy.plan(
+                    restrictionsDesired,
+                    inForce = inForce,
+                    setByUs = setByUs,
+                    protectedKeys = telephonyDesired.keys,
+                )
+                val secondTelephony = TelephonyPolicy.plan(
+                    telephonyDesired,
+                    inForce = inForce,
+                    setByUs = setByUs,
+                    protectedKeys = restrictionsDesired.keys,
+                )
+                assertTrue("case=$case initial=$initial restrictions thrash", secondRestrictions.changesNothing)
+                assertTrue("case=$case initial=$initial telephony thrash", secondTelephony.changesNothing)
+            }
+        }
+    }
+
     // ---- the table itself ------------------------------------------------
 
     @Test

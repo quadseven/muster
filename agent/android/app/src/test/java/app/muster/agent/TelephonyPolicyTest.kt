@@ -154,6 +154,58 @@ class TelephonyPolicyTest {
     }
 
     @Test
+    fun protectedKeysKeepsRestrictionManagedByRestrictionsFile() {
+        // Combining DISALLOW_OUTGOING_CALLS in restrictions with block-incoming
+        // in telephony must not clear no_outgoing_calls.
+        val plan = TelephonyPolicy.plan(
+            read("block-incoming"),
+            inForce = setOf("no_outgoing_calls"),
+            setByUs = setOf("no_outgoing_calls"),
+            protectedKeys = RestrictionPolicy.read("DISALLOW_OUTGOING_CALLS").keys,
+        )
+        assertTrue(plan.add.isEmpty())
+        assertTrue(plan.clear.isEmpty())
+        assertTrue(plan.changesNothing)
+        assertTrue(plan.blockIncoming)
+    }
+
+    @Test
+    fun emptyProtectedKeysStillAllowsTwoWayClearing() {
+        val plan = TelephonyPolicy.plan(
+            read("block-incoming"),
+            inForce = setOf("no_outgoing_calls"),
+            setByUs = setOf("no_outgoing_calls"),
+            protectedKeys = emptySet(),
+        )
+        assertTrue(plan.add.isEmpty())
+        assertEquals(listOf("no_outgoing_calls"), plan.clear)
+    }
+
+    @Test
+    fun protectedKeysDoesNotPreventAddingMissingDesiredKeys() {
+        val plan = TelephonyPolicy.plan(
+            read("block-outgoing"),
+            inForce = emptySet(),
+            setByUs = emptySet(),
+            protectedKeys = setOf("no_outgoing_calls"),
+        )
+        assertEquals(listOf("no_outgoing_calls"), plan.add)
+        assertTrue(plan.clear.isEmpty())
+    }
+
+    @Test
+    fun failClosedSiblingManagedKeysProtectOutgoingCalls() {
+        val plan = TelephonyPolicy.plan(
+            read("block-incoming"),
+            inForce = setOf("no_outgoing_calls"),
+            setByUs = setOf("no_outgoing_calls"),
+            protectedKeys = RestrictionPolicy.MANAGED.values.toSet(),
+        )
+        assertTrue(plan.clear.isEmpty())
+        assertTrue(plan.changesNothing)
+    }
+
+    @Test
     fun theScreenerRejectsIncomingCallsOnlyWhenTheFileAsksForIt() {
         assertTrue(TelephonyPolicy.rejects(read("block-incoming"), incoming = true))
         assertFalse(TelephonyPolicy.rejects(read("block-outgoing"), incoming = true))
