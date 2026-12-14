@@ -29,12 +29,12 @@ object CheckInRun {
     /** Runs each named step once, retaining order and isolating failures. */
     fun run(
         steps: List<NamedStep>,
-        onThrow: (String, Exception) -> Unit = { _, _ -> },
+        onThrow: (String, Throwable) -> Unit = { _, _ -> },
     ): Report = synchronized(serial) { runSteps(steps, onThrow) }
 
     private fun runSteps(
         steps: List<NamedStep>,
-        onThrow: (String, Exception) -> Unit,
+        onThrow: (String, Throwable) -> Unit,
     ): Report {
         val outcomes = steps.map { step ->
             val outcome = try {
@@ -42,6 +42,9 @@ object CheckInRun {
             } catch (error: Exception) {
                 onThrow(step.name, error)
                 SyncReport.Threw(step.name, error.message)
+            } catch (error: OutOfMemoryError) {
+                onThrow(step.name, error)
+                SyncReport.Threw(step.name, error.message ?: "out of memory")
             }
             SyncReport.Step(step.name, outcome)
         }

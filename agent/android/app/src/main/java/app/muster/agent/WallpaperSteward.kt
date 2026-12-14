@@ -2,9 +2,11 @@ package app.muster.agent
 
 import android.app.WallpaperManager
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 
 /**
@@ -60,16 +62,21 @@ class WallpaperSteward(
 
     private fun hashOf(file: File): String? {
         if (!file.isFile) return null
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buffer = ByteArray(8192)
-            while (true) {
-                val read = input.read(buffer)
-                if (read <= 0) break
-                digest.update(buffer, 0, read)
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                }
             }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (e: IOException) {
+            Log.w(TAG, "wallpaper: could not read ${file.name} to hash", e)
+            null
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun appliedSurfaces(): Set<WallpaperPolicy.Surface> {
@@ -79,8 +86,68 @@ class WallpaperSteward(
         }.toSet()
     }
 
+    private sealed interface ConfigRead {
+        data class Loaded(val text: String?) : ConfigRead
+        data class Unreadable(val outcome: WallpaperPolicy.Outcome) : ConfigRead
+    }
+
+    private fun readConfig(): ConfigRead {
+        val file = configFile()
+        if (!file.isFile) return ConfigRead.Loaded(null)
+        return try {
+            ConfigRead.Loaded(file.readText())
+        } catch (e: IOException) {
+            // Refuse rather than read an unreadable file as absent.
+            val outcome = WallpaperPolicy.Outcome(inert = "the wallpaper file could not be read")
+            Log.w(TAG, "wallpaper: $outcome", e)
+            ConfigRead.Unreadable(outcome)
+        }
+    }
+
+    private sealed interface Decoded {
+        data class Ready(val bitmap: Bitmap) : Decoded
+        data class Failed(val detail: String) : Decoded
+    }
+
+    private fun decodeBounded(
+        path: String,
+        asset: String,
+        manager: WallpaperManager,
+    ): Decoded {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        val metrics = context.resources.displayMetrics
+        val targetWidth = WallpaperPolicy.targetDimension(manager.desiredMinimumWidth, metrics.widthPixels)
+        val targetHeight = WallpaperPolicy.targetDimension(manager.desiredMinimumHeight, metrics.heightPixels)
+        val sample = WallpaperPolicy.sampleSize(
+            imageWidth = bounds.outWidth,
+            imageHeight = bounds.outHeight,
+            targetWidth = targetWidth,
+            targetHeight = targetHeight,
+        )
+        if (sample == null) {
+            Log.w(TAG, "wallpaper file is not a decodable image: $path")
+            return Decoded.Failed("$asset is not a decodable image")
+        }
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bitmap = try {
+            BitmapFactory.decodeFile(path, options)
+        } catch (error: OutOfMemoryError) {
+            Log.e(TAG, "wallpaper: out of memory decoding $asset (sampleSize=$sample)", error)
+            return Decoded.Failed("$asset ran out of memory during decode")
+        }
+        if (bitmap == null) {
+            Log.w(TAG, "wallpaper file is not a decodable image: $path")
+            return Decoded.Failed("$asset is not a decodable image")
+        }
+        return Decoded.Ready(bitmap)
+    }
+
     fun reconcile(): WallpaperPolicy.Outcome {
-        val configured = configFile().takeIf { it.isFile }?.readText()
+        val configured = when (val read = readConfig()) {
+            is ConfigRead.Loaded -> read.text
+            is ConfigRead.Unreadable -> return read.outcome
+        }
         val desired = WallpaperPolicy.read(configured)
 
         // A file that names nothing usable configures nothing, and the refusals
@@ -136,33 +203,39 @@ class WallpaperSteward(
             return WallpaperPolicy.Outcome(decision = decision, refused = desired.refused)
         }
 
-        val bitmap = BitmapFactory.decodeFile(imageFile().absolutePath)
-        if (bitmap == null) {
-            // Present and not an image. Do NOT record a digest: recording one
-            // would mean this never retries, and the operator would be left
-            // with a device that silently ignored their picture.
-            Log.w(TAG, "wallpaper file is not a decodable image: ${imageFile().absolutePath}")
-            return WallpaperPolicy.Outcome(
-                decision = WallpaperPolicy.Decision.NothingConfigured,
-                refused = desired.refused,
-                couldNotFetch = "${desired.asset} is not a decodable image",
-            )
+        val manager = WallpaperManager.getInstance(context)
+        val bitmap = when (val decoded = decodeBounded(imageFile().absolutePath, desired.asset, manager)) {
+            is Decoded.Ready -> decoded.bitmap
+            is Decoded.Failed -> {
+                // Present and not decodable or out of memory. Do NOT record a
+                // digest: recording one would mean this never retries, and the
+                // operator would be left with a device that silently ignored
+                // their picture.
+                return WallpaperPolicy.Outcome(
+                    decision = WallpaperPolicy.Decision.NothingConfigured,
+                    refused = desired.refused,
+                    couldNotFetch = decoded.detail,
+                )
+            }
         }
 
-        val manager = WallpaperManager.getInstance(context)
         val took = mutableSetOf<WallpaperPolicy.Surface>()
         val didNotTake = mutableListOf<String>()
-        for (surface in decision.surfaces) {
-            // ONE CALL PER SURFACE, not one call with both flags. A single call
-            // that half-fails cannot say which half, and the lock screen is the
-            // one the operator cannot check without locking the phone.
-            try {
-                manager.setBitmap(bitmap, null, true, flagFor(surface))
-                took.add(surface)
-            } catch (e: Exception) {
-                Log.e(TAG, "wallpaper: ${surface.configName} would not take", e)
-                didNotTake.add(surface.configName)
+        try {
+            for (surface in decision.surfaces) {
+                // ONE CALL PER SURFACE, not one call with both flags. A single call
+                // that half-fails cannot say which half, and the lock screen is the
+                // one the operator cannot check without locking the phone.
+                try {
+                    manager.setBitmap(bitmap, null, true, flagFor(surface))
+                    took.add(surface)
+                } catch (e: Exception) {
+                    Log.e(TAG, "wallpaper: ${surface.configName} would not take", e)
+                    didNotTake.add(surface.configName)
+                }
             }
+        } finally {
+            bitmap.recycle()
         }
 
         // RECORDED AS THE UNION of what was already carried and what just took,

@@ -508,4 +508,29 @@ class BootPlanTest {
             wakeBody.contains("try {\npm.getComponentEnabledSetting("),
         )
     }
+
+    @Test
+    fun wallpaperStewardBoundsBitmapDecodeRecyclesAndGuardsFileReads() {
+        val code = readCode("WallpaperSteward.kt")
+        assertTrue(
+            "WallpaperSteward must inspect image bounds before decoding",
+            code.contains("inJustDecodeBounds = true"),
+        )
+        assertTrue(
+            "WallpaperSteward must compute sample size through WallpaperPolicy.sampleSize",
+            code.contains("WallpaperPolicy.sampleSize("),
+        )
+        assertTrue(
+            "WallpaperSteward must catch OutOfMemoryError during bitmap decode",
+            code.contains("catch (error: OutOfMemoryError)"),
+        )
+        assertTrue(
+            "WallpaperSteward must recycle decoded bitmaps in finally",
+            code.contains("finally {\nbitmap.recycle()\n}"),
+        )
+        assertTrue(
+            "WallpaperSteward must catch IOException on local file reads",
+            code.contains("catch (e: IOException)"),
+        )
+    }
 }
