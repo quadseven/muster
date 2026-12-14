@@ -213,3 +213,38 @@ def test_docs_disabled_and_openapi_valid(state):
     spec = client.get("/openapi.json")
     assert spec.status_code == 200
     assert spec.json()["info"]["title"] == "muster"
+
+
+def test_unhandled_route_exception_returns_json_500_without_leaking_message(state):
+    app = create_app(state)
+
+    @app.get("/_test/boom")
+    def _boom_route():
+        raise RuntimeError(
+            "unexpected failure with secret-token-xyz and pairing_code=998877"
+        )
+
+    client = TestClient(app, raise_server_exceptions=False)
+    response = client.get("/_test/boom")
+    assert response.status_code == 500
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json() == {
+        "code": "internal-error",
+        "detail": "internal server error",
+        "retryable": False,
+    }
+    for leaked in ("secret-token-xyz", "998877", "RuntimeError"):
+        assert leaked not in response.text
+
+
+def test_unhandled_route_exception_preserves_server_error_reraise(state):
+    app = create_app(state)
+
+    @app.get("/_test/boom")
+    def _boom_route():
+        raise RuntimeError("boom")
+
+    client = TestClient(app)
+    with pytest.raises(RuntimeError, match="boom"):
+        client.get("/_test/boom")

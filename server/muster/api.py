@@ -315,6 +315,7 @@ def create_app(state: State) -> FastAPI:
     # and every HTTPException passes through the shared envelope + scrubber.
     app.add_exception_handler(StarletteHTTPException, errors.http_exception_handler)
     app.add_exception_handler(RequestValidationError, validation.validation_refusal)
+    app.add_exception_handler(Exception, errors.unhandled_exception_handler)
     routes_revocation.register(app, state)
     # Before any route is registered, and in an order this asserts: who is
     # acting has to be established before anything writes down what they did.

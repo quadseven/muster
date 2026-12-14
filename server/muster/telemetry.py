@@ -42,7 +42,7 @@ import socket
 import sys
 import time
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 # custom.muster, matching custom.zippie. The `custom.` prefix is what separates
 # metrics this estate emits from ones an integration invented.
@@ -111,9 +111,17 @@ def configure_logging(stream=None) -> None:
     logging.getLogger("uvicorn.access").addFilter(_redact_callback_query)
 
 
+def _safe_json_default(value: object) -> str:
+    """Convert non-JSON-serializable log values to strings without raising."""
+    try:
+        return str(value)
+    except Exception:
+        return f"<unserializable {type(value).__name__}>"
+
+
 class _JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
-        payload = {
+        base = {
             "timestamp": time.strftime(
                 "%Y-%m-%dT%H:%M:%SZ", time.gmtime(record.created)
             ),
@@ -121,13 +129,33 @@ class _JsonFormatter(logging.Formatter):
             "service": os.environ.get("DD_SERVICE", "muster"),
             "message": record.getMessage(),
         }
+        payload = dict(base)
         # Anything passed as extra={...}, so a call site adds a field without
         # this formatter having to know about it.
         for key, value in getattr(record, "fields", {}).items():
-            payload[key] = value
+            payload[str(key)] = value
         if record.exc_info:
             payload["error"] = self.formatException(record.exc_info)
-        return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+        try:
+            return json.dumps(
+                payload,
+                separators=(",", ":"),
+                sort_keys=True,
+                default=_safe_json_default,
+            )
+        except (TypeError, ValueError, RecursionError) as exc:
+            fallback = {
+                **base,
+                "serialization_error": type(exc).__name__,
+            }
+            if "error" in payload:
+                fallback["error"] = payload["error"]
+            return json.dumps(
+                fallback,
+                separators=(",", ":"),
+                sort_keys=True,
+                default=_safe_json_default,
+            )
 
 
 class Telemetry:
@@ -222,6 +250,13 @@ class Telemetry:
         finally:
             self.timing(name, (time.monotonic() - started) * 1000.0, tags)
 
+    def _reset_socket(self) -> None:
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
+            with suppress(OSError):
+                sock.close()
+
     def _send(self, line: str, tags: list[str] | None) -> None:
         if self._sent is None and not self._enabled:
             return
@@ -233,14 +268,17 @@ class Telemetry:
         if not self._enabled:
             return
         try:
+            payload = line.encode("utf-8", errors="replace")
             if self._sock is None:
                 self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self._sock.sendto(line.encode(), (self.host, self.port))
+            self._sock.sendto(payload, (self.host, self.port))
         except OSError as exc:
             # Never raise into a request. A metric is not worth a 500 on the one
             # endpoint a device in a hotel is trying to reach.
-            self._sock = None
-            log.debug("dogstatsd send failed: %s", exc)
+            self._reset_socket()
+            log.debug("statsd send failed: %s", exc)
+        except (OverflowError, ValueError, TypeError, UnicodeError) as exc:
+            log.debug("statsd send failed: %s", exc)
 
     def close(self) -> None:
         if self._sock is not None:

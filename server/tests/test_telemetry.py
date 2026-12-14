@@ -11,6 +11,7 @@ import asyncio
 import io
 import json
 import logging
+from pathlib import Path
 import socket
 
 import pytest
@@ -476,3 +477,160 @@ def test_diagnostic_sanitizer_removes_secret_values_in_one_place():
 def test_diagnostic_sanitizer_bounds_the_output():
     safe = telemetry.sanitize_diagnostic("x" * (telemetry.DIAGNOSTIC_LINE_CHARS + 20))
     assert len(safe) <= telemetry.DIAGNOSTIC_LINE_CHARS
+
+
+def test_udp_send_handles_lone_surrogates_and_out_of_range_ports():
+    """Lone surrogates and invalid ports must never raise into request callers."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(1.0)
+    _, udp_port = sock.getsockname()
+
+    surrogate_emitter = telemetry.Telemetry(host="127.0.0.1", port=udp_port)
+    default_port_emitter = telemetry.Telemetry(host="127.0.0.1", port=8125)
+    bad_port_emitter = telemetry.Telemetry(host="127.0.0.1", port=70000)
+    try:
+        surrogate_emitter.count("test.metric", tags=["bad:\ud800"])
+        datagram, _ = sock.recvfrom(4096)
+        assert datagram.decode("utf-8") == "custom.muster.test.metric:1|c|#bad:?"
+
+        default_port_emitter.count("test.metric", tags=["bad:\ud800"])
+        bad_port_emitter.count("test.metric")
+    finally:
+        surrogate_emitter.close()
+        default_port_emitter.close()
+        bad_port_emitter.close()
+        sock.close()
+
+
+def test_udp_send_resets_and_recovers_after_socket_error(monkeypatch):
+    """An OSError during UDP send resets the socket so subsequent sends recover."""
+    delivered: list[bytes] = []
+    closed_count = 0
+    created_count = 0
+
+    class FlakySocket:
+        def __init__(self, fail_once: bool) -> None:
+            self.fail_once = fail_once
+
+        def sendto(self, payload: bytes, _addr: tuple[str, int]) -> int:
+            if self.fail_once:
+                raise OSError("network unreachable")
+            delivered.append(payload)
+            return len(payload)
+
+        def close(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+    def make_socket(*_args, **_kwargs):
+        nonlocal created_count
+        created_count += 1
+        return FlakySocket(fail_once=(created_count == 1))
+
+    monkeypatch.setattr(socket, "socket", make_socket)
+    live = telemetry.Telemetry(host="203.0.113.1", port=8125)
+    live.count("first.metric")
+    live.count("second.metric")
+    live.close()
+
+    assert created_count == 2
+    assert closed_count == 2
+    assert delivered == [b"custom.muster.second.metric:1|c"]
+
+
+def test_udp_send_swallows_type_and_value_errors(monkeypatch):
+    """Invalid port types and ValueError from sendto never raise into callers."""
+    bad_type = telemetry.Telemetry(host="127.0.0.1", port=None)  # type: ignore[arg-type]
+    try:
+        bad_type.count("bad.port.type")
+    finally:
+        bad_type.close()
+
+    class ValueErrorSocket:
+        def sendto(self, *_args):
+            raise ValueError("invalid address")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(socket, "socket", lambda *a, **k: ValueErrorSocket())
+    bad_val = telemetry.Telemetry(host="203.0.113.1", port=8125)
+    bad_val.count("bad.port.value")
+    bad_val.close()
+
+
+def test_json_formatter_serializes_non_json_values_and_preserves_ordinary_fields():
+    """Path, set, and custom objects serialize to valid JSON while normal fields stay intact."""
+    class CustomObj:
+        def __str__(self) -> str:
+            return "custom-value"
+
+    formatter = telemetry._JsonFormatter()
+    record = logging.LogRecord(
+        name="muster",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="structured event",
+        args=(),
+        exc_info=None,
+    )
+    record.fields = {
+        "ordinary_str": "pixel-6a",
+        "ordinary_int": 42,
+        "ordinary_bool": True,
+        "cert_path": Path("example/cert.pem"),
+        "scopes": {"device"},
+        "custom": CustomObj(),
+    }
+
+    rendered = formatter.format(record)
+    payload = json.loads(rendered)
+    assert payload["message"] == "structured event"
+    assert payload["ordinary_str"] == "pixel-6a"
+    assert payload["ordinary_int"] == 42
+    assert payload["ordinary_bool"] is True
+    assert payload["cert_path"] == "example/cert.pem"
+    assert payload["scopes"] == "{'device'}"
+    assert payload["custom"] == "custom-value"
+
+
+def test_json_formatter_guards_broken_str_and_circular_fields():
+    """Broken __str__ and circular structures still emit one valid JSON log line."""
+    class BrokenStr:
+        def __str__(self) -> str:
+            raise RuntimeError("cannot stringify")
+
+    formatter = telemetry._JsonFormatter()
+
+    broken_record = logging.LogRecord(
+        name="muster",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="broken field",
+        args=(),
+        exc_info=None,
+    )
+    broken_record.fields = {"bad": BrokenStr()}
+    broken_payload = json.loads(formatter.format(broken_record))
+    assert broken_payload["message"] == "broken field"
+    assert broken_payload["bad"] == "<unserializable BrokenStr>"
+
+    circular: dict[str, object] = {}
+    circular["self"] = circular
+    circular_record = logging.LogRecord(
+        name="muster",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg="circular field",
+        args=(),
+        exc_info=None,
+    )
+    circular_record.fields = {"loop": circular}
+    circular_payload = json.loads(formatter.format(circular_record))
+    assert circular_payload["message"] == "circular field"
+    assert circular_payload["level"] == "ERROR"
+    assert circular_payload["serialization_error"] == "ValueError"
