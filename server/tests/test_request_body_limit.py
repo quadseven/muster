@@ -318,3 +318,81 @@ def test_the_bound_is_exact(extra):
         # Whitespace is not JSON, so the route answers for itself.
         assert status == 422
 
+
+def _drive_full(app, *, method, path, chunks, headers=(), host="testserver"):
+    """Drive the ASGI app and return (status, response_headers, body_bytes, pulled)."""
+    pulled = 0
+    sent: list[dict] = []
+
+    async def receive():
+        nonlocal pulled
+        if pulled < len(chunks):
+            body = chunks[pulled]
+            pulled += 1
+            return {
+                "type": "http.request",
+                "body": body,
+                "more_body": pulled < len(chunks),
+            }
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", host.encode()), *headers],
+        "client": ("192.0.2.10", 50000),
+        "server": (host, 80),
+    }
+    asyncio.run(app(scope, receive, send))
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    resp_headers = {k.lower(): v for k, v in start.get("headers", ())}
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return start["status"], resp_headers, body, pulled
+
+
+@pytest.mark.parametrize(
+    "cl_headers",
+    [
+        [(b"content-length", b"-1")],
+        [(b"content-length", b"+10")],
+        [(b"content-length", b"10_000")],
+        [(b"content-length", b"abc")],
+        [(b"content-length", b"")],
+        [(b"content-length", "\u00b2".encode())],
+        [(b"content-length", b"10"), (b"content-length", b"10")],
+        [(b"content-length", b"10"), (b"content-length", b"20")],
+    ],
+)
+def test_malformed_or_duplicate_content_length_is_refused_with_400(cl_headers):
+    """Negative, non-ASCII-digit, or duplicate Content-Length headers are
+    rejected before reading the body or invoking downstream handlers."""
+    state = _state()
+    app = create_app(state)
+    status, resp_headers, body, pulled = _drive_full(
+        app,
+        method="POST",
+        path="/v1/enroll/requests",
+        chunks=[b"{}"],
+        headers=[(b"content-type", b"application/json"), *cl_headers],
+    )
+
+    assert status == 400
+    assert pulled == 0
+    assert resp_headers.get(b"cache-control") == b"no-store"
+    payload = json.loads(body)
+    assert payload["code"] == "malformed-request"
+    assert state.telemetry.sent.count(
+        "custom.muster.request.body.too_large:1|c"
+    ) == 0
+
+

@@ -23,7 +23,7 @@ this module's own 413.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -42,6 +42,7 @@ MAX_REQUEST_BYTES = 256 * 1024
 _LARGER_BOUNDS = (("PUT", "/v1/assets/", asset_store.MAX_BYTES),)
 
 _DETAIL = "request body is too large"
+_MALFORMED_DETAIL = "invalid content length"
 _HEADERS = {"Cache-Control": "no-store"}
 
 
@@ -53,16 +54,37 @@ def ceiling_for(method: str, path: str) -> int:
     return MAX_REQUEST_BYTES
 
 
+def parse_content_length(values: Sequence[bytes | str]) -> int | None:
+    """Return the declared Content-Length in bytes, or None if absent.
+
+    Raises ValueError on duplicate headers, negative numbers, or values that
+    are not strictly ASCII digits.
+    """
+    if not values:
+        return None
+    if len(values) > 1:
+        raise ValueError("duplicate Content-Length headers")
+    raw = values[0]
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ValueError("non-ASCII Content-Length") from exc
+    else:
+        text = raw
+    text = text.strip(" \t")
+    if not text or not (text.isascii() and text.isdigit()):
+        raise ValueError("invalid Content-Length")
+    return int(text)
+
+
 def _declared_length(scope: Scope) -> int | None:
-    for name, value in scope.get("headers", ()):
-        if name == b"content-length":
-            try:
-                return int(value)
-            except ValueError:
-                # The server refuses a malformed length before the app sees
-                # it; if one gets this far, the streamed count still applies.
-                return None
-    return None
+    values = [
+        value
+        for name, value in scope.get("headers", ())
+        if name.lower() == b"content-length"
+    ]
+    return parse_content_length(values)
 
 
 class RequestBodyLimit:
@@ -82,7 +104,11 @@ class RequestBodyLimit:
             return
 
         ceiling = ceiling_for(scope["method"], scope["path"])
-        declared = _declared_length(scope)
+        try:
+            declared = _declared_length(scope)
+        except ValueError:
+            await _refuse_malformed(scope, receive, send)
+            return
         if declared is not None and declared > ceiling:
             self.refused()
             await _refuse(scope, receive, send)
@@ -128,6 +154,17 @@ async def _refuse(scope: Scope, receive: Receive, send: Send) -> None:
         413,
         _DETAIL,
         code="payload-too-large",
+        retryable=False,
+        headers=_HEADERS,
+    )
+    await response(scope, receive, send)
+
+
+async def _refuse_malformed(scope: Scope, receive: Receive, send: Send) -> None:
+    response = errors.error_response(
+        400,
+        _MALFORMED_DETAIL,
+        code="malformed-request",
         retryable=False,
         headers=_HEADERS,
     )

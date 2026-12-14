@@ -277,6 +277,41 @@ def test_an_unowned_device_does_not_pass_verification_either():
     assert state.owner == ""
 
 
+@pytest.mark.parametrize("sdk_raw", ["\u00b2", "\u00b3\u2074", "", "abc", "-1"])
+def test_non_ascii_or_invalid_sdk_values_fall_back_to_zero(sdk_raw):
+    """Unicode superscript digits satisfy str.isdigit() but fail int(); both
+    preflight and device_state must return sdk=0 instead of crashing."""
+    from muster.provision import device_state
+
+    adb = PackageAdb(sdk=sdk_raw, policy=UNOWNED)
+    pre = preflight(adb, "fake-serial")
+    assert pre.verdict is Verdict.READY
+    assert pre.sdk == 0
+
+    state = device_state(adb, "fake-serial")
+    assert state.sdk == 0
+
+
+@pytest.mark.parametrize(
+    "package_dump,expected_name,expected_code,expected_present",
+    [
+        ("  versionCode=\n  versionName=1.2.3\n", "1.2.3", "", True),
+        ("  versionCode=   \n", "", "", False),
+    ],
+)
+def test_empty_version_code_line_does_not_crash_installed_package(
+    package_dump, expected_name, expected_code, expected_present
+):
+    from muster.provision import installed_package
+
+    found = installed_package(
+        PackageAdb(package_dump=package_dump), "fake-serial", "app.example.companion"
+    )
+    assert found.version_name == expected_name
+    assert found.version_code == expected_code
+    assert found.present is expected_present
+
+
 # ---- the two directories that look the same ------------------------------
 
 

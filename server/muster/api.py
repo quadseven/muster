@@ -345,17 +345,18 @@ def create_app(state: State) -> FastAPI:
     @app.put("/v1/assets/{name}", dependencies=[admin])
     async def upload_asset(name: str, request: Request):
         """Publish one asset from an authenticated operator session."""
-        content_length = request.headers.get("content-length")
-        if content_length is not None:
-            try:
-                if int(content_length) > asset_store.MAX_BYTES:
-                    raise errors.refusal(
-                        413, "asset is too large", code="payload-too-large"
-                    )
-            except ValueError as exc:
-                raise errors.refusal(
-                    400, "invalid content length", code="malformed-request"
-                ) from exc
+        try:
+            declared_length = request_limits.parse_content_length(
+                request.headers.getlist("content-length")
+            )
+        except ValueError as exc:
+            raise errors.refusal(
+                400, "invalid content length", code="malformed-request"
+            ) from exc
+        if declared_length is not None and declared_length > asset_store.MAX_BYTES:
+            raise errors.refusal(
+                413, "asset is too large", code="payload-too-large"
+            )
 
         chunks: list[bytes] = []
         size = 0
