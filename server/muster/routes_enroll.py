@@ -151,6 +151,16 @@ def _store_down(state: "State") -> HTTPException:
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 
 
+def _require_request_id(request_id: str) -> None:
+    """Reject a request_id outside the minted alphabet before querying the store."""
+    if not _REQUEST_ID.match(request_id):
+        raise errors.refusal(
+            _STATUS[Outcome.NOT_PENDING],
+            str(Refused(Outcome.NOT_PENDING)),
+            code=Outcome.NOT_PENDING.value,
+        )
+
+
 @contextlib.contextmanager
 def _issuing(state: "State", request_id: str):
     """Mark a vouch on this replica as in flight for its whole length (muster#300).
@@ -427,6 +437,7 @@ def register(app: FastAPI, state: State, admin) -> None:
         vouch on the id alone confirms only "an enrollment is pending", which is
         exactly what a racer who guessed the pairing code has arranged.
         """
+        _require_request_id(request_id)
         # MARKED BEFORE THE REQUEST IS TAKEN AND CLEARED AFTER ITS CERTIFICATE
         # IS CACHED (muster#300), so a poll in between hears "wait", not 404.
         with _issuing(state, request_id):
@@ -455,6 +466,7 @@ def register(app: FastAPI, state: State, admin) -> None:
     @app.post("/v1/enroll/requests/{request_id}/decline", dependencies=[admin])
     def decline(request_id: str):
         """Decline one pending request, removing it without issuing a certificate."""
+        _require_request_id(request_id)
         try:
             pending = state.enrollment.decline(request_id)
         except CeremonyUnreachable as unreachable:
