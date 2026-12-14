@@ -463,6 +463,17 @@ object AppConfigPolicy {
         }
 
     /**
+     * What to say when a wake broadcast could not be delivered.
+     *
+     * Only actual delivery failures belong here. A package that is not
+     * installed yet, already woken for this fingerprint, or skipped because its
+     * configuration or grant failed in this pass is handled by retry rather
+     * than reported as a wake delivery failure.
+     */
+    fun wakeConcerns(wakeFailed: List<String>): List<String> =
+        wakeFailed.map { "WAKE_FAILED $it" }
+
+    /**
      * A component to poke after configuring an application.
      *
      * WHY MUSTER SENDS THIS AT ALL (muster#82). A freshly installed application
@@ -541,7 +552,10 @@ object AppConfigPolicy {
         installed: Set<String>,
         wokenFor: String?,
         fingerprint: String,
-    ): Boolean = wake.packageName in installed && wokenFor != fingerprint
+        failedPackages: Set<String> = emptySet(),
+    ): Boolean = wake.packageName in installed &&
+        wake.packageName !in failedPackages &&
+        wokenFor != fingerprint
 
     /**
      * A stable identity for what ONE wake target is supposed to have been told.
