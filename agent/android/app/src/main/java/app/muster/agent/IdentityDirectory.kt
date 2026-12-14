@@ -86,9 +86,11 @@ class IdentityDirectory(private val dir: File) : EnrollmentFlow.IdentityStore {
     fun snapshot(): Snapshot {
         val bundle = readBundle() ?: return Snapshot(null, null, null, null, null)
         val rawPem = bundle.certificatePem.takeIf { it.isNotBlank() }
-        val dates = rawPem?.let(::parseDates)
+            ?: return Snapshot(null, null, null, null, null)
+        val dates = parseDates(rawPem)
+            ?: return Snapshot(null, null, null, null, null)
         return Snapshot(
-            certificatePem = if (dates != null) rawPem else null,
+            certificatePem = rawPem,
             dates = dates,
             caPem = bundle.caPem.takeIf { it.isNotBlank() },
             notAfter = bundle.notAfter.trim().takeIf { it.isNotEmpty() },

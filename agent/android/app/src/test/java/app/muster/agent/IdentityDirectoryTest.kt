@@ -199,6 +199,36 @@ class IdentityDirectoryTest {
     }
 
     @Test
+    fun snapshotReturnsAllNullWhenDatesAreAbsentOrCorruptedEvenWithStaleMetadata() {
+        val dir = tempDir()
+        try {
+            val expectedEmpty = IdentityDirectory.Snapshot(null, null, null, null, null)
+            val store = IdentityDirectory(dir)
+
+            // Legacy metadata files without device.crt must not leak stale fields.
+            File(dir, IdentityDirectory.LEGACY_CA_FILE).writeText("-----BEGIN CERTIFICATE-----\nstale\n-----END CERTIFICATE-----\n")
+            File(dir, IdentityDirectory.LEGACY_NOT_AFTER_FILE).writeText("2026-11-16T00:00:00+00:00\n")
+            File(dir, IdentityDirectory.LEGACY_RENEW_AFTER_FILE).writeText("2026-09-17T00:00:00+00:00\n")
+            assertEquals(expectedEmpty, store.snapshot())
+            assertFalse(store.snapshot().hasIdentity)
+
+            // Legacy metadata files with a corrupted device.crt must also return all-null.
+            File(dir, IdentityDirectory.LEGACY_CERTIFICATE_FILE).writeText("corrupted-cert-data")
+            assertEquals(expectedEmpty, store.snapshot())
+            assertFalse(store.snapshot().hasIdentity)
+
+            // JSON bundle with corrupted certificatePem and populated metadata must return all-null.
+            File(dir, IdentityDirectory.BUNDLE_FILE).writeText(
+                """{"certificatePem":"corrupted","caPem":"stale-ca","notAfter":"2026-11-16T00:00:00+00:00","renewAfter":"2026-09-17T00:00:00+00:00"}"""
+            )
+            assertEquals(expectedEmpty, store.snapshot())
+            assertFalse(store.snapshot().hasIdentity)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun unreadableIdentityFilesReturnNullInsteadOfThrowingIOException() {
         val dir = tempDir()
         try {

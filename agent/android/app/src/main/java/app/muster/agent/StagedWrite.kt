@@ -41,9 +41,6 @@ object StagedWrite {
             }
             renamed = true
             syncDirectory(parent)
-        } catch (e: IOException) {
-            if (!renamed) staged.delete()
-            throw e
         } catch (t: Throwable) {
             if (!renamed) staged.delete()
             throw t
