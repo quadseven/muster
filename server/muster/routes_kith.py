@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Callable
 from fastapi import Body, FastAPI, HTTPException
 
 from muster import kith as kith_store
-from muster import policy, short_renewal, standing, telemetry
+from muster import policy, short_renewal, standing, telemetry, validation
 
 if TYPE_CHECKING:
     from muster.api import State
@@ -468,6 +468,10 @@ def _register_kith_routes(app: FastAPI, state: State, admin) -> None:
                 detail="a device name is shown in a confirmation dialog, not "
                        "stored as a document; 200 characters is the cap",
             )
+        try:
+            validation.reject_control_and_surrogate_chars(cleaned, "a device name")
+        except ValueError as unusable:
+            raise HTTPException(status_code=400, detail=str(unusable)) from unusable
         _changed_or_refused(
             lambda: state.kith.set_admin_name(key_id, cleaned or None), _unreachable
         )

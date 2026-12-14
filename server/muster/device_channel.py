@@ -56,7 +56,7 @@ from muster.proof import (
     Verdict,
     payload_digest,
 )
-from muster.validation import validation_refusal
+from muster.validation import reject_control_and_surrogate_chars, validation_refusal
 
 if TYPE_CHECKING:
     from muster.api import State
@@ -100,6 +100,20 @@ def _extract_proof_binding(raw_body: bytes) -> tuple[str | None, int | None]:
     except (TypeError, ValueError, UnicodeEncodeError, RecursionError):
         return None, proof_version
     return digest, proof_version
+
+
+def _clean_report_text(value: str | None, field: str) -> str | None:
+    """Strip, validate control/surrogate chars, and cap an optional report text field."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    try:
+        reject_control_and_surrogate_chars(cleaned, field)
+    except ValueError as unusable:
+        raise error_contract.refusal(
+            400, str(unusable), code="malformed-request"
+        ) from unusable
+    return cleaned[:64]
 
 
 class UncachedRoute(APIRoute):
@@ -1056,8 +1070,8 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
             raise error_contract.refusal(
                 413, "report is too large", code="payload-too-large"
             )
-        clean_patch = security_patch.strip()[:64] if security_patch is not None else None
-        clean_build = build_id.strip()[:64] if build_id is not None else None
+        clean_patch = _clean_report_text(security_patch, "security_patch")
+        clean_build = _clean_report_text(build_id, "build_id")
         # 503 and the device keeps going: it sends a fresher report at its
         # next check-in, which is worth more than this one anyway.
         with refusing(
