@@ -37,6 +37,9 @@ class EnrollmentFlowTest {
             signer.initSign(pair.private)
             return EnrollmentFlow.DeviceKeys.Material(pair.public, signer).also { material = it }
         }
+
+        override fun loadExisting(): EnrollmentFlow.DeviceKeys.Material =
+            material ?: throw java.security.KeyStoreException("device key alias is absent")
     }
 
     private class RecordingStore(
@@ -202,7 +205,10 @@ class EnrollmentFlowTest {
         val secret = "secret-keystore-detail"
         val valid = TestCertificates.issueBundle(TestCertificates.generateKeyPair().public)
         val brokenKeys = object : EnrollmentFlow.DeviceKeys {
-            override fun ensure(): EnrollmentFlow.DeviceKeys.Material {
+            override fun ensure(): EnrollmentFlow.DeviceKeys.Material =
+                throw AssertionError("collect must not call ensure()")
+
+            override fun loadExisting(): EnrollmentFlow.DeviceKeys.Material {
                 throw java.security.KeyStoreException(secret)
             }
         }
@@ -218,6 +224,20 @@ class EnrollmentFlowTest {
         assertEquals(IdentityLifecycle.backoffSeconds(1), step.afterSeconds)
         assertTrue(step.detail.contains("keystore error"))
         assertFalse(step.detail.contains(secret))
+        assertNull(store.saved)
+    }
+
+    @Test
+    fun collectDoesNotGenerateAKeyWhenTheAliasIsAbsent() {
+        val valid = TestCertificates.issueBundle(TestCertificates.generateKeyPair().public)
+        val keys = CountingKeys()
+        val store = RecordingStore()
+        val (subject, _, _) = flow(mutableListOf(issued(valid)), keys = keys, store = store)
+
+        val step = subject.collect("req-1") as EnrollmentFlow.Step.Retry
+
+        assertEquals(0, keys.generated)
+        assertTrue(step.detail.contains("keystore error"))
         assertNull(store.saved)
     }
 
@@ -310,6 +330,10 @@ class EnrollmentFlowTest {
             override fun ensure(): EnrollmentFlow.DeviceKeys.Material {
                 error("keystore unavailable")
             }
+
+            override fun loadExisting(): EnrollmentFlow.DeviceKeys.Material {
+                error("keystore unavailable")
+            }
         }
         val subject = EnrollmentFlow(
             brokenKeys,
@@ -333,6 +357,8 @@ class EnrollmentFlowTest {
                 val signer = Signature.getInstance(CertificateRequest.SIGNATURE_ALGORITHM)
                 return EnrollmentFlow.DeviceKeys.Material(pair.public, signer)
             }
+
+            override fun loadExisting(): EnrollmentFlow.DeviceKeys.Material = ensure()
         }
         val subject = EnrollmentFlow(
             uninitializedSignerKeys,

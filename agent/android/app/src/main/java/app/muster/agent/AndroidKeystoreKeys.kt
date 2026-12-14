@@ -4,10 +4,9 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Log
+import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.KeyStore
-import java.security.PrivateKey
-import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 
 /**
@@ -39,62 +38,52 @@ class AndroidKeystoreKeys(
     private val alias: String = DEFAULT_ALIAS,
 ) : EnrollmentFlow.DeviceKeys {
 
+    private val lifecycle = KeystoreKeyLifecycle(
+        lock = KEY_LOCK,
+        backend = object : KeystoreKeyLifecycle.Backend {
+            override fun readEntry(): KeystoreKeyLifecycle.Entry {
+                val store = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                return KeystoreKeyLifecycle.fromKeyStoreEntry(store.getEntry(alias, null))
+            }
+
+            override fun generateKeyPair(strongBox: Boolean): KeyPair {
+                val builder = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
+                    .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                    .setDigests(KeyProperties.DIGEST_SHA256)
+                if (strongBox) builder.setIsStrongBoxBacked(true)
+
+                return KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
+                    .apply { initialize(builder.build()) }
+                    .generateKeyPair()
+            }
+
+            override fun onGenerating() {
+                Log.i(TAG, "generating a device key in the keystore (alias=$alias)")
+            }
+
+            override fun onStrongBoxFallback(error: Exception) {
+                Log.i(TAG, "no StrongBox on this device; using the TEE-backed keystore")
+            }
+
+            override fun onGenerationFailure(error: Exception) {
+                Log.e(TAG, "keystore key generation failed", error)
+            }
+        },
+    )
+
     /**
      * The device's key, generating it only if there is not one already.
      *
-     * Idempotent, and that is load-bearing rather than tidy: `EnrollmentFlow`
-     * calls this on every retry, and a version that generated each time would
-     * change the fingerprint on the screen while the operator is comparing it
-     * against the console.
+     * Idempotent and serialized across instances via [KEY_LOCK]: `EnrollmentFlow`
+     * calls this on every retry, and concurrent enrollment callers must not race
+     * to overwrite a newly generated keypair.
      */
-    override fun ensure(): EnrollmentFlow.DeviceKeys.Material {
-        val store = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+    override fun ensure(): EnrollmentFlow.DeviceKeys.Material = lifecycle.ensure()
 
-        val existing = store.getEntry(alias, null) as? KeyStore.PrivateKeyEntry
-        if (existing != null) {
-            return material(existing.privateKey, existing.certificate.publicKey)
-        }
-
-        Log.i(TAG, "generating a device key in the keystore (alias=$alias)")
-        val pair = generate(strongBox = true) ?: generate(strongBox = false)
-        ?: error("could not generate a device key in the Android Keystore")
-        return material(pair.private, pair.public)
-    }
-
-    private fun generate(strongBox: Boolean): java.security.KeyPair? = try {
-        val builder = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
-            .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
-            .setDigests(KeyProperties.DIGEST_SHA256)
-        if (strongBox) builder.setIsStrongBoxBacked(true)
-
-        KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
-            .apply { initialize(builder.build()) }
-            .generateKeyPair()
-    } catch (e: Exception) {
-        // Only the StrongBox attempt is allowed to fail quietly - the caller
-        // retries without it. A failure on the fallback is returned as null and
-        // becomes the error() above, because a device with no key cannot enroll
-        // and pretending otherwise produces a confusing failure much later.
-        if (strongBox) {
-            Log.i(TAG, "no StrongBox on this device; using the TEE-backed keystore")
-            null
-        } else {
-            Log.e(TAG, "keystore key generation failed", e)
-            null
-        }
-    }
-
-    private fun material(
-        privateKey: PrivateKey,
-        publicKey: java.security.PublicKey,
-    ): EnrollmentFlow.DeviceKeys.Material {
-        // A Signature initialised against the keystore handle. This is what
-        // CertificateRequest signs the CSR with, and it is the only way to use
-        // a key whose bytes nothing can read.
-        val signer = Signature.getInstance(CertificateRequest.SIGNATURE_ALGORITHM)
-        signer.initSign(privateKey)
-        return EnrollmentFlow.DeviceKeys.Material(publicKey, signer)
-    }
+    /**
+     * Read-only lookup of the existing device key. Never generates a new key.
+     */
+    override fun loadExisting(): EnrollmentFlow.DeviceKeys.Material = lifecycle.loadExisting()
 
     /** Is there already a key? Asked of the keystore, never cached. */
     fun exists(): Boolean =
@@ -103,6 +92,7 @@ class AndroidKeystoreKeys(
     companion object {
         private const val TAG = "muster"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private val KEY_LOCK = Any()
 
         /**
          * The alias is an interface with the device, not a local name.

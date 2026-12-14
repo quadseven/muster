@@ -20,7 +20,10 @@ class RenewalFlowTest {
             initialize(ECGenParameterSpec("secp256r1"))
         }.generateKeyPair()
 
-        override fun ensure(): EnrollmentFlow.DeviceKeys.Material {
+        override fun ensure(): EnrollmentFlow.DeviceKeys.Material =
+            throw AssertionError("renewal must not call ensure()")
+
+        override fun loadExisting(): EnrollmentFlow.DeviceKeys.Material {
             val signer = Signature.getInstance(CertificateRequest.SIGNATURE_ALGORITHM)
             signer.initSign(pair.private)
             return EnrollmentFlow.DeviceKeys.Material(pair.public, signer)
@@ -343,6 +346,9 @@ class RenewalFlowTest {
             runRenewal(
                 keys = object : EnrollmentFlow.DeviceKeys {
                     override fun ensure(): EnrollmentFlow.DeviceKeys.Material =
+                        throw AssertionError("renewal must not call ensure()")
+
+                    override fun loadExisting(): EnrollmentFlow.DeviceKeys.Material =
                         throw java.security.KeyStoreException(secret)
                 },
             ),

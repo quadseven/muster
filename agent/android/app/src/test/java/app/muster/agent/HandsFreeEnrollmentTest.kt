@@ -38,6 +38,9 @@ class HandsFreeEnrollmentTest {
             signer.initSign(pair.private)
             return EnrollmentFlow.DeviceKeys.Material(pair.public, signer).also { material = it }
         }
+
+        override fun loadExisting(): EnrollmentFlow.DeviceKeys.Material =
+            material ?: throw java.security.KeyStoreException("device key alias is absent")
     }
 
     private class Identity(
