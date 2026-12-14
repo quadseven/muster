@@ -226,7 +226,11 @@ def written(verb: str, stamps: Stamps, at: dt.datetime | None) -> Stamps | None:
             return None
         return replace(stamps, revoked_at=at, wipe_pending_at=None, revoked_before_wipe_at=None)
     if verb == ACK_REBOOT:
-        if stamps.reboot_requested_at is None:
+        if (
+            stamps.reboot_requested_at is None
+            or stamps.revoked_at is not None
+            or stamps.wipe_pending_at is not None
+        ):
             return None
         return replace(stamps, reboot_requested_at=None)
     raise ValueError(f"no such verb: {verb!r}")

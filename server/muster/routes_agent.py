@@ -120,23 +120,35 @@ def _apk_signature_checksum(state: State, apk: pathlib.Path) -> str:
         ) from unreadable
 
 
+# Fixed 32-character placeholder matching `SCANNED_CODE_BYTES` (24 bytes in
+# url-safe base64) for checking QR capacity before minting a live pairing code.
+_DRY_RUN_PAIRING_CODE = "A" * (enroll.SCANNED_CODE_BYTES * 4 // 3)
+
+
 def _validate_provision_inputs(
     *, role: str, wifi_ssid: str, wifi_password: str, wifi_security: str
 ) -> None:
     """Validate role and Wi-Fi fields before minting any pairing code."""
-    if role and not enroll._ROLE.match(role):
-        raise ValueError(
-            f"'{role}' is not a role: lowercase letters, digits and dashes, "
-            "starting with a letter, at most 31 characters. A role becomes "
-            "half of a policy file name and a Kubernetes Secret key, and a "
-            "dot in one would silently address a different scope."
-        )
+    enroll.validate_role(role)
     for field_name, field_value in (
         ("wifi_ssid", wifi_ssid),
         ("wifi_password", wifi_password),
         ("wifi_security", wifi_security),
     ):
         validation.reject_control_and_surrogate_chars(field_value, field_name)
+
+
+def _make_qr(data: dict):
+    """Build a QR code for a provisioning payload, turning overflow into ValueError."""
+    import segno
+
+    try:
+        return segno.make(provisioning.encode(data), error="m")
+    except segno.DataOverflowError as overflow:
+        raise ValueError(
+            "provisioning payload is too large to fit in a QR code; "
+            "shorten the Wi-Fi credentials or server URL and retry"
+        ) from overflow
 
 
 def _provision_qr(
@@ -183,8 +195,23 @@ def _provision_qr(
         wifi_password=wifi_password,
         wifi_security=wifi_security,
     )
+    payload_fields = {
+        "component": provisioning.ADMIN_COMPONENT_DEFAULT,
+        "download_url": f"{state.base_url.rstrip('/')}/agent.apk",
+        "checksum": checksum,
+        "server_url": state.base_url,
+        "wifi_ssid": wifi_ssid,
+        "wifi_password": wifi_password,
+        "wifi_security": wifi_security,
+    }
     code = ""
     if hands_free:
+        # Check QR capacity with a fixed-width placeholder BEFORE minting a live
+        # code or recording mint telemetry so an oversized payload leaves zero
+        # codes in CeremonyStore.
+        _make_qr(
+            provisioning.payload(**payload_fields, pairing_code=_DRY_RUN_PAIRING_CODE)
+        )
         # THE ROLE RIDES THE CODE (muster#70). Minting is the one moment an
         # administrator is deciding what this device is for - "make it a zippie
         # android" - and the device's key_id, which policy is keyed on, does not
@@ -206,20 +233,9 @@ def _provision_qr(
     # operator HOLDS; this is one they CHECK - "did I make this a zippie
     # android?" is exactly the question the text beside a QR is for, and getting
     # it wrong is a phone that comes up as the wrong kind of device.
-    data = provisioning.payload(
-        component=provisioning.ADMIN_COMPONENT_DEFAULT,
-        download_url=f"{state.base_url.rstrip('/')}/agent.apk",
-        checksum=checksum,
-        server_url=state.base_url,
-        pairing_code=code,
-        wifi_ssid=wifi_ssid,
-        wifi_password=wifi_password,
-        wifi_security=wifi_security,
-    )
-    import segno
-
+    data = provisioning.payload(**payload_fields, pairing_code=code)
     buffer = io.BytesIO()
-    segno.make(provisioning.encode(data), error="m").save(
+    _make_qr(data).save(
         buffer,
         kind="svg",
         scale=_QR_SCALE,

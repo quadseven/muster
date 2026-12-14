@@ -911,10 +911,37 @@ class MemoryRecords:
         with self._ceremony_lock:
             return self._pending.get(request_id)
 
-    def take_pending(self, request_id: str) -> Pending | None:
-        """Get and remove in one step. Two vouchers racing the same request
-        cannot both take it: the second gets None, not a second ceremony."""
+    def claim_pending(
+        self, request_id: str, now: float, lease_s: float
+    ) -> Pending | None:
+        """Atomically lease an unleased or lease-expired pending request."""
         with self._ceremony_lock:
+            entry = self._pending.get(request_id)
+            if entry is None:
+                return None
+            if entry.issuing_until is not None and entry.issuing_until > now:
+                return None
+            claimed = replace(entry, issuing_until=now + lease_s)
+            self._pending[request_id] = claimed
+            return claimed
+
+    def complete_pending(self, request_id: str) -> None:
+        """Delete a pending request once signing completes or is refused."""
+        with self._ceremony_lock:
+            self._pending.pop(request_id, None)
+
+    def take_pending(
+        self, request_id: str, now: float | None = None
+    ) -> Pending | None:
+        """Get and remove an unleased pending request in one step."""
+        with self._ceremony_lock:
+            entry = self._pending.get(request_id)
+            if entry is None:
+                return None
+            if entry.issuing_until is not None and (
+                now is None or entry.issuing_until > now
+            ):
+                return None
             return self._pending.pop(request_id, None)
 
     def list_pending(self) -> list[Pending]:
@@ -1416,12 +1443,15 @@ class PostgresRecords:
 
     def record_reboot_acknowledged(self, key_id: str) -> bool:
         def work(cursor):
-            # ONLY FROM REBOOT-REQUESTED, and only once, same guard shape as
-            # record_wipe_acknowledged. No second column to write: a rebooted
-            # device is expected back, not moved into a terminal state.
+            # ONLY FROM REBOOT-REQUESTED while active (neither revoked nor
+            # wipe-pending), and only once. A concurrent REVOKE or WIPE beats
+            # the acknowledgement and leaves reboot_requested_at untouched.
             cursor.execute(
                 "UPDATE kith_device SET reboot_requested_at = NULL"
-                " WHERE key_id = %s AND reboot_requested_at IS NOT NULL",
+                " WHERE key_id = %s"
+                "   AND reboot_requested_at IS NOT NULL"
+                "   AND revoked_at IS NULL"
+                "   AND wipe_pending_at IS NULL",
                 (key_id,),
             )
             return cursor.rowcount
@@ -1918,7 +1948,7 @@ class PostgresRecords:
         def work(cursor):
             cursor.execute(
                 "SELECT request_id, csr_der, public_key_der, device_name,"
-                "       presented_at, shape, role"
+                "       presented_at, shape, role, issuing_until"
                 "  FROM ceremony_pending WHERE request_id = %s",
                 (request_id,),
             )
@@ -1927,14 +1957,54 @@ class PostgresRecords:
         row = self._run(work)
         return _pending_from_row(row) if row is not None else None
 
-    def take_pending(self, request_id: str) -> Pending | None:
+    def claim_pending(
+        self, request_id: str, now: float, lease_s: float
+    ) -> Pending | None:
         def work(cursor):
             cursor.execute(
-                "DELETE FROM ceremony_pending WHERE request_id = %s"
+                "UPDATE ceremony_pending"
+                "   SET issuing_until = %s"
+                " WHERE request_id = %s"
+                "   AND (issuing_until IS NULL OR issuing_until <= %s)"
                 " RETURNING request_id, csr_der, public_key_der, device_name,"
-                "          presented_at, shape, role",
+                "           presented_at, shape, role, issuing_until",
+                (now + lease_s, request_id, now),
+            )
+            return cursor.fetchone()
+
+        row = self._run(work)
+        return _pending_from_row(row) if row is not None else None
+
+    def complete_pending(self, request_id: str) -> None:
+        def work(cursor):
+            cursor.execute(
+                "DELETE FROM ceremony_pending WHERE request_id = %s",
                 (request_id,),
             )
+
+        self._run(work)
+
+    def take_pending(
+        self, request_id: str, now: float | None = None
+    ) -> Pending | None:
+        def work(cursor):
+            if now is None:
+                cursor.execute(
+                    "DELETE FROM ceremony_pending"
+                    " WHERE request_id = %s AND issuing_until IS NULL"
+                    " RETURNING request_id, csr_der, public_key_der, device_name,"
+                    "           presented_at, shape, role, issuing_until",
+                    (request_id,),
+                )
+            else:
+                cursor.execute(
+                    "DELETE FROM ceremony_pending"
+                    " WHERE request_id = %s"
+                    "   AND (issuing_until IS NULL OR issuing_until <= %s)"
+                    " RETURNING request_id, csr_der, public_key_der, device_name,"
+                    "           presented_at, shape, role, issuing_until",
+                    (request_id, now),
+                )
             return cursor.fetchone()
 
         row = self._run(work)
@@ -1954,7 +2024,7 @@ class PostgresRecords:
         def work(cursor):
             cursor.execute(
                 "SELECT request_id, csr_der, public_key_der, device_name,"
-                "       presented_at, shape, role"
+                "       presented_at, shape, role, issuing_until"
                 "  FROM ceremony_pending ORDER BY presented_at"
             )
             return cursor.fetchall()
@@ -2119,6 +2189,7 @@ def _pending_from_row(row) -> Pending:
         presented_at=row[4],
         shape=Shape(row[5]),
         role=row[6],
+        issuing_until=row[7] if len(row) > 7 else None,
     )
 
 

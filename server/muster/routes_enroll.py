@@ -179,6 +179,36 @@ def _being_issued(state: "State", request_id: str) -> bool:
         return request_id in state.issuing
 
 
+def _complete_pending(state: "State", request_id: str) -> None:
+    """Clear a claimed pending row after signing completes or is refused with 422.
+
+    A store outage here must not turn an already-signed certificate into an
+    error or mask a 422 refusal; record the outage on telemetry so it is
+    observable and let the bounded lease expire naturally.
+    """
+    try:
+        state.enrollment.complete_pending(request_id)
+    except CeremonyUnreachable as unreachable:
+        state.telemetry.count("enroll.store.unreachable")
+        telemetry.event(
+            "could not clear pending enrollment lease",
+            request_id=request_id,
+            error=str(unreachable),
+        )
+
+
+def _issue_vouched(state: "State", request_id: str, pending) -> dict:
+    """Sign a claimed pending request and clear its lease on success or HTTP 422."""
+    try:
+        result = _issue(state, request_id, pending)
+    except HTTPException as refused:
+        if refused.status_code == 422:
+            _complete_pending(state, request_id)
+        raise
+    _complete_pending(state, request_id)
+    return result
+
+
 def _hand_over(state: "State", request_id: str) -> dict | None:
     """The cached certificate for this request, handed over once, or None.
 
@@ -420,7 +450,7 @@ def register(app: FastAPI, state: State, admin) -> None:
                     code=refused.outcome.value,
                 ) from refused
 
-            return _issue(state, request_id, pending)
+            return _issue_vouched(state, request_id, pending)
 
     @app.post("/v1/enroll/requests/{request_id}/decline", dependencies=[admin])
     def decline(request_id: str):

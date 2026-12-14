@@ -1057,6 +1057,13 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
         proven = _proven_device(
             state, request, nonce, signature_b64, certificate_pem
         ).key_id
+        kept = tuple(_kept_step(step) for step in steps)
+        if _report_bytes(kept) > REPORT_MAX_BYTES:
+            raise error_contract.refusal(
+                413, "report is too large", code="payload-too-large"
+            )
+        clean_patch = _clean_report_text(security_patch, "security_patch")
+        clean_build = _clean_report_text(build_id, "build_id")
         if not _take_diagnostic_slot(state, proven, state.report_last_sent):
             state.telemetry.count("device.report.refused", tags=["reason:rate-limit"])
             raise error_contract.refusal(
@@ -1065,13 +1072,6 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
                 code="rate-limited",
                 headers={"Retry-After": str(DIAGNOSTIC_INTERVAL_S)},
             )
-        kept = tuple(_kept_step(step) for step in steps)
-        if _report_bytes(kept) > REPORT_MAX_BYTES:
-            raise error_contract.refusal(
-                413, "report is too large", code="payload-too-large"
-            )
-        clean_patch = _clean_report_text(security_patch, "security_patch")
-        clean_build = _clean_report_text(build_id, "build_id")
         # 503 and the device keeps going: it sends a fresher report at its
         # next check-in, which is worth more than this one anyway.
         with refusing(

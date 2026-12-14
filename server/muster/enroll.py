@@ -219,6 +219,12 @@ CODE_RETENTION_S = 4 * max(DEFAULT_CODE_TTL_S, DEFAULT_SCANNED_CODE_TTL_S)
 # requests do not stay in the queue indefinitely.
 PENDING_TTL_S = 86400.0
 
+# Bounded lease duration while a replica is signing a vouched pending request.
+# While active (`issuing_until > now`), peer replicas keep answering HTTP 202
+# on collect while list_pending and decline hide the request. If the signing
+# replica crashes, the lease expires and the row can be reclaimed or swept.
+SIGNING_LEASE_S = 60.0
+
 # How often the sweeper runs. Codes live minutes and retention is tens of them;
 # a one-minute pass is frequent enough that the bound is real and cheap enough
 # that the scan is noise.
@@ -318,6 +324,17 @@ class Refused(Exception):
 # ub-common-name-length from X.509, and this string becomes a certificate's
 # Common Name.
 MAX_DEVICE_NAME = 64
+
+
+def validate_role(role: str) -> None:
+    """Validate that `role` is empty or a legal policy scope name. Raises ValueError."""
+    if role and not _ROLE.match(role):
+        raise ValueError(
+            f"'{role}' is not a role: lowercase letters, digits and dashes, "
+            "starting with a letter, at most 31 characters. A role becomes "
+            "half of a policy file name and a Kubernetes Secret key, and a "
+            "dot in one would silently address a different scope."
+        )
 
 
 def clean_device_name(name: str) -> str:
@@ -445,6 +462,10 @@ class Pending:
     # Carried from the code that was claimed, and on to the kith at issuance.
     role: str = ""
 
+    # Bounded lease expiry (epoch seconds) while a replica is signing this
+    # request, or None when waiting for an administrator to vouch.
+    issuing_until: float | None = None
+
     @property
     def self_vouched(self) -> bool:
         """Was this authorized when its code was minted?
@@ -524,8 +545,20 @@ class CeremonyStore(Protocol):
         """The request waiting under an id, or None. Does not remove it."""
         ...
 
-    def take_pending(self, request_id: str) -> Pending | None:
-        """Remove and return the request under an id, in one step."""
+    def claim_pending(
+        self, request_id: str, now: float, lease_s: float
+    ) -> Pending | None:
+        """Atomically lease an unleased (or lease-expired) pending request."""
+        ...
+
+    def complete_pending(self, request_id: str) -> None:
+        """Delete a pending request once signing completes or is refused."""
+        ...
+
+    def take_pending(
+        self, request_id: str, now: float | None = None
+    ) -> Pending | None:
+        """Remove and return an unleased pending request under an id, in one step."""
         ...
 
     def list_pending(self) -> list[Pending]:
@@ -634,13 +667,7 @@ class Enrollment:
         # where it is used. By the time a role reaches `policy.py` it is half a
         # filename and a bad one has already been written into a Secret; by the
         # time it reaches the kith it is a row. This is the boundary.
-        if role and not _ROLE.match(role):
-            raise ValueError(
-                f"'{role}' is not a role: lowercase letters, digits and dashes, "
-                "starting with a letter, at most 31 characters. A role becomes "
-                "half of a policy file name and a Kubernetes Secret key, and a "
-                "dot in one would silently address a different scope."
-            )
+        validate_role(role)
         if ttl_s is None:
             ttl_s = (
                 DEFAULT_SCANNED_CODE_TTL_S
@@ -803,11 +830,14 @@ class Enrollment:
         # vouching for the same request at once both reach that take, and the
         # second must get the same `NOT_PENDING` the first would have got a
         # moment later - not a missing row.
+        now = self._now()
         entry = self._call(self.store.get_pending, request_id)
         if entry is None:
             raise Refused(Outcome.NOT_PENDING)
-        if entry.expired_at(self._now()):
-            self._call(self.store.take_pending, request_id)
+        if entry.issuing_until is not None and entry.issuing_until > now:
+            raise Refused(Outcome.NOT_PENDING)
+        if entry.expired_at(now):
+            self._call(self.store.take_pending, request_id, now)
             raise Refused(Outcome.NOT_PENDING)
 
         # COMPARED AS BYTES (muster#302). `hmac.compare_digest` raises TypeError
@@ -825,27 +855,41 @@ class Enrollment:
                 "the fingerprint on the device does not match this request - "
                 "somebody else may be enrolling against your pairing code",
             )
-        taken = self._call(self.store.take_pending, request_id)
-        if taken is None or taken.expired_at(self._now()):
+        now = self._now()
+        claimed = self._call(self.store.claim_pending, request_id, now, SIGNING_LEASE_S)
+        if claimed is None:
             raise Refused(Outcome.NOT_PENDING)
-        return taken
+        if claimed.expired_at(now):
+            self._call(self.store.complete_pending, request_id)
+            raise Refused(Outcome.NOT_PENDING)
+        return claimed
+
+    def complete_pending(self, request_id: str) -> None:
+        """Remove a claimed pending request after signing finishes or is refused."""
+        self._call(self.store.complete_pending, request_id)
 
     def decline(self, request_id: str) -> Pending:
         """An administrator declines a pending request, removing it without issuing."""
-        taken = self._call(self.store.take_pending, request_id)
-        if taken is None or taken.expired_at(self._now()):
+        now = self._now()
+        taken = self._call(self.store.take_pending, request_id, now)
+        if taken is None or taken.expired_at(now):
             raise Refused(Outcome.NOT_PENDING)
         return taken
 
     def is_pending(self, request_id: str) -> bool:
-        """Is anything waiting for a vouch under this id?
+        """Is anything waiting for a vouch or actively being issued under this id?
 
         Used by collection, which answers "still waiting" (202) rather than
         "no such request" (404, which a device reads as stop polling) while a
-        human is still to be asked.
+        human is still to be asked or another replica is signing the certificate.
         """
         entry = self._call(self.store.get_pending, request_id)
-        return entry is not None and not entry.expired_at(self._now())
+        if entry is None:
+            return False
+        now = self._now()
+        if entry.issuing_until is not None and entry.issuing_until > now:
+            return True
+        return not entry.expired_at(now)
 
     def list_pending(self) -> list[Pending]:
         """What is waiting to be vouched for, for the console's queue."""
@@ -854,6 +898,7 @@ class Enrollment:
             entry
             for entry in self._call(self.store.list_pending)
             if not entry.expired_at(now)
+            and (entry.issuing_until is None or entry.issuing_until <= now)
         ]
 
     # ---- housekeeping ----------------------------------------------------

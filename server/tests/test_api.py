@@ -323,6 +323,177 @@ def test_one_ceremony_runs_across_two_instances_on_one_store(clock):
     assert client_b.get(f"/v1/enroll/requests/{request_id}/identity").status_code == 404
 
 
+def test_peer_replica_returns_202_during_signing_and_200_after_completion(
+    clock, monkeypatch
+):
+    """While replica A is inside `ca.issue`, both replica A and peer replica B
+    return HTTP 202 on collect, while peer `list_pending` and `decline` exclude
+    the actively leased request. Once signing completes, peer collect returns 200."""
+    records = kith_store.MemoryRecords()
+    authority = Authority.create(
+        "muster test CA",
+        clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
+    )
+    state_a, client_a = _replica(clock, records, authority)
+    _state_b, client_b = _replica(clock, records, authority)
+
+    code = client_a.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
+    csr_pem, _key = _csr_pem()
+    presented = client_b.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": csr_pem, "device_name": "pixel-lease"},
+    ).json()
+    request_id = presented["request_id"]
+    identity_path = f"/v1/enroll/requests/{request_id}/identity"
+
+    observed = {}
+    real_issue = state_a.authority.issue
+
+    def issue_while_polling(*args, **kwargs):
+        observed["signing_replica_collect"] = client_a.get(identity_path).status_code
+        observed["peer_replica_collect"] = client_b.get(identity_path).status_code
+        observed["peer_list_pending"] = client_b.get(
+            "/v1/enroll/requests", cookies=ADMIN
+        ).json()["pending"]
+        observed["peer_decline"] = client_b.post(
+            f"/v1/enroll/requests/{request_id}/decline", cookies=ADMIN
+        ).status_code
+        return real_issue(*args, **kwargs)
+
+    monkeypatch.setattr(state_a.authority, "issue", issue_while_polling)
+
+    vouched = client_a.post(
+        f"/v1/enroll/requests/{request_id}/vouch",
+        json={"fingerprint": presented["fingerprint"]},
+        cookies=ADMIN,
+    )
+    assert vouched.status_code == 200, vouched.text
+    assert observed == {
+        "signing_replica_collect": 202,
+        "peer_replica_collect": 202,
+        "peer_list_pending": [],
+        "peer_decline": 404,
+    }
+
+    collected = client_b.get(identity_path)
+    assert collected.status_code == 200, collected.text
+    assert client_b.get(identity_path).status_code == 404
+
+
+def test_concurrent_vouch_issues_one_certificate_and_returns_404_to_second(
+    clock, monkeypatch
+):
+    """Two simultaneous vouch requests for the same request_id issue exactly
+    one certificate and answer HTTP 404 to the second caller."""
+    import threading
+
+    records = kith_store.MemoryRecords()
+    authority = Authority.create(
+        "muster test CA",
+        clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
+    )
+    _state_a, client_a = _replica(clock, records, authority)
+    _state_b, client_b = _replica(clock, records, authority)
+
+    code = client_a.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
+    csr_pem, _key = _csr_pem()
+    presented = client_a.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": csr_pem, "device_name": "pixel-race"},
+    ).json()
+    request_id = presented["request_id"]
+    fp = presented["fingerprint"]
+
+    barrier = threading.Barrier(2, timeout=2.0)
+    real_get_pending = records.get_pending
+
+    def synchronized_get_pending(req_id):
+        result = real_get_pending(req_id)
+        try:
+            barrier.wait()
+        except threading.BrokenBarrierError:
+            pass
+        return result
+
+    issue_count = 0
+    issue_lock = threading.Lock()
+    real_issue = authority.issue
+
+    def counted_issue(*args, **kwargs):
+        nonlocal issue_count
+        with issue_lock:
+            issue_count += 1
+        return real_issue(*args, **kwargs)
+
+    monkeypatch.setattr(records, "get_pending", synchronized_get_pending)
+    monkeypatch.setattr(authority, "issue", counted_issue)
+
+    statuses = []
+
+    def do_vouch(c):
+        resp = c.post(
+            f"/v1/enroll/requests/{request_id}/vouch",
+            json={"fingerprint": fp},
+            cookies=ADMIN,
+        )
+        statuses.append(resp.status_code)
+
+    threads = [
+        threading.Thread(target=do_vouch, args=(client_a,)),
+        threading.Thread(target=do_vouch, args=(client_b,)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+
+    assert sorted(statuses) == [200, 404], statuses
+    assert issue_count == 1
+
+
+@pytest.mark.parametrize("kind", ["untrusted", "invalid_name"])
+def test_vouch_422_refusal_deletes_pending_row_immediately(clock, monkeypatch, kind):
+    """When `_issue` refuses with HTTP 422 (Untrusted CSR or ValueError invalid
+    device name), the pending row is deleted immediately rather than lingering
+    until lease expiry."""
+    from muster.ca import Untrusted
+
+    exc = (
+        Untrusted("CSR rejected by CA")
+        if kind == "untrusted"
+        else ValueError("invalid common name")
+    )
+    records = kith_store.MemoryRecords()
+    authority = Authority.create(
+        "muster test CA",
+        clock=lambda: dt.datetime(2026, 8, 18, tzinfo=dt.timezone.utc),
+    )
+    state_a, client_a = _replica(clock, records, authority)
+    _state_b, client_b = _replica(clock, records, authority)
+
+    code = client_a.post("/v1/enroll/codes", json={}, cookies=ADMIN).json()["code"]
+    csr_pem, _key = _csr_pem()
+    presented = client_a.post(
+        "/v1/enroll/requests",
+        json={"code": code, "csr_pem": csr_pem, "device_name": "pixel-bad"},
+    ).json()
+    request_id = presented["request_id"]
+
+    def refuse(*_args, **_kwargs):
+        raise exc
+
+    monkeypatch.setattr(state_a.authority, "issue", refuse)
+
+    vouched = client_a.post(
+        f"/v1/enroll/requests/{request_id}/vouch",
+        json={"fingerprint": presented["fingerprint"]},
+        cookies=ADMIN,
+    )
+    assert vouched.status_code == 422, vouched.text
+    assert client_b.get(f"/v1/enroll/requests/{request_id}/identity").status_code == 404
+    assert client_b.get("/v1/enroll/requests", cookies=ADMIN).json()["pending"] == []
+
+
 # ---- one proof, two replicas (muster#274) ---------------------------------
 #
 # Every proven device request is two HTTP requests: a challenge, then the
@@ -4693,6 +4864,54 @@ def test_a_role_that_is_not_a_role_is_a_400_rather_than_a_500(state, tmp_path):
         assert client.post(
             "/v1/provision/qr", json={"role": bad}, cookies=ADMIN
         ).status_code == 400, bad
+
+
+def test_provision_qr_rejects_invalid_role_when_hands_free_is_false(state, tmp_path):
+    """`validate_role` runs unconditionally regardless of `hands_free`, while
+    ordinary valid inputs still succeed."""
+    client, _apk = _published(state, tmp_path)
+    for bad in ("../etc", "has.dot", "UPPER"):
+        refused = client.post(
+            "/v1/provision/qr",
+            json={"hands_free": False, "role": bad},
+            cookies=ADMIN,
+        )
+        assert refused.status_code == 400, (bad, refused.text)
+    assert state.enrollment.codes == {}
+
+    valid_static = client.post(
+        "/v1/provision/qr",
+        json={"hands_free": False, "role": "zippie", "wifi_ssid": "GuestNet"},
+        cookies=ADMIN,
+    )
+    assert valid_static.status_code == 200, valid_static.text
+    assert state.enrollment.codes == {}
+
+    valid_hands_free = client.post(
+        "/v1/provision/qr",
+        json={"hands_free": True, "role": "zippie", "wifi_ssid": "GuestNet"},
+        cookies=ADMIN,
+    )
+    assert valid_hands_free.status_code == 200, valid_hands_free.text
+    assert len(state.enrollment.codes) == 1
+
+
+@pytest.mark.parametrize("hands_free", [True, False])
+def test_provision_qr_oversized_wifi_ssid_returns_400_with_zero_minted_codes(
+    state, tmp_path, hands_free
+):
+    """An oversized provisioning payload fails the QR capacity dry-run with
+    HTTP 400 before minting a pairing code or emitting mint telemetry."""
+    client, _apk = _published(state, tmp_path)
+
+    refused = client.post(
+        "/v1/provision/qr",
+        json={"hands_free": hands_free, "wifi_ssid": "S" * 3000},
+        cookies=ADMIN,
+    )
+    assert refused.status_code == 400, refused.text
+    assert state.enrollment.codes == {}
+    assert not any("enroll.code.minted" in line for line in state.telemetry.sent)
 
 
 # ---- re-roling a device (muster#73) --------------------------------------

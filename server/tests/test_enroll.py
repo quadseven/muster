@@ -688,20 +688,20 @@ def test_overlapping_presentations_cannot_spend_one_code_twice(
 
 
 def test_two_administrators_vouching_at_once_get_a_refusal_not_a_crash(enroll):
-    """`vouch` reads the request, compares the fingerprint, and only then takes
-    it. A second vouch that lands between the read and the take must be
-    refused as NOT_PENDING, the answer it would have got a moment later -
-    not a missing row that becomes a 500 on the console."""
+    """`vouch` reads the request, compares the fingerprint, and only then claims
+    a signing lease. A second vouch that lands between the read and the claim
+    must be refused as NOT_PENDING, the answer it would have got a moment later
+    - not a missing row that becomes a 500 on the console."""
     code = enroll.mint()
     pending = _present(enroll, code)
-    # The other administrator's vouch wins between this one's read and its take.
-    real_take = enroll.store.take_pending
+    # The other administrator's vouch wins between this one's read and its claim.
+    real_claim = enroll.store.claim_pending
 
-    def take_then_lose_the_race(request_id):
-        real_take(request_id)
-        return real_take(request_id)
+    def claim_then_lose_the_race(request_id, now, lease_s):
+        real_claim(request_id, now, lease_s)
+        return real_claim(request_id, now, lease_s)
 
-    enroll.store.take_pending = take_then_lose_the_race
+    enroll.store.claim_pending = claim_then_lose_the_race
     with pytest.raises(Refused) as caught:
         enroll.vouch(pending.request_id, pending.fingerprint)
     assert caught.value.outcome is Outcome.NOT_PENDING
@@ -921,8 +921,9 @@ def _shared_pair():
 
 
 def test_one_ceremony_runs_across_two_instances_on_one_store():
-    """Mint on A, present on B, vouch on A: the pending request B created is
-    the one A vouches for, because both read the same store."""
+    """Mint on A, present on B, vouch on A: while A holds the signing lease, B
+    still sees `is_pending` as True (so collect returns 202), `list_pending`
+    and `decline` exclude it, and `complete_pending` clears it."""
     enroll_a, enroll_b, _clock, _store = _shared_pair()
 
     code = enroll_a.mint()
@@ -933,7 +934,51 @@ def test_one_ceremony_runs_across_two_instances_on_one_store():
     vouched = enroll_a.vouch(pending.request_id, pending.fingerprint)
     assert vouched.csr_der == CSR
     assert vouched.device_name == "pixel-6a"
+    assert enroll_b.is_pending(pending.request_id)
+    assert enroll_b.list_pending() == []
+    with pytest.raises(Refused) as declined:
+        enroll_b.decline(pending.request_id)
+    assert declined.value.outcome is Outcome.NOT_PENDING
+
+    enroll_a.complete_pending(pending.request_id)
     assert not enroll_b.is_pending(pending.request_id)
+
+
+def test_expired_signing_lease_can_be_reclaimed_or_swept():
+    """If a signing replica crashes before calling complete_pending, the
+    bounded lease expires so another vouch can reclaim it or sweep can drop it."""
+    from muster.enroll import SIGNING_LEASE_S
+
+    enroll_a, enroll_b, clock, _store = _shared_pair()
+    code = enroll_a.mint()
+    pending = _present(enroll_b, code)
+
+    enroll_a.vouch(pending.request_id, pending.fingerprint)
+    with pytest.raises(Refused) as active:
+        enroll_b.vouch(pending.request_id, pending.fingerprint)
+    assert active.value.outcome is Outcome.NOT_PENDING
+
+    # Once the lease expires, a peer replica can reclaim and vouch again.
+    clock.advance(SIGNING_LEASE_S)
+    assert [p.request_id for p in enroll_b.list_pending()] == [pending.request_id]
+    reclaimed = enroll_b.vouch(pending.request_id, pending.fingerprint)
+    assert reclaimed.request_id == pending.request_id
+
+    # And past PENDING_TTL_S, sweep removes it even if never completed.
+    clock.advance(PENDING_TTL_S)
+    assert enroll_b.sweep() >= 1
+    assert not enroll_b.is_pending(pending.request_id)
+
+
+def test_validate_role_accepts_valid_and_rejects_invalid():
+    from muster.enroll import validate_role
+
+    for good in ("", "zippie", "a", "kiosk-1", "a" * 31):
+        validate_role(good)
+
+    for bad in ("Zippie", "has.dot", "1start", "trailing-", "a" * 32):
+        with pytest.raises(ValueError):
+            validate_role(bad)
 
 
 def test_expiry_holds_when_present_lands_on_another_instance():

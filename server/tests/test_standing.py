@@ -82,16 +82,12 @@ TRANSITIONS = {
 }
 
 # WHAT `Kith` DOES WHEN THE ROUTE IN FRONT OF IT IS NOT THERE. These cells
-# differ because the refusal lives above this seam today: `_proven_device`
-# stops a revoked or wipe-pending device on non-wipe routes, and the reboot
-# route refuses to arm a revoked one. Worth pinning, because anything that
-# moves those checks has to move them on purpose.
+# differ because the refusal lives above this seam today: the reboot route
+# refuses to arm a revoked device. Worth pinning, because anything that moves
+# those checks has to move them on purpose.
 PAST_THE_ROUTES = {
     ("R", "reboot"): "R+B*",
     ("R+B", "reboot"): "R+B*",
-    ("R+B", "ack_reboot"): "R",
-    ("Q+B", "ack_reboot"): "Q",
-    ("QR+B", "ack_reboot"): "QR",
 }
 
 # What each state is answered on the device channel: a status, then the files
@@ -364,3 +360,48 @@ def test_what_each_state_is_served(enrolled, state):
     assert response.status_code == status
     if files is not None:
         assert set(response.json()["files"]) == files
+
+
+@pytest.mark.parametrize("racing_verb", ["revoke", "wipe"])
+def test_concurrent_revoke_or_wipe_blocks_reboot_ack_with_409(
+    tmp_path, monkeypatch, racing_verb
+):
+    """When REVOKE or WIPE lands after `_proven_device` passes and before the
+    conditional `acknowledged_reboot` write, `POST /v1/device/reboot` refuses
+    with HTTP 409 and leaves `reboot_requested_at` untouched."""
+    root = tmp_path / "policy"
+    root.mkdir()
+    (root / "kith.restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+    clock = Ticking()
+    state, _records = _kith_state(clock_=clock)
+    state.policies = policy.Policies(root=root)
+    client, _apk = _published_and_proving(state, tmp_path)
+    key, device_key = _enrolled_device(client, state, tmp_path)
+    enrolled = Enrolled(client, key, device_key, _collect_identity(client, state), clock)
+
+    assert _on_route(enrolled, "reboot").status_code == 200
+    before_reboot_at = _device_view(enrolled)["reboot_requested_at"]
+    assert before_reboot_at is not None
+
+    real_ack = state.kith.acknowledged_reboot
+
+    def ack_after_concurrent_standing_change(key_id_: str) -> bool:
+        if racing_verb == "revoke":
+            assert state.kith.set_revoked(key_id_, True)
+        else:
+            assert state.kith.set_wipe_pending(key_id_, True)
+        return real_ack(key_id_)
+
+    monkeypatch.setattr(
+        state.kith, "acknowledged_reboot", ack_after_concurrent_standing_change
+    )
+
+    response = _on_route(enrolled, "ack_reboot")
+
+    assert response.status_code == 409, response.text
+    after = _device_view(enrolled)
+    assert after["reboot_requested_at"] == before_reboot_at
+    if racing_verb == "revoke":
+        assert after["revoked_at"] is not None
+    else:
+        assert after["wipe_pending_at"] is not None
