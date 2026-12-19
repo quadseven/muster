@@ -227,6 +227,10 @@ class Device:
     # it cannot drift from the schedule the device actually keeps. None until
     # a device reports one.
     check_in_interval_s: int | None = None
+    # When an administrator forgot this device (muster#370). A TOMBSTONE, not a
+    # deletion: the row keeps its revocation, so proof refuses the key and the
+    # CRL keeps its serials until they expire. None means it is on the roster.
+    forgotten_at: dt.datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -359,6 +363,8 @@ class Records(Protocol):
     def record_admin_name(self, key_id: str, name: str | None) -> bool: ...
 
     def record_revocation(self, key_id: str, at: dt.datetime | None) -> bool: ...
+
+    def record_forgotten(self, key_id: str, at: dt.datetime) -> bool: ...
 
     def record_wipe_pending(self, key_id: str, at: dt.datetime | None) -> bool: ...
 
@@ -569,6 +575,7 @@ class MemoryRecords:
                 wipe_pending_at=device.wipe_pending_at,
                 reboot_requested_at=device.reboot_requested_at,
                 revoked_before_wipe_at=self._revoked_before_wipe.get(key_id),
+                forgotten_at=device.forgotten_at,
             ),
             at,
         )
@@ -583,8 +590,13 @@ class MemoryRecords:
             revoked_at=after.revoked_at,
             wipe_pending_at=after.wipe_pending_at,
             reboot_requested_at=after.reboot_requested_at,
+            forgotten_at=after.forgotten_at,
         )
         return True
+
+    def record_forgotten(self, key_id: str, at: dt.datetime) -> bool:
+        # THE ROW STAYS (muster#370). See `Device.forgotten_at`.
+        return self._transition(key_id, standing.FORGET, at)
 
     def record_revocation(self, key_id: str, at: dt.datetime | None) -> bool:
         # BOTH DIRECTIONS THROUGH ONE METHOD, `at=None` being readmission. Either
@@ -657,7 +669,13 @@ class MemoryRecords:
         }
 
     def roll(self) -> list[Member]:
-        members = [self._member(device) for device in self._devices.values()]
+        # THE ROSTER LEAVES OUT FORGOTTEN DEVICES (muster#370). member() and the
+        # revocation reads keep them: proof and the CRL still need the row.
+        members = [
+            self._member(device)
+            for device in self._devices.values()
+            if device.forgotten_at is None
+        ]
         members.sort(key=lambda m: m.device.first_seen)
         return members
 
@@ -698,6 +716,9 @@ class MemoryRecords:
             device.revoked_at
             or self._revoked_before_wipe.get(key_id)
             or device.wipe_pending_at
+            # Last, and only ever reached when a racing write cleared the
+            # revocation of a forgotten device: its serials stay on the CRL.
+            or device.forgotten_at
         )
 
     def certificate_status(self, serial: str) -> CertificateStatus | None:
@@ -1385,7 +1406,22 @@ class PostgresRecords:
                 "UPDATE kith_device"
                 "   SET revoked_at = %s, wipe_pending_at = NULL,"
                 "       revoked_before_wipe_at = NULL"
-                " WHERE key_id = %s",
+                " WHERE key_id = %s AND forgotten_at IS NULL",
+                (at, key_id),
+            )
+            return cursor.rowcount
+
+        return bool(self._run(work))
+
+    def record_forgotten(self, key_id: str, at: dt.datetime) -> bool:
+        def work(cursor):
+            # A REVOKED ROW, AND ONLY ONCE (muster#370). The conditional UPDATE is
+            # the store's own guard, the same one `standing.written` states.
+            cursor.execute(
+                "UPDATE kith_device"
+                "   SET forgotten_at = %s"
+                " WHERE key_id = %s AND revoked_at IS NOT NULL"
+                "   AND forgotten_at IS NULL",
                 (at, key_id),
             )
             return cursor.rowcount
@@ -1409,7 +1445,7 @@ class PostgresRecords:
                     "   SET revoked_at = COALESCE(revoked_before_wipe_at, revoked_at),"
                     "       revoked_before_wipe_at = NULL,"
                     "       wipe_pending_at = NULL"
-                    " WHERE key_id = %s",
+                    " WHERE key_id = %s AND forgotten_at IS NULL",
                     (key_id,),
                 )
                 return cursor.rowcount
@@ -1418,7 +1454,7 @@ class PostgresRecords:
                 "   SET revoked_before_wipe_at = COALESCE(revoked_at, revoked_before_wipe_at),"
                 "       revoked_at = NULL,"
                 "       wipe_pending_at = %s"
-                " WHERE key_id = %s",
+                " WHERE key_id = %s AND forgotten_at IS NULL",
                 (at, key_id),
             )
             return cursor.rowcount
@@ -1586,7 +1622,10 @@ class PostgresRecords:
         "       d.admin_name,"
         "       d.reboot_requested_at,"
         # muster#77, appended for the same positional reason.
-        "       d.check_in_interval_s"
+        "       d.check_in_interval_s,"
+        # LAST OF ALL, muster#370: the roster filters on it, and member() and
+        # the revocation reads keep the row it marks.
+        "       d.forgotten_at"
         "  FROM kith_device d"
         "  LEFT JOIN LATERAL ("
         "    SELECT n.serial, n.not_after"
@@ -1603,7 +1642,9 @@ class PostgresRecords:
 
     def roll(self) -> list[Member]:
         def work(cursor):
-            cursor.execute(self._ROLL + " ORDER BY d.first_seen")
+            cursor.execute(
+                self._ROLL + " WHERE d.forgotten_at IS NULL ORDER BY d.first_seen"
+            )
             return cursor.fetchall()
 
         return [_member_from_row(row) for row in self._run(work)]
@@ -1646,7 +1687,7 @@ class PostgresRecords:
             cursor.execute(
                 "SELECT c.serial, c.request_id, c.not_before, c.not_after,"
                 "       c.issued_at, c.certificate_pem, c.collected_at,"
-                "       COALESCE(d.revoked_at, d.revoked_before_wipe_at, d.wipe_pending_at)"
+                "       COALESCE(d.revoked_at, d.revoked_before_wipe_at, d.wipe_pending_at, d.forgotten_at)"
                 "  FROM kith_certificate c"
                 "  JOIN kith_device d ON d.key_id = c.key_id"
                 " WHERE c.serial = %s",
@@ -1662,10 +1703,10 @@ class PostgresRecords:
             cursor.execute(
                 "SELECT c.serial, c.request_id, c.not_before, c.not_after,"
                 "       c.issued_at, c.certificate_pem, c.collected_at,"
-                "       COALESCE(d.revoked_at, d.revoked_before_wipe_at, d.wipe_pending_at)"
+                "       COALESCE(d.revoked_at, d.revoked_before_wipe_at, d.wipe_pending_at, d.forgotten_at)"
                 "  FROM kith_certificate c"
                 "  JOIN kith_device d ON d.key_id = c.key_id"
-                " WHERE COALESCE(d.revoked_at, d.revoked_before_wipe_at, d.wipe_pending_at) IS NOT NULL"
+                " WHERE COALESCE(d.revoked_at, d.revoked_before_wipe_at, d.wipe_pending_at, d.forgotten_at) IS NOT NULL"
                 "   AND c.not_after > %s"
                 " ORDER BY c.serial",
                 (at,),
@@ -2146,6 +2187,7 @@ def _member_from_row(row) -> Member:
             admin_name=row[11] if len(row) > 11 else None,
             reboot_requested_at=row[12] if len(row) > 12 else None,
             check_in_interval_s=row[13] if len(row) > 13 else None,
+            forgotten_at=row[14] if len(row) > 14 else None,
         ),
         certificates=row[5],
         current_serial=row[6],
@@ -2436,6 +2478,22 @@ class Kith:
                 lambda records: records.record_revocation(
                     key_id, self._clock() if revoked else None
                 )
+            )
+        )
+
+    def set_forgotten(self, key_id: str) -> bool:
+        """Take a REVOKED device off the roster for good (muster#370).
+
+        False when the kith has no such key, or the device is not revoked, or it
+        was already forgotten: the store's guard refused. The route checks the
+        standing first and answers the reason; this is the same answer again.
+        Synchronous for the reason `set_revoked` gives: a forget reported done
+        while still queued would leave the device on the roster it was meant
+        to leave.
+        """
+        return bool(
+            self._write_now(
+                lambda records: records.record_forgotten(key_id, self._clock())
             )
         )
 

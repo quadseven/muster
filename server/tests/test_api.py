@@ -4010,6 +4010,7 @@ ADMINISTRATOR_ONLY = {
     # itself could make that confirmation lie.
     ("POST", "/v1/kith/{key_id}/name"),
     ("POST", "/v1/kith/{key_id}/revoke"),
+    ("POST", "/v1/kith/{key_id}/forget"),
     # muster#15: the separate state that must come BEFORE revocation, so the
     # wipe instruction can still travel to the device that will be refused
     # after it acknowledges.
@@ -8292,7 +8293,7 @@ def test_the_roll_offers_the_verbs_standing_allows(state, tmp_path):
     assert client.post(
         f"/v1/kith/{key_id}/revoke", json={"revoked": True}, cookies=ADMIN
     ).status_code == 200
-    assert offered() == ["wipe", "readmit"]
+    assert offered() == ["wipe", "readmit", "forget"]
     assert client.post(
         f"/v1/kith/{key_id}/wipe", json={"wipe": True}, cookies=ADMIN
     ).status_code == 200

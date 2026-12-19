@@ -328,6 +328,13 @@ Revocation is the deliberate version of the same outcome and IS reversible -
 administrator can revoke the wrong key_id and the alternative to a way back is
 wiping a device.
 
+Forgetting is the one step after revocation that does not reverse.
+`POST /v1/kith/{key_id}/forget` takes a revoked device off the Recognized devices
+roster and keeps its row as a tombstone, so its key stays refused and its
+certificates stay on the revocation list until they expire. A forgotten key
+cannot be readmitted; the same handset comes back as a new device with a new
+key, which an administrator vouches for again (muster#370).
+
 So:
 
 - **Every write is deferred, never refused.** What happened is appended to a

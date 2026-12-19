@@ -1913,3 +1913,15 @@ whose certificate was signed on a pod can still collect it while the store is
 down, because the store copy may still be in the kith backlog. REPLICA COUNT
 and rollout strategy are the infrastructure manifest's decision, deliberately
 not changed here: shared state first, then the number.
+
+### D37. A forgotten device is a tombstone, not a deleted row
+
+An administrator can revoke a device but could never clear it, so the Recognized devices roster kept every handset and router that had ever been revoked (muster#370). The fix is a Forget action on a REVOKED device only. It sets `kith_device.forgotten_at`, and the roster leaves those rows out.
+
+The row is kept, and the reason is in the schema. `kith_certificate` cascades from `kith_device`, so a DELETE would drop every serial the device was issued from the revocation list, and the CRL and OCSP would then answer "good" for a key the administrator had cut off. A delete would also reopen muster#166: a presented certificate with no row is written back by proof as a fresh device, and a forgotten handset would be active again the next time it called.
+
+So the tombstone keeps `revoked_at`, which keeps the refusal in `_proven_device` and the serials on the CRL until their own expiry. The roster filters on `forgotten_at`; `member()`, the proof path and the revocation reads do not. Forgotten is terminal: `standing.written` and the conditional SQL take no change to a forgotten row, `served` refuses it even if a racing erase cleared its revocation, and renewal cannot clear it because the issuance upsert never names the column.
+
+The orphaned policy files are reported, not served. The forget response lists the device-scoped managed files by name, read before the write, and a directory that cannot be listed is a 503 with nothing forgotten. An empty list from an unreadable directory would read as "nothing orphaned", which is the silent-absence failure `Policies.status()` exists to prevent.
+
+Rejected: deleting the row (above), and a separate forgotten table, which would need the same proof and CRL reads joined to a second place for one bit of state.

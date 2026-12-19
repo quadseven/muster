@@ -82,7 +82,8 @@ def _in_state(state: str) -> tuple[_Row, dt.datetime | None, dt.datetime]:
 
 
 def test_the_module_names_the_same_verbs_as_the_table():
-    assert set(standing.VERBS) == set(VERBS)
+    # The eight-verb table predates FORGET (muster#370); test_forget.py pins it.
+    assert set(standing.VERBS) == set(VERBS) | {standing.FORGET}
 
 
 @pytest.mark.parametrize("state,verb", ALL_PAIRS)
@@ -145,12 +146,12 @@ def test_offered_never_shows_a_verb_permits_refuses(state, verb):
     "now,shown",
     [
         (Standing(), ("reboot", "wipe", "revoke")),
-        (Standing(revoked=True), ("wipe", "readmit")),
+        (Standing(revoked=True), ("wipe", "readmit", "forget")),
         (Standing(wipe_pending=True), ("reboot", "call_off_wipe")),
         (Standing(reboot_requested=True), ("call_off_reboot", "wipe", "revoke")),
         (
             Standing(revoked=True, reboot_requested=True),
-            ("call_off_reboot", "wipe", "readmit"),
+            ("call_off_reboot", "wipe", "readmit", "forget"),
         ),
         (
             Standing(wipe_pending=True, reboot_requested=True),
@@ -176,8 +177,10 @@ def test_no_device_verb_is_ever_offered_to_an_administrator():
 
 
 def test_only_the_verbs_with_a_refusal_need_a_read_first():
+    # A forgotten device refuses every administrator verb (muster#370), so every
+    # verb can now be refused and every route reads the standing first.
     refusable = {verb for verb in standing.VERBS if standing.refusable(verb)}
-    assert refusable == {"reboot", "ack_wipe", "ack_reboot"}
+    assert refusable == set(standing.VERBS)
 
 
 def test_an_unknown_verb_is_an_error_not_a_permission():

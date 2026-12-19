@@ -346,3 +346,15 @@ CREATE TABLE IF NOT EXISTS admin_renewal (
     completed_at  double precision,
     sealed_result text
 );
+
+-- WHEN AN ADMINISTRATOR FORGOT THIS DEVICE (muster#370). NULL means it is on
+-- the roster. Set only on a revoked row, once, by `record_forgotten`.
+--
+-- A TOMBSTONE, NOT A DELETE, and the reason is the schema above: a DELETE would
+-- cascade to kith_certificate and drop the revoked serials from the CRL, and a
+-- presented certificate with no row is written back by proof (muster#166),
+-- which would make a forgotten device active again. The roster filters on this
+-- column; proof, the CRL and OCSP keep reading the row, and `revoked_at` stays
+-- set, so the key stays refused. Renewal does not touch it (not in the upsert).
+ALTER TABLE kith_device
+    ADD COLUMN IF NOT EXISTS forgotten_at timestamptz;
