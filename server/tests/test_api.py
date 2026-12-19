@@ -4228,34 +4228,42 @@ def test_a_value_the_422_cannot_echo_back_is_still_a_422(state, value):
     assert reporting.headers["Cache-Control"] == "no-store"
 
 
-def test_a_lone_surrogate_in_json_is_refused_with_400_at_ingress(state):
-    """Lone UTF-16 surrogates in JSON bodies are rejected with 400 by the
-    JSON UTF-8 ingress middleware before FastAPI schema validation runs."""
-    client = pooled_client(state, raise_server_exceptions=False)
-    json_body = {"Content-Type": "application/json"}
-
-    enrolling = client.post(
-        "/v1/enroll/requests",
-        content=b'{"code": ["\\ud800"], "csr_pem": "x", "device_name": "p"}',
-        headers=json_body,
-    )
-    assert enrolling.status_code == 400, enrolling.text
-    assert enrolling.json()["code"] == "malformed-request"
-    assert enrolling.json()["retryable"] is False
-    assert enrolling.headers["Cache-Control"] == "no-store"
-
-    reporting = client.post(
-        "/v1/device/report",
-        content=(
-            b'{"nonce": ["\\ud800"], "signature_b64": "", "certificate_pem": "",'
-            b' "steps": [], "packages": []}'
+@pytest.mark.parametrize(
+    "path,field,other",
+    [
+        ("/v1/enroll/requests", "code", {"csr_pem": "x", "device_name": "p"}),
+        (
+            "/v1/device/report",
+            "nonce",
+            {"signature_b64": "", "certificate_pem": "", "steps": [], "packages": []},
         ),
-        headers=json_body,
+    ],
+)
+def test_surrogate_in_a_wrong_shaped_field_keeps_the_422(state, path, field, other):
+    client = pooled_client(state)
+    ordinary = client.post(path, json={**other, field: ["text"]})
+    response = client.post(
+        path,
+        content=json.dumps({**other, field: ["\ud800"]}),
+        headers={"Content-Type": "application/json"},
     )
-    assert reporting.status_code == 400, reporting.text
-    assert reporting.json()["code"] == "malformed-request"
-    assert reporting.json()["retryable"] is False
-    assert reporting.headers["Cache-Control"] == "no-store"
+
+    assert ordinary.status_code == response.status_code == 422
+    assert response.content == ordinary.content
+    error = response.json()["detail"][0]
+    assert error["loc"] == ["body", field]
+    assert "input" not in error
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_malformed_certificate_takes_precedence_over_other_body_errors(state):
+    response = _proof_client(state).post(
+        "/v1/device/config",
+        content=b'{"nonce": ["\\udfff"], "signature_b64": "", "certificate_pem": "\\ud800"}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert response.status_code == 400
+    assert response.headers["Cache-Control"] == "no-store"
 
 
 def _strings_in(value):

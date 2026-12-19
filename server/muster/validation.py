@@ -19,10 +19,13 @@ import math
 from typing import Any
 import unicodedata
 
+from fastapi.dependencies.utils import request_body_to_args
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.routing import Match
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -82,6 +85,49 @@ async def _read_body(receive: Receive) -> tuple[bytes, bool]:
                 return b"".join(chunks), False
 
 
+async def _rejected_surrogate_fields(scope: Scope, body: Any) -> list[dict[str, Any]]:
+    """Check the matched route's fields without running dependencies or endpoints."""
+    # An unencodable certificate always wins, even with other invalid fields.
+    certificate = body.get("certificate_pem") if isinstance(body, dict) else None
+    if isinstance(certificate, str) and contains_lone_surrogate(certificate):
+        return []
+
+    for route in scope["app"].routes:
+        if route.matches(scope)[0] != Match.FULL:
+            continue
+        if not isinstance(route, APIRoute) or not route.dependant.body_params:
+            return []
+        _, errors = await request_body_to_args(
+            body_fields=route.dependant.body_params,
+            received_body=body,
+            embed_body_fields=route._embed_body_fields,
+        )
+        # Keep the entire error list, but only change the ingress refusal if
+        # the surrogate was actually part of an input the schema rejected.
+        if any(contains_lone_surrogate(error.get("input")) for error in errors):
+            return errors
+        break
+    return []
+
+
+async def _surrogate_refusal(scope: Scope, body: Any) -> JSONResponse:
+    from muster.errors import error_response
+
+    errors = await _rejected_surrogate_fields(scope, body)
+    if errors:
+        response = await validation_refusal(Request(scope), RequestValidationError(errors))
+        response.headers.update(_NO_STORE)
+        return response
+
+    return error_response(
+        400,
+        _SURROGATE_DETAIL,
+        code="malformed-request",
+        retryable=False,
+        headers=_NO_STORE,
+    )
+
+
 class JsonUtf8Middleware:
     """Pure ASGI middleware that rejects lone UTF-16 surrogates in JSON request bodies.
 
@@ -108,15 +154,7 @@ class JsonUtf8Middleware:
             except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
                 parsed = None
             if parsed is not None and contains_lone_surrogate(parsed):
-                from muster.errors import error_response
-
-                response = error_response(
-                    400,
-                    _SURROGATE_DETAIL,
-                    code="malformed-request",
-                    retryable=False,
-                    headers=_NO_STORE,
-                )
+                response = await _surrogate_refusal(scope, parsed)
                 await response(scope, receive, send)
                 return
 
