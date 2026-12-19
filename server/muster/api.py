@@ -330,7 +330,8 @@ def create_app(state: State) -> FastAPI:
     console.install_middleware(app, state)
     # Immediately inside RequestBodyLimit so oversized bodies still return 413
     # before JSON parsing, while lone UTF-16 surrogates in JSON are refused
-    # with 400 before any route or store touches them.
+    # with 422 for rejected field shapes or 400 for malformed text before
+    # any endpoint or store touches them.
     app.add_middleware(validation.JsonUtf8Middleware)
     # OUTERMOST, so a body over its ceiling is refused before anything else
     # runs or reads it, the sign-in check included (muster#268).
