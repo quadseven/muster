@@ -713,6 +713,30 @@ class Policies:
             "files": self.files_held(),
         }
 
+    def device_files(self, key_id: str) -> list[str]:
+        """The managed files this device's own scope holds, by name in the directory.
+
+        THE REPORT FOR A FORGOTTEN DEVICE (muster#370). Its files are never
+        served: the device channel refuses the key before any policy is read.
+        They are listed so an administrator sees what a forget leaves behind.
+        An unreadable directory raises `Unreadable`: a listing that could not be
+        read is not an empty one, and reporting "none" would hide the files.
+        """
+        if self.root is None:
+            return []
+        try:
+            entries = list(self.root.iterdir())
+        except OSError as exc:
+            raise Unreadable(
+                f"the policy directory {self.root} cannot be listed: {exc}"
+            ) from exc
+        prefix = f"{key_id}."
+        return sorted(
+            entry.name
+            for entry in entries
+            if entry.name.startswith(prefix) and _is_managed_policy_file(entry)
+        )
+
     def _install_scope_texts(self, key_id: str, role: str) -> list[tuple[str, str]]:
         """The `install-apps` file texts present, with their scope, least
         specific scope first.

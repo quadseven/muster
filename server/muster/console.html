@@ -1281,7 +1281,10 @@
     const revokeReasonEl = document.createElement('li');
     revokeReasonEl.id = rowId + '-reason-revoke';
     revokeReasonEl.hidden = true;
-    reasonsEl.append(rebootReasonEl, wipeReasonEl, revokeReasonEl);
+    const forgetReasonEl = document.createElement('li');
+    forgetReasonEl.id = rowId + '-reason-forget';
+    forgetReasonEl.hidden = true;
+    reasonsEl.append(rebootReasonEl, wipeReasonEl, revokeReasonEl, forgetReasonEl);
     left.append(nameEl, fpEl, roleEl, statusEl, factsEl, detailsEl, reasonsEl);
 
     const actions = document.createElement('div');
@@ -1319,8 +1322,15 @@
       ['readmit', 'Readmit'], ['revoke', 'Revoke'],
     ], 'Wait for the erase to land, or call it off, before revoking', getDevice, revokeReasonEl);
 
-    const verbButtons = [rebootBtn, wipeBtn, revokeBtn];
-    actions.append(rebootBtn, wipeBtn, revokeBtn);
+    // FORGET (muster#370) is offered on a revoked device only. It keeps the same
+    // slot-with-reason shape as every other verb here, and its confirmation says
+    // what is kept: the key stays refused and the certificates stay revoked.
+    const forgetBtn = verbButton(device, offered, 'action danger', [
+      ['forget', 'Forget'],
+    ], 'Only a revoked device can be forgotten - revoke it first', getDevice, forgetReasonEl);
+
+    const verbButtons = [rebootBtn, wipeBtn, revokeBtn, forgetBtn];
+    actions.append(rebootBtn, wipeBtn, revokeBtn, forgetBtn);
     row._refs = {
       nameEl, markEl, nameTextEl, badgeEl, fpEl, roleEl, statusEl, factsEl,
       detailsEl, summaryEl, detailsList, reasonsEl,
@@ -1455,6 +1465,7 @@
     call_off_wipe: 'cancel-wipe',
     revoke: 'revoke',
     readmit: 'readmit',
+    forget: 'forget',
   };
 
   // Row action button with concise visible text and a device-scoped accessible
@@ -1719,6 +1730,13 @@
       confirm: 'Revoke device',
       path: (device) => '/v1/kith/' + encodeURIComponent(device.key_id) + '/revoke',
       body: { revoked: true },
+    },
+    forget: {
+      question: 'Forget this device?',
+      lede: 'It leaves the Recognized devices roster for good. Its key stays refused, and its certificates stay on the revocation list until they expire. Its policy files are reported as orphaned and never served. This cannot be undone: a forgotten device comes back only as a new device with a new key.',
+      confirm: 'Forget device',
+      path: (device) => '/v1/kith/' + encodeURIComponent(device.key_id) + '/forget',
+      body: {},
     },
     readmit: {
       question: 'Readmit this device?',

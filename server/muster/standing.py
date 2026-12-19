@@ -2,7 +2,8 @@
 
 ONE TABLE, NO HTTP AND NO DATABASE. A device holds three facts about its
 standing: whether it is revoked, whether an erase is queued, and whether a
-reboot is waiting. Eight verbs move it. Before this module the rules lived in
+reboot is waiting. Eight verbs move it, and a ninth, forget (muster#370), takes
+a revoked device off the roster for good. Before this module the rules lived in
 the route helpers, the two Records adapters, the `Device` field comments and
 the console, and each new verb re-derived them. Here they are read once:
 
@@ -37,9 +38,14 @@ REBOOT = "reboot"
 CALL_OFF_REBOOT = "call_off_reboot"
 ACK_WIPE = "ack_wipe"
 ACK_REBOOT = "ack_reboot"
+# FORGET takes a REVOKED device off the roster (muster#370). It is terminal: a
+# forgotten device's key stays refused, so no verb after it changes anything.
+FORGET = "forget"
 
 # What an administrator does from the console, in the order its buttons sit.
-ADMINISTRATOR_VERBS = (REBOOT, CALL_OFF_REBOOT, WIPE, CALL_OFF_WIPE, REVOKE, READMIT)
+ADMINISTRATOR_VERBS = (
+    REBOOT, CALL_OFF_REBOOT, WIPE, CALL_OFF_WIPE, REVOKE, READMIT, FORGET,
+)
 # What a device says over its own proven channel.
 DEVICE_VERBS = (ACK_WIPE, ACK_REBOOT)
 VERBS = ADMINISTRATOR_VERBS + DEVICE_VERBS
@@ -50,6 +56,11 @@ REVOKED_DETAIL = (
 NOT_WIPE_PENDING_DETAIL = "this device is not waiting to be wiped"
 NOT_REBOOT_REQUESTED_DETAIL = "this device was not asked to reboot"
 REBOOT_REVOKED_DETAIL = "this device is revoked; readmit it before asking it to reboot"
+FORGOTTEN_DETAIL = (
+    "this device was forgotten; its key stays refused and it cannot be readmitted, "
+    "so enroll the device again with a new key"
+)
+FORGET_NEEDS_REVOCATION_DETAIL = "only a revoked device can be forgotten; revoke it first"
 
 
 @dataclass(frozen=True)
@@ -63,14 +74,19 @@ class Standing:
     revoked: bool = False
     wipe_pending: bool = False
     reboot_requested: bool = False
+    # Forgotten implies revoked and is never left: it is read from the
+    # tombstone, not from `revoked_at`, so a racing write that cleared the
+    # revocation still leaves the device refused.
+    forgotten: bool = False
 
     @classmethod
     def of(cls, device) -> Standing:
-        """The standing a `kith.Device` (or anything with its three stamps) holds."""
+        """The standing a `kith.Device` (or anything with its stamps) holds."""
         return cls(
             revoked=device.revoked_at is not None,
             wipe_pending=device.wipe_pending_at is not None,
             reboot_requested=device.reboot_requested_at is not None,
+            forgotten=getattr(device, "forgotten_at", None) is not None,
         )
 
 
@@ -109,6 +125,14 @@ def permits(standing: Standing, verb: str) -> Transition | Refusal:
     """The transition `verb` makes from `standing`, or the refusal it gets."""
     if verb not in VERBS:
         raise ValueError(f"no such verb: {verb!r}")
+    if standing.forgotten:
+        if verb in DEVICE_VERBS:
+            return Refusal(verb, 403, FORGOTTEN_DETAIL)
+        return Refusal(verb, 409, FORGOTTEN_DETAIL)
+    if verb == FORGET:
+        if not standing.revoked:
+            return Refusal(verb, 409, FORGET_NEEDS_REVOCATION_DETAIL)
+        return Transition(verb)
     if verb in DEVICE_VERBS and standing.revoked:
         # The device channel refuses a revoked key before any verb is read.
         return Refusal(verb, 403, REVOKED_DETAIL)
@@ -126,18 +150,24 @@ def permits(standing: Standing, verb: str) -> Transition | Refusal:
 
 
 def refusable(verb: str) -> bool:
-    """Whether any standing refuses `verb`, so whether a route must read one first."""
+    """Whether any standing refuses `verb`, so whether a route must read one first.
+
+    A forgotten device refuses every administrator verb (muster#370), so once
+    one can be forgotten every administrator verb needs the read: a write made
+    from a stale view would otherwise undo a forget.
+    """
     return any(
-        isinstance(permits(Standing(r, w, b), verb), Refusal)
+        isinstance(permits(Standing(r, w, b, f), verb), Refusal)
         for r in (False, True)
         for w in (False, True)
         for b in (False, True)
+        for f in (False, True)
     )
 
 
 def served(standing: Standing) -> Served:
     """What the device channel gives a device in `standing`."""
-    if standing.revoked:
+    if standing.revoked or standing.forgotten:
         return Served(refused=True, wipe=False, reboot=False)
     # AN ERASE ANSWERS ALONE: a waiting reboot is not served beside it, and
     # would be pointless after the erase anyway (D30's boot order).
@@ -157,6 +187,8 @@ def offered(standing: Standing) -> tuple[str, ...]:
     is queued is permitted, but it overrules the erase and drops it, so the
     console waits for the erase to land or be called off first (D29).
     """
+    if standing.forgotten:
+        return ()
     meaningful = {
         REBOOT: not standing.reboot_requested,
         CALL_OFF_REBOOT: standing.reboot_requested,
@@ -164,6 +196,7 @@ def offered(standing: Standing) -> tuple[str, ...]:
         CALL_OFF_WIPE: standing.wipe_pending,
         REVOKE: not standing.revoked and not standing.wipe_pending,
         READMIT: standing.revoked and not standing.wipe_pending,
+        FORGET: standing.revoked and not standing.wipe_pending,
     }
     return tuple(
         verb
@@ -184,6 +217,7 @@ class Stamps:
     wipe_pending_at: dt.datetime | None = None
     reboot_requested_at: dt.datetime | None = None
     revoked_before_wipe_at: dt.datetime | None = None
+    forgotten_at: dt.datetime | None = None
 
 
 def written(verb: str, stamps: Stamps, at: dt.datetime | None) -> Stamps | None:
@@ -195,6 +229,13 @@ def written(verb: str, stamps: Stamps, at: dt.datetime | None) -> Stamps | None:
     writes the same rows, each verb in one conditional UPDATE. `at` is the
     time a verb stamps; the verbs that clear a column ignore it.
     """
+    if stamps.forgotten_at is not None:
+        # The store's own guard: a forgotten row takes no change of any kind.
+        return None
+    if verb == FORGET:
+        if stamps.revoked_at is None:
+            return None
+        return replace(stamps, forgotten_at=at)
     if verb == REVOKE:
         return replace(stamps, revoked_at=at, wipe_pending_at=None, revoked_before_wipe_at=None)
     if verb == READMIT:

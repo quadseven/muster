@@ -1023,7 +1023,10 @@ def test_revocation_queries_join_device_identity_to_certificate_serials():
         if "JOIN kith_device d ON d.key_id = c.key_id" in sql
     ]
     assert len(statements) == 2
-    coalesced = "COALESCE(d.revoked_at, d.revoked_before_wipe_at, d.wipe_pending_at)"
+    # forgotten_at last: a forgotten device keeps its serials on the CRL (muster#370).
+    coalesced = (
+        "COALESCE(d.revoked_at, d.revoked_before_wipe_at, d.wipe_pending_at, d.forgotten_at)"
+    )
     assert coalesced in statements[0]
     assert "c.serial = %s" in statements[0]
     assert coalesced in statements[1]
@@ -2173,6 +2176,8 @@ def test_the_roll_selects_exactly_the_columns_member_from_row_reads():
         "cert_count.n", "latest.serial", "latest.not_after",
         "d.role", "d.revoked_at", "d.wipe_pending_at", "d.admin_name",
         "d.reboot_requested_at", "d.check_in_interval_s",
+        # The forget tombstone (muster#370), last, for the same positional reason.
+        "d.forgotten_at",
     ]
 
 

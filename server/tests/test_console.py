@@ -2263,3 +2263,25 @@ def test_set_session_cookies_refuses_unsafe_values_without_mutating_response(bad
 
 
 
+
+
+def test_a_revoked_device_can_be_forgotten_from_the_same_row(client):
+    """Forgetting (muster#370) takes a revoked device off the Recognized devices
+    roster for good. It sits in the row beside Revoke and Readmit, offered only
+    for a revoked device, and it asks first. The confirmation says what is kept:
+    the key stays refused and the certificates stay on the revocation list.
+
+    String assertions over the served page, as the readmit test above: nothing
+    here runs the JavaScript.
+    """
+    body = client.get("/").text
+
+    assert "const forgetBtn = verbButton(device, offered, 'action danger', [" in body
+    assert "['forget', 'Forget']" in body
+    assert "forget: {" in body
+    assert "Forget this device?" in body
+    assert "Forget device" in body
+    assert "stays refused" in body
+    assert "path: (device) => '/v1/kith/' + encodeURIComponent(device.key_id) + '/forget'" in body
+    assert "Only a revoked device can be forgotten" in body
+    assert "[rebootBtn, wipeBtn, revokeBtn, forgetBtn]" in body

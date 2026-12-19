@@ -621,6 +621,48 @@ def _register_kith_routes(app: FastAPI, state: State, admin) -> None:
         )
         return {"key_id": key_id, "revoked": revoked}
 
+    @app.post("/v1/kith/{key_id}/forget", dependencies=[admin])
+    def forget_device(key_id: str):
+        """Take a revoked device off the roster for good (muster#370).
+
+        WHAT THIS DOES: the device leaves the Recognized devices roster. Its key
+        stays refused: every route it reaches goes through `_proven_device`, and
+        a forgotten device is refused there even if something later cleared its
+        revocation. Its certificates stay on the revocation list until their own
+        expiry, so a relying party still sees them revoked.
+
+        WHAT IT DOES NOT DO: remove the row. The row is the tombstone that keeps
+        the refusal and the revocation (`Device.forgotten_at`); a delete would
+        drop its certificates from the CRL, and proof would write a presented
+        certificate back as a fresh, active device (muster#166).
+
+        THE POLICY FILES IT LEAVES are reported, not served. The response lists
+        them by name, so an administrator sees what the forget orphaned. The
+        listing is read BEFORE the write, and an unreadable directory is a 503
+        with nothing forgotten: a list that could not be read is not an empty one.
+
+        Only a revoked device can be forgotten (409 otherwise). There is no
+        un-forget: a forgotten key is refused for good, and the same handset
+        comes back as a new device with a new key, which an administrator vouches
+        for again.
+        """
+        _require_key_id(key_id)
+        _refuse_unless_permitted(state, key_id, standing.FORGET, _unreachable)
+        try:
+            orphaned = state.policies.device_files(key_id)
+        except policy.Unreadable as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="the policy directory cannot be read, so the files this forget "
+                "would orphan cannot be listed; nothing was forgotten. Retry.",
+            ) from exc
+        _changed_or_refused(lambda: state.kith.set_forgotten(key_id), _unreachable)
+        telemetry.event(
+            "device forgotten", key_id=key_id, orphaned_policy_files=len(orphaned)
+        )
+        state.telemetry.count("kith.forgotten")
+        return {"key_id": key_id, "forgotten": True, "orphaned_policy_files": orphaned}
+
     @app.get("/v1/kith/{key_id}", dependencies=[admin])
     def device(key_id: str):
         """One device and every certificate it has ever been issued.
