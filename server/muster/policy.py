@@ -248,9 +248,8 @@ ROLE_SCOPE_PREFIX = "role-"
 #
 # THIS IS A SECURITY DECISION AND IT IS THE POINT OF ROLES. `kith.app-config` is
 # never read because that file holds write tokens and the kith is every device
-# in the estate. A role is narrower and is exactly what an operator means by
-# "make it a zippie android so it does zippie config": the zippie token reaches
-# the zippie androids and nothing else.
+# in the estate. One value also goes to the router, and only when its own
+# device file assigns the current datapath key.
 #
 # It is still a credential shared by every device carrying the role. That is the
 # trade, made deliberately - a role is a statement that these devices are
@@ -477,6 +476,30 @@ def _refuse_unusable_scope(key_id: str, role: str) -> None:
             f"'{role}' is not a role: lowercase letters, digits and dashes, "
             "starting with a letter. A role becomes half of a file name here."
         )
+
+
+# The router's splitlines() accepts these in addition to CR and LF.
+_ROUTER_ONLY_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def _announce_token(text: str) -> str | None:
+    """Read one string assignment with the same field boundaries as the agent."""
+    token = None
+    # The phone splits lines only at CR and LF. Other line breaks inside
+    # a value must never become extra directives on the router.
+    for raw in re.split(r"[\r\n]", text):
+        words = raw.strip().split(None, 3)
+        if words[1:3] != ["app.zippie.companion", "announceToken"]:
+            continue
+        verb = words[0].lower()
+        if verb not in ("set", "set-bool"):
+            continue
+        if verb != "set" or len(words) != 4 or token is not None:
+            raise Unreadable("announceToken requires one nonblank string assignment")
+        token = words[3]
+        if _ROUTER_ONLY_BREAK.search(token):
+            raise Unreadable("announceToken must fit on one router line")
+    return token
 
 
 def _install_package(line: str) -> str | None:
@@ -891,6 +914,37 @@ class Policies:
             return None
         return text
 
+    def _app_config(self, text: str, *, device_scope: bool) -> str:
+        """Only a device already assigned the current datapath key gets the token."""
+        router = False
+        for raw in text.splitlines():
+            words = raw.split(None, 3)
+            if len(words) < 3 or words[1] != "zippie.datapath":
+                continue
+            if words[0].lower() in ("set", "set-bool") and words[2] == "console.token":
+                raise Unreadable("console.token is derived and cannot be set directly")
+            if len(words) == 4 and words[0] == "set" and words[2] == "key.current":
+                router = True
+        if not device_scope or not router:
+            return text
+
+        # A line break understood only by the router could turn part of
+        # an unrelated phone value into an apparent key assignment.
+        if _ROUTER_ONLY_BREAK.search(text):
+            raise Unreadable("ambiguous line breaks in router app-config")
+
+        source = self.root / f"{ROLE_SCOPE_PREFIX}zippie.app-config"
+        if not _present(source):
+            return text
+        token = _announce_token(_read(source))
+        if token is None:
+            return text
+        separator = "" if text.endswith(("\r", "\n")) else "\n"
+        result = f"{text}{separator}set zippie.datapath console.token {token}\n"
+        if len(result.encode("utf-8")) > MAX_BYTES:
+            raise Unreadable("derived app-config exceeds the policy size limit")
+        return result
+
     def _text_for(self, name: str, key_id: str, role: str) -> str | None:
         """One managed file's served text for this device, or None when no scope
         holds it. Extracted from `for_device`'s loop so the per-file fallback and
@@ -910,12 +964,16 @@ class Policies:
         # refusal, never a fall-through to a broader scope (muster#230).
         mine = self.root / f"{key_id}.{name}"
         if _present(mine):
+            if name == "app-config":
+                return self._app_config(_read(mine), device_scope=True)
             return _read(mine)
         # Then the role, if this device has one. Role files include
         # `app-config` where the kith's does not - see ROLE_FILES.
         if role and name in ROLE_FILES:
             ours = self.root / f"{ROLE_SCOPE_PREFIX}{role}.{name}"
             if _present(ours):
+                if name == "app-config":
+                    return self._app_config(_read(ours), device_scope=False)
                 return _read(ours)
         # Falling through to the shared scope is what makes one edit reach a
         # fleet. `app-config` never gets here - see SHARED_FILES.
