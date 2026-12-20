@@ -392,6 +392,30 @@ def _valid_relay(row: object) -> bool:
     )
 
 
+def _relay_app_config(existing: str, binding: dict) -> str:
+    """Replace only settings owned by this binding, retaining other app policy."""
+    settings = {
+        "relayName": binding["name"],
+        "listenPort": binding["listen_port"],
+        "homeHost": binding["home_host"],
+        "consoleLanHost": binding["console_host"],
+        "homePort": binding["home_port"],
+        "announceToken": binding["announce_token"],
+        "autoStartRelay": "true",
+    }
+    if "console_spki_sha256" in binding:
+        settings["consoleSpkiSha256"] = binding["console_spki_sha256"]
+    subject = "app.zippie.companion"
+    lines = []
+    for line in existing.splitlines():
+        words = line.split(maxsplit=3)
+        if len(words) >= 3 and words[1] == subject and words[2] in settings:
+            continue
+        lines.append(line)
+    lines.extend(f"set {subject} {name} {value}" for name, value in settings.items())
+    return "\n".join(lines) + "\n"
+
+
 @dataclass(frozen=True)
 class Configuration:
     """What one device is told to be, ready to go on the wire.
@@ -1035,26 +1059,7 @@ class Policies:
             and wifi.ssid == binding["wifi_ssid"]
             and relay_allowed(binding["router"])
         ):
-            settings = {
-                "relayName": binding["name"],
-                "listenPort": binding["listen_port"],
-                "homeHost": binding["home_host"],
-                "consoleLanHost": binding["console_host"],
-                "homePort": binding["home_port"],
-                "announceToken": binding["announce_token"],
-                "autoStartRelay": "true",
-            }
-            if "console_spki_sha256" in binding:
-                settings["consoleSpkiSha256"] = binding["console_spki_sha256"]
-            subject = "app.zippie.companion"
-            lines = []
-            for line in files.get("app-config", "").splitlines():
-                words = line.split(maxsplit=3)
-                if len(words) >= 3 and words[1] == subject and words[2] in settings:
-                    continue
-                lines.append(line)
-            lines.extend(f"set {subject} {name} {value}" for name, value in settings.items())
-            files["app-config"] = "\n".join(lines) + "\n"
+            files["app-config"] = _relay_app_config(files.get("app-config", ""), binding)
 
         assigned = [row for row in rows if row["router"] == key_id]
         if assigned:

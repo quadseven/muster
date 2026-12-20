@@ -8693,6 +8693,7 @@ def test_proven_relay_policy_serves_only_the_bound_phone_and_router(state, tmp_p
 
 
 def test_relay_pin_follows_the_assigned_console_through_rotation(state, tmp_path):
+    """The phone receives one pin per revision, isolated from other devices."""
     from muster import policy
 
     state.policies = policy.Policies(root=tmp_path)
@@ -8730,9 +8731,16 @@ def test_relay_pin_follows_the_assigned_console_through_rotation(state, tmp_path
         revisions.add(answer["revision"])
     assert len(revisions) == 2
 
+    # A legacy binding leaves the phone's separately assigned trust in place.
+    del row["console_spki_sha256"]
+    (tmp_path / "zippie-relays.json").write_text(json.dumps([row]))
+    config = _fetch_config(client, phone_key, phone_identity).json()["files"]["app-config"]
+    assert "set app.zippie.companion consoleSpkiSha256 old" in config.splitlines()
+
 
 @pytest.mark.parametrize("bad", ["", "not-a-pin", None, 1, "YQ==", "a" * 44])
 def test_declared_relay_rejects_malformed_pins(tmp_path, bad):
+    """An invalid pin invalidates the entire roster before distribution."""
     from muster import policy
 
     row = _test_binding(1)
@@ -8753,6 +8761,7 @@ def _test_binding(index):
 
 
 def test_phones_on_a_router_need_consistent_trust_and_usable_names(tmp_path):
+    """Bindings on a router must agree on trust and pass its name validator."""
     from muster import policy
 
     registry = policy.Policies(root=tmp_path)
