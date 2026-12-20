@@ -534,6 +534,15 @@ that private device file. Set `listen_port` to 51999
 and `home_port` to 51902. Give each relay a distinct, randomly generated
 `announce_token` of 32 to 128 letters, digits, underscores, or hyphens.
 
+For a console with a private certificate, set `console_spki_sha256` to the
+standard padded Base64 encoding of the 32-byte SHA-256 digest of its DER
+SubjectPublicKeyInfo. Supply the same pin for every phone assigned to that
+router. Rotate those declarations together when the console key changes.
+The pin replaces the assigned phone's `consoleSpkiSha256` setting. Omit it
+on every row for the router to retain existing device trust settings.
+Use the phone's stable leg name, 2 to 32 lowercase letters, digits or
+internal hyphens, so the router accepts its announcement.
+
 The authenticated phone configuration carries the Wi-Fi profile and companion
 settings. A missing or mismatched Wi-Fi profile leaves the relay binding
 inactive until the matching device file is served. The
