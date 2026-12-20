@@ -8606,6 +8606,46 @@ def test_unparseable_pem_consumes_nonce_and_returns_cert_unreadable(state):
     assert "not recognized or was already used" in replay.json()["detail"].lower()
 
 
+def _assert_bound_relay_config(answer, row, rows):
+    assert answer.status_code == 200
+    files = answer.json()["files"]
+    assert "relay-roster" not in files
+    assert files["wifi"] == f"ssid {row['wifi_ssid']}\nsecurity NONE\n"
+    own = files["app-config"]
+    assert f"listenPort {row['listen_port']}" in own
+    assert f"homePort {row['home_port']}" in own
+    assert f"relayName {row['name']}" in own
+    assert "autoStartRelay true" in own
+    assert row["announce_token"] in own
+    assert all(other["announce_token"] not in own for other in rows if other != row)
+
+
+def _assert_relay_binding_waits_for_matching_wifi(client, phone, tmp_path):
+    key, identity, phone_id = phone
+    wifi_file = tmp_path / f"{phone_id}.wifi"
+    wifi_file.unlink()
+    missing = _fetch_config(client, key, identity)
+    assert missing.status_code == 200
+    assert missing.json()["files"] == {"restrictions": ""}
+    wifi_file.write_text("ssid another-network\nsecurity NONE\n")
+    mismatched = _fetch_config(client, key, identity)
+    assert mismatched.status_code == 200
+    assert "app-config" not in mismatched.json()["files"]
+
+
+def _assert_revoked_relay_leaves_router_roster(client, phone, router, rows):
+    revoked_key, revoked_identity, revoked_id = phone
+    assert client.post(
+        f"/v1/kith/{revoked_id}/revoke", json={"revoked": True}, cookies=ADMIN
+    ).status_code == 200
+    assert _fetch_config(client, revoked_key, revoked_identity).status_code == 403
+    router_key, router_identity, _ = router
+    after = _fetch_config(client, router_key, router_identity).json()
+    assert rows[0]["announce_token"] not in after["files"]["relay-roster"]
+    assert rows[1]["announce_token"] in after["files"]["relay-roster"]
+    assert _fetch_config(client, router_key, router_identity).json()["revision"] == after["revision"]
+
+
 def test_proven_relay_policy_serves_only_the_bound_phone_and_router(state, tmp_path):
     from muster import policy
 
@@ -8635,18 +8675,8 @@ def test_proven_relay_policy_serves_only_the_bound_phone_and_router(state, tmp_p
         wifi = f"ssid {row['wifi_ssid']}\nsecurity NONE\n"
         (tmp_path / f"{row['phone']}.wifi").write_text(wifi)
 
-    for (key, identity, _), row in zip(phones, rows):
-        answer = _fetch_config(client, key, identity)
-        assert answer.status_code == 200
-        assert "relay-roster" not in answer.json()["files"]
-        assert answer.json()["files"]["wifi"] == f"ssid {row['wifi_ssid']}\nsecurity NONE\n"
-        own = answer.json()["files"]["app-config"]
-        assert f"listenPort {row['listen_port']}" in own
-        assert f"homePort {row['home_port']}" in own
-        assert f"relayName {row['name']}" in own
-        assert "autoStartRelay true" in own
-        assert row["announce_token"] in own
-        assert all(other["announce_token"] not in own for other in rows if other != row)
+    for (key, identity, _), row in zip(phones, rows, strict=True):
+        _assert_bound_relay_config(_fetch_config(client, key, identity), row, rows)
 
     router_files = _fetch_config(client, router_key, router_identity).json()["files"]
     assert "wifi" not in router_files
@@ -8656,23 +8686,7 @@ def test_proven_relay_policy_serves_only_the_bound_phone_and_router(state, tmp_p
     other_files = _fetch_config(client, other_key, other_identity).json()["files"]
     assert other_files == {"restrictions": ""}
 
-    key, identity, phone_id = phones[1]
-    wifi_file = tmp_path / f"{phone_id}.wifi"
-    wifi_file.unlink()
-    missing = _fetch_config(client, key, identity)
-    assert missing.status_code == 200
-    assert missing.json()["files"] == {"restrictions": ""}
-    wifi_file.write_text("ssid another-network\nsecurity NONE\n")
-    mismatched = _fetch_config(client, key, identity)
-    assert mismatched.status_code == 200
-    assert "app-config" not in mismatched.json()["files"]
-
-    revoked_key, revoked_identity, revoked_id = phones[0]
-    assert client.post(
-        f"/v1/kith/{revoked_id}/revoke", json={"revoked": True}, cookies=ADMIN
-    ).status_code == 200
-    assert _fetch_config(client, revoked_key, revoked_identity).status_code == 403
-    after = _fetch_config(client, router_key, router_identity).json()
-    assert rows[0]["announce_token"] not in after["files"]["relay-roster"]
-    assert rows[1]["announce_token"] in after["files"]["relay-roster"]
-    assert _fetch_config(client, router_key, router_identity).json()["revision"] == after["revision"]
+    _assert_relay_binding_waits_for_matching_wifi(client, phones[1], tmp_path)
+    _assert_revoked_relay_leaves_router_roster(
+        client, phones[0], (router_key, router_identity, router_id), rows
+    )
