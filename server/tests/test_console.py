@@ -2062,7 +2062,9 @@ def test_console_polling_never_overlaps_under_2500ms_slow_responses():
         text=True,
         capture_output=True,
         check=False,
-        timeout=15,
+        # The timer and concurrency assertions are in the harness. Leave
+        # process-start and scheduling headroom on a shared runner.
+        timeout=45,
     )
     assert result.returncode == 0, (
         f"polling harness failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"

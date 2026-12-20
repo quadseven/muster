@@ -8604,3 +8604,75 @@ def test_unparseable_pem_consumes_nonce_and_returns_cert_unreadable(state):
     assert replay.status_code == 400
     assert replay.headers.get("cache-control") == "no-store"
     assert "not recognized or was already used" in replay.json()["detail"].lower()
+
+
+def test_proven_relay_policy_serves_only_the_bound_phone_and_router(state, tmp_path):
+    from muster import policy
+
+    state.policies = policy.Policies(root=tmp_path)
+    (tmp_path / "kith.restrictions").write_text("")
+    client = _proof_client(state)
+    router_key, router_identity, router_id = _enrolled(state, "router", record=True)
+    other_key, other_identity, _ = _enrolled(state, "other", record=True)
+    phones = [_enrolled(state, f"relay-{n}", record=True) for n in range(1, 4)]
+    rows = [
+        {
+            "phone": phone_id,
+            "router": router_id,
+            "name": f"relay-{n}",
+            "home_host": "home.example",
+            "listen_port": 51999,
+            "home_port": 51902,
+            "announce_token": f"fixture-announcement-{n:032d}",
+            "console_host": "127.0.0.1:9443",
+            "wifi_ssid": f"relay-network-{n}",
+        }
+        for n, (_, _, phone_id) in enumerate(phones, 1)
+    ]
+    (tmp_path / "zippie-relays.json").write_text(json.dumps(rows))
+
+    for row in rows:
+        wifi = f"ssid {row['wifi_ssid']}\nsecurity NONE\n"
+        (tmp_path / f"{row['phone']}.wifi").write_text(wifi)
+
+    for (key, identity, _), row in zip(phones, rows):
+        answer = _fetch_config(client, key, identity)
+        assert answer.status_code == 200
+        assert "relay-roster" not in answer.json()["files"]
+        assert answer.json()["files"]["wifi"] == f"ssid {row['wifi_ssid']}\nsecurity NONE\n"
+        own = answer.json()["files"]["app-config"]
+        assert f"listenPort {row['listen_port']}" in own
+        assert f"homePort {row['home_port']}" in own
+        assert f"relayName {row['name']}" in own
+        assert "autoStartRelay true" in own
+        assert row["announce_token"] in own
+        assert all(other["announce_token"] not in own for other in rows if other != row)
+
+    router_files = _fetch_config(client, router_key, router_identity).json()["files"]
+    assert "wifi" not in router_files
+    assert [row["name"] for row in json.loads(router_files["relay-roster"])] == [
+        row["name"] for row in rows
+    ]
+    other_files = _fetch_config(client, other_key, other_identity).json()["files"]
+    assert other_files == {"restrictions": ""}
+
+    key, identity, phone_id = phones[1]
+    wifi_file = tmp_path / f"{phone_id}.wifi"
+    wifi_file.unlink()
+    missing = _fetch_config(client, key, identity)
+    assert missing.status_code == 200
+    assert missing.json()["files"] == {"restrictions": ""}
+    wifi_file.write_text("ssid another-network\nsecurity NONE\n")
+    mismatched = _fetch_config(client, key, identity)
+    assert mismatched.status_code == 200
+    assert "app-config" not in mismatched.json()["files"]
+
+    revoked_key, revoked_identity, revoked_id = phones[0]
+    assert client.post(
+        f"/v1/kith/{revoked_id}/revoke", json={"revoked": True}, cookies=ADMIN
+    ).status_code == 200
+    assert _fetch_config(client, revoked_key, revoked_identity).status_code == 403
+    after = _fetch_config(client, router_key, router_identity).json()
+    assert rows[0]["announce_token"] not in after["files"]["relay-roster"]
+    assert rows[1]["announce_token"] in after["files"]["relay-roster"]
+    assert _fetch_config(client, router_key, router_identity).json()["revision"] == after["revision"]

@@ -78,11 +78,13 @@ device fetched over its own identity, rather than trusted because it arrived.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import pathlib
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from . import telemetry
@@ -119,6 +121,8 @@ REBOOT_COMMAND = "reboot\n"
 # directory (unlike wipe/reboot): it holds a passphrase, so `kith.wifi` and
 # `role-*.wifi` are refused and logged, never served. See `WifiNetwork`.
 WIFI_FILE = "wifi"
+RELAY_DECLARATIONS = "zippie-relays.json"
+RELAY_ROSTER = "relay-roster"
 
 MANAGED_FILES: tuple[str, ...] = (
     "restrictions",
@@ -327,6 +331,47 @@ class NoSource(Exception):
     """
 
 
+def _valid_relay(row: object) -> bool:
+    if not isinstance(row, dict) or row.keys() != {
+        "phone", "router", "name", "home_host", "listen_port", "home_port",
+        "announce_token", "console_host", "wifi_ssid",
+    }:
+        return False
+    for field, pattern in (
+        ("phone", _KEY_ID),
+        ("router", _KEY_ID),
+        ("console_host", re.compile(r"[0-9.]{7,15}:[0-9]{1,5}")),
+        ("name", re.compile(r"[a-z0-9][a-z0-9-]{1,31}")),
+        ("home_host", re.compile(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}")),
+        ("announce_token", re.compile(r"[a-zA-Z0-9_-]{32,128}")),
+    ):
+        value = row[field]
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            return False
+    ssid = row["wifi_ssid"]
+    if (
+        not isinstance(ssid, str)
+        or not ssid.isprintable()
+        or ssid != ssid.strip()
+        or not 1 <= len(ssid.encode("utf-8")) <= 32
+    ):
+        return False
+    host, _, port = row["console_host"].rpartition(":")
+    try:
+        console_ip = ipaddress.IPv4Address(host)
+    except ipaddress.AddressValueError:
+        return False
+    return (
+        (console_ip.is_private or console_ip.is_link_local)
+        and row["phone"] != row["router"]
+        and type(row["listen_port"]) is int
+        and row["listen_port"] == 51999
+        and type(row["home_port"]) is int
+        and row["home_port"] == 51902
+        and 0 < int(port) <= 65535
+    )
+
+
 @dataclass(frozen=True)
 class Configuration:
     """What one device is told to be, ready to go on the wire.
@@ -434,6 +479,8 @@ def _is_managed_policy_file(entry: pathlib.Path) -> bool:
             return False
     except OSError:
         return False
+    if entry.name == RELAY_DECLARATIONS:
+        return True
     scope, sep, name = entry.name.partition(".")
     # Only a file some scope can serve. A renamed `old.restrictions` is not
     # policy: counting it made a directory whose only real file an operator
@@ -924,12 +971,82 @@ class Policies:
             return _read(theirs)
         return None
 
+    def _relay_declarations(self) -> list[dict]:
+        source = self.root / RELAY_DECLARATIONS
+        if not _present(source):
+            return []
+        try:
+            rows = json.loads(_read(source))
+        except (ValueError, RecursionError):
+            raise Unreadable("relay policy is not valid JSON") from None
+        if not isinstance(rows, list) or len(rows) > 64:
+            raise Unreadable("relay policy must contain at most 64 declarations")
+        phones = set()
+        names = set()
+        tokens = set()
+        for row in rows:
+            if not _valid_relay(row):
+                raise Unreadable("relay policy contains an invalid declaration")
+            phone = row["phone"]
+            name = (row["router"], row["name"])
+            token = row["announce_token"]
+            if phone in phones or name in names or token in tokens:
+                raise Unreadable("relay policy contains a duplicate declaration")
+            phones.add(phone)
+            names.add(name)
+            tokens.add(token)
+        if phones.intersection(row["router"] for row in rows):
+            raise Unreadable("a relay cannot also be a router")
+        return rows
+
+    def _add_relay_policy(
+        self, files: dict[str, str], key_id: str, relay_allowed: Callable[[str], bool]
+    ) -> None:
+        rows = self._relay_declarations()
+        binding = next((row for row in rows if row["phone"] == key_id), None)
+        wifi = WifiNetwork.parse(files[WIFI_FILE]) if binding is not None and WIFI_FILE in files else None
+        if (
+            binding is not None
+            and wifi is not None
+            and wifi.ssid == binding["wifi_ssid"]
+            and relay_allowed(binding["router"])
+        ):
+            settings = {
+                "relayName": binding["name"],
+                "listenPort": binding["listen_port"],
+                "homeHost": binding["home_host"],
+                "consoleLanHost": binding["console_host"],
+                "homePort": binding["home_port"],
+                "announceToken": binding["announce_token"],
+                "autoStartRelay": "true",
+            }
+            subject = "app.zippie.companion"
+            lines = []
+            for line in files.get("app-config", "").splitlines():
+                words = line.split(maxsplit=3)
+                if len(words) >= 3 and words[1] == subject and words[2] in settings:
+                    continue
+                lines.append(line)
+            lines.extend(f"set {subject} {name} {value}" for name, value in settings.items())
+            files["app-config"] = "\n".join(lines) + "\n"
+
+        assigned = [row for row in rows if row["router"] == key_id]
+        if assigned:
+            files[RELAY_ROSTER] = json.dumps(
+                [
+                    {field: row[field] for field in ("name", "listen_port", "announce_token")}
+                    for row in assigned if relay_allowed(row["phone"])
+                ],
+                sort_keys=True,
+            )
+
     def for_device(
         self,
         key_id: str,
         role: str = "",
         wipe_pending: bool = False,
         reboot_requested: bool = False,
+        relay_allowed: Callable[[str], bool] | None = None,
     ) -> Configuration:
         """What this device is told to be, most specific scope first.
 
@@ -997,6 +1114,8 @@ class Policies:
                 files[name] = text
         # MERGED IN, NOT SHORT-CIRCUITED - see the docstring above for why this
         # differs from wipe.
+        if relay_allowed is not None:
+            self._add_relay_policy(files, key_id, relay_allowed)
         if reboot_requested:
             files[REBOOT_FILE] = REBOOT_COMMAND
         return Configuration(
