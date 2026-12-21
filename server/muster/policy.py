@@ -77,6 +77,8 @@ device fetched over its own identity, rather than trusted because it arrived.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import ipaddress
 import json
@@ -331,23 +333,41 @@ class NoSource(Exception):
     """
 
 
-def _valid_relay(row: object) -> bool:
-    if not isinstance(row, dict) or row.keys() != {
+def _valid_console_pin(value: object) -> bool:
+    if not isinstance(value, str) or len(value) != 44:
+        return False
+    try:
+        digest = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    return len(digest) == 32 and base64.b64encode(digest).decode("ascii") == value
+
+
+def _valid_relay_fields(row: object) -> bool:
+    if not isinstance(row, dict) or row.keys() - {"console_spki_sha256"} != {
         "phone", "router", "name", "home_host", "listen_port", "home_port",
         "announce_token", "console_host", "wifi_ssid",
     }:
+        return False
+    if "console_spki_sha256" in row and not _valid_console_pin(row["console_spki_sha256"]):
         return False
     for field, pattern in (
         ("phone", _KEY_ID),
         ("router", _KEY_ID),
         ("console_host", re.compile(r"[0-9.]{7,15}:[0-9]{1,5}")),
-        ("name", re.compile(r"[a-z0-9][a-z0-9-]{1,31}")),
+        ("name", re.compile(r"[a-z0-9][a-z0-9-]{0,30}[a-z0-9]")),
         ("home_host", re.compile(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}")),
         ("announce_token", re.compile(r"[a-zA-Z0-9_-]{32,128}")),
     ):
         value = row[field]
         if not isinstance(value, str) or not pattern.fullmatch(value):
             return False
+    return True
+
+
+def _valid_relay(row: object) -> bool:
+    if not _valid_relay_fields(row):
+        return False
     ssid = row["wifi_ssid"]
     if (
         not isinstance(ssid, str)
@@ -370,6 +390,30 @@ def _valid_relay(row: object) -> bool:
         and row["home_port"] == 51902
         and 0 < int(port) <= 65535
     )
+
+
+def _relay_app_config(existing: str, binding: dict) -> str:
+    """Replace only settings owned by this binding, retaining other app policy."""
+    settings = {
+        "relayName": binding["name"],
+        "listenPort": binding["listen_port"],
+        "homeHost": binding["home_host"],
+        "consoleLanHost": binding["console_host"],
+        "homePort": binding["home_port"],
+        "announceToken": binding["announce_token"],
+        "autoStartRelay": "true",
+    }
+    if "console_spki_sha256" in binding:
+        settings["consoleSpkiSha256"] = binding["console_spki_sha256"]
+    subject = "app.zippie.companion"
+    lines = []
+    for line in existing.splitlines():
+        words = line.split(maxsplit=3)
+        if len(words) >= 3 and words[1] == subject and words[2] in settings:
+            continue
+        lines.append(line)
+    lines.extend(f"set {subject} {name} {value}" for name, value in settings.items())
+    return "\n".join(lines) + "\n"
 
 
 @dataclass(frozen=True)
@@ -984,9 +1028,13 @@ class Policies:
         phones = set()
         names = set()
         tokens = set()
+        pins: dict[str, str | None] = {}
         for row in rows:
             if not _valid_relay(row):
                 raise Unreadable("relay policy contains an invalid declaration")
+            pin = row.get("console_spki_sha256")
+            if pins.setdefault(row["router"], pin) != pin:
+                raise Unreadable("relay policy contains conflicting console pins")
             phone = row["phone"]
             name = (row["router"], row["name"])
             token = row["announce_token"]
@@ -1011,24 +1059,7 @@ class Policies:
             and wifi.ssid == binding["wifi_ssid"]
             and relay_allowed(binding["router"])
         ):
-            settings = {
-                "relayName": binding["name"],
-                "listenPort": binding["listen_port"],
-                "homeHost": binding["home_host"],
-                "consoleLanHost": binding["console_host"],
-                "homePort": binding["home_port"],
-                "announceToken": binding["announce_token"],
-                "autoStartRelay": "true",
-            }
-            subject = "app.zippie.companion"
-            lines = []
-            for line in files.get("app-config", "").splitlines():
-                words = line.split(maxsplit=3)
-                if len(words) >= 3 and words[1] == subject and words[2] in settings:
-                    continue
-                lines.append(line)
-            lines.extend(f"set {subject} {name} {value}" for name, value in settings.items())
-            files["app-config"] = "\n".join(lines) + "\n"
+            files["app-config"] = _relay_app_config(files.get("app-config", ""), binding)
 
         assigned = [row for row in rows if row["router"] == key_id]
         if assigned:

@@ -8690,3 +8690,90 @@ def test_proven_relay_policy_serves_only_the_bound_phone_and_router(state, tmp_p
     _assert_revoked_relay_leaves_router_roster(
         client, phones[0], (router_key, router_identity, router_id), rows
     )
+
+
+def test_relay_pin_follows_the_assigned_console_through_rotation(state, tmp_path):
+    """The phone receives one pin per revision, isolated from other devices."""
+    from muster import policy
+
+    state.policies = policy.Policies(root=tmp_path)
+    (tmp_path / "kith.restrictions").write_text("")
+    client = _proof_client(state)
+    router_key, router_identity, router_id = _enrolled(state, "router", record=True)
+    phone_key, phone_identity, phone_id = _enrolled(state, "relay", record=True)
+    other_key, other_identity, _ = _enrolled(state, "other", record=True)
+    (tmp_path / f"{phone_id}.wifi").write_text("ssid relay-network\nsecurity NONE\n")
+    (tmp_path / f"{phone_id}.app-config").write_text(
+        "set app.zippie.companion consoleSpkiSha256 old\n"
+        "set app.zippie.companion keepSetting true\n"
+    )
+    row = {
+        "phone": phone_id, "router": router_id, "name": "relay-a",
+        "home_host": "home.example", "listen_port": 51999, "home_port": 51902,
+        "announce_token": "a" * 40, "console_host": "127.0.0.1:8788",
+        "wifi_ssid": "relay-network",
+    }
+    revisions = set()
+    for n in (1, 2):
+        pin = base64.b64encode(bytes([n]) * 32).decode()
+        row["console_spki_sha256"] = pin
+        (tmp_path / "zippie-relays.json").write_text(json.dumps([row]))
+        response = _fetch_config(client, phone_key, phone_identity)
+        assert response.status_code == 200
+        answer = response.json()
+        lines = answer["files"]["app-config"].splitlines()
+        assert [line for line in lines if "consoleSpkiSha256" in line] == [
+            f"set app.zippie.companion consoleSpkiSha256 {pin}"
+        ]
+        assert "set app.zippie.companion keepSetting true" in lines
+        assert pin not in _fetch_config(client, other_key, other_identity).text
+        assert pin not in _fetch_config(client, router_key, router_identity).text
+        revisions.add(answer["revision"])
+    assert len(revisions) == 2
+
+    # A legacy binding leaves the phone's separately assigned trust in place.
+    del row["console_spki_sha256"]
+    (tmp_path / "zippie-relays.json").write_text(json.dumps([row]))
+    config = _fetch_config(client, phone_key, phone_identity).json()["files"]["app-config"]
+    assert "set app.zippie.companion consoleSpkiSha256 old" in config.splitlines()
+
+
+@pytest.mark.parametrize("bad", ["", "not-a-pin", None, 1, "YQ==", "a" * 44])
+def test_declared_relay_rejects_malformed_pins(tmp_path, bad):
+    """An invalid pin invalidates the entire roster before distribution."""
+    from muster import policy
+
+    row = _test_binding(1)
+    row["console_spki_sha256"] = bad
+    (tmp_path / "zippie-relays.json").write_text(json.dumps([row]))
+    with pytest.raises(policy.Unreadable, match="invalid declaration"):
+        policy.Policies(root=tmp_path)._relay_declarations()
+
+
+def _test_binding(index):
+    return {
+        "phone": str(index) * 64, "router": "d" * 64, "name": f"relay-{index}",
+        "home_host": "home.example", "listen_port": 51999, "home_port": 51902,
+        "announce_token": str(index) * 40, "console_host": "127.0.0.1:8788",
+        "wifi_ssid": "relay-network",
+        "console_spki_sha256": base64.b64encode(bytes([index]) * 32).decode(),
+    }
+
+
+def test_phones_on_a_router_need_consistent_trust_and_usable_names(tmp_path):
+    """Bindings on a router must agree on trust and pass its name validator."""
+    from muster import policy
+
+    registry = policy.Policies(root=tmp_path)
+    declaration = tmp_path / "zippie-relays.json"
+    first, second = _test_binding(1), _test_binding(2)
+    declaration.write_text(json.dumps([first, second]))
+    with pytest.raises(policy.Unreadable, match="conflicting"):
+        registry._relay_declarations()
+    second["console_spki_sha256"] = first["console_spki_sha256"]
+    declaration.write_text(json.dumps([first, second]))
+    assert len(registry._relay_declarations()) == 2
+    second["name"] = "relay-"
+    declaration.write_text(json.dumps([first, second]))
+    with pytest.raises(policy.Unreadable, match="invalid declaration"):
+        registry._relay_declarations()
