@@ -523,6 +523,33 @@ credential shared by every device carrying the role - a role is a statement that
 those devices are interchangeable, and interchangeable devices share what they
 run.
 
+### Declared Zippie relay legs
+
+A private policy directory may include `zippie-relays.json`, an array with one
+object per enrolled relay. Each object names the `phone` and `router` by
+their Muster device key IDs, a unique relay `name` on that router, the
+`console_host` with port, and the `home_host`. Set `wifi_ssid` to the assigned router network and
+provide a matching per-device `<key_id>.wifi` file. Keep the passphrase in
+that private device file. Set `listen_port` to 51999
+and `home_port` to 51902. Give each relay a distinct, randomly generated
+`announce_token` of 32 to 128 letters, digits, underscores, or hyphens.
+
+For a console with a private certificate, set `console_spki_sha256` to the
+standard padded Base64 encoding of the 32-byte SHA-256 digest of its DER
+SubjectPublicKeyInfo. Supply the same pin for every phone assigned to that
+router. Rotate those declarations together when the console key changes.
+The pin replaces the assigned phone's `consoleSpkiSha256` setting. Omit it
+on every row for the router to retain existing device trust settings.
+Use the phone's stable leg name, 2 to 32 lowercase letters, digits or
+internal hyphens, so the router accepts its announcement.
+
+The authenticated phone configuration carries the Wi-Fi profile and companion
+settings. A missing or mismatched Wi-Fi profile leaves the relay binding
+inactive until the matching device file is served. The
+assigned router receives a roster of authorized announcement names, tokens,
+and listen ports. Muster omits revoked or wipe-pending phones from the roster.
+The router's existing datapath policy continues to carry the home bond key.
+
 **A device never names its own role.** It is read from the kith on every fetch.
 A device that could name one could ask for another role's credentials.
 

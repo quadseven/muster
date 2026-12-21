@@ -8604,3 +8604,176 @@ def test_unparseable_pem_consumes_nonce_and_returns_cert_unreadable(state):
     assert replay.status_code == 400
     assert replay.headers.get("cache-control") == "no-store"
     assert "not recognized or was already used" in replay.json()["detail"].lower()
+
+
+def _assert_bound_relay_config(answer, row, rows):
+    assert answer.status_code == 200
+    files = answer.json()["files"]
+    assert "relay-roster" not in files
+    assert files["wifi"] == f"ssid {row['wifi_ssid']}\nsecurity NONE\n"
+    own = files["app-config"]
+    assert f"listenPort {row['listen_port']}" in own
+    assert f"homePort {row['home_port']}" in own
+    assert f"relayName {row['name']}" in own
+    assert "autoStartRelay true" in own
+    assert row["announce_token"] in own
+    assert all(other["announce_token"] not in own for other in rows if other != row)
+
+
+def _assert_relay_binding_waits_for_matching_wifi(client, phone, tmp_path):
+    key, identity, phone_id = phone
+    wifi_file = tmp_path / f"{phone_id}.wifi"
+    wifi_file.unlink()
+    missing = _fetch_config(client, key, identity)
+    assert missing.status_code == 200
+    assert missing.json()["files"] == {"restrictions": ""}
+    wifi_file.write_text("ssid another-network\nsecurity NONE\n")
+    mismatched = _fetch_config(client, key, identity)
+    assert mismatched.status_code == 200
+    assert "app-config" not in mismatched.json()["files"]
+
+
+def _assert_revoked_relay_leaves_router_roster(client, phone, router, rows):
+    revoked_key, revoked_identity, revoked_id = phone
+    assert client.post(
+        f"/v1/kith/{revoked_id}/revoke", json={"revoked": True}, cookies=ADMIN
+    ).status_code == 200
+    assert _fetch_config(client, revoked_key, revoked_identity).status_code == 403
+    router_key, router_identity, _ = router
+    after = _fetch_config(client, router_key, router_identity).json()
+    assert rows[0]["announce_token"] not in after["files"]["relay-roster"]
+    assert rows[1]["announce_token"] in after["files"]["relay-roster"]
+    assert _fetch_config(client, router_key, router_identity).json()["revision"] == after["revision"]
+
+
+def test_proven_relay_policy_serves_only_the_bound_phone_and_router(state, tmp_path):
+    from muster import policy
+
+    state.policies = policy.Policies(root=tmp_path)
+    (tmp_path / "kith.restrictions").write_text("")
+    client = _proof_client(state)
+    router_key, router_identity, router_id = _enrolled(state, "router", record=True)
+    other_key, other_identity, _ = _enrolled(state, "other", record=True)
+    phones = [_enrolled(state, f"relay-{n}", record=True) for n in range(1, 4)]
+    rows = [
+        {
+            "phone": phone_id,
+            "router": router_id,
+            "name": f"relay-{n}",
+            "home_host": "home.example",
+            "listen_port": 51999,
+            "home_port": 51902,
+            "announce_token": f"fixture-announcement-{n:032d}",
+            "console_host": "127.0.0.1:9443",
+            "wifi_ssid": f"relay-network-{n}",
+        }
+        for n, (_, _, phone_id) in enumerate(phones, 1)
+    ]
+    (tmp_path / "zippie-relays.json").write_text(json.dumps(rows))
+
+    for row in rows:
+        wifi = f"ssid {row['wifi_ssid']}\nsecurity NONE\n"
+        (tmp_path / f"{row['phone']}.wifi").write_text(wifi)
+
+    for (key, identity, _), row in zip(phones, rows, strict=True):
+        _assert_bound_relay_config(_fetch_config(client, key, identity), row, rows)
+
+    router_files = _fetch_config(client, router_key, router_identity).json()["files"]
+    assert "wifi" not in router_files
+    assert [row["name"] for row in json.loads(router_files["relay-roster"])] == [
+        row["name"] for row in rows
+    ]
+    other_files = _fetch_config(client, other_key, other_identity).json()["files"]
+    assert other_files == {"restrictions": ""}
+
+    _assert_relay_binding_waits_for_matching_wifi(client, phones[1], tmp_path)
+    _assert_revoked_relay_leaves_router_roster(
+        client, phones[0], (router_key, router_identity, router_id), rows
+    )
+
+
+def test_relay_pin_follows_the_assigned_console_through_rotation(state, tmp_path):
+    """The phone receives one pin per revision, isolated from other devices."""
+    from muster import policy
+
+    state.policies = policy.Policies(root=tmp_path)
+    (tmp_path / "kith.restrictions").write_text("")
+    client = _proof_client(state)
+    router_key, router_identity, router_id = _enrolled(state, "router", record=True)
+    phone_key, phone_identity, phone_id = _enrolled(state, "relay", record=True)
+    other_key, other_identity, _ = _enrolled(state, "other", record=True)
+    (tmp_path / f"{phone_id}.wifi").write_text("ssid relay-network\nsecurity NONE\n")
+    (tmp_path / f"{phone_id}.app-config").write_text(
+        "set app.zippie.companion consoleSpkiSha256 old\n"
+        "set app.zippie.companion keepSetting true\n"
+    )
+    row = {
+        "phone": phone_id, "router": router_id, "name": "relay-a",
+        "home_host": "home.example", "listen_port": 51999, "home_port": 51902,
+        "announce_token": "a" * 40, "console_host": "127.0.0.1:8788",
+        "wifi_ssid": "relay-network",
+    }
+    revisions = set()
+    for n in (1, 2):
+        pin = base64.b64encode(bytes([n]) * 32).decode()
+        row["console_spki_sha256"] = pin
+        (tmp_path / "zippie-relays.json").write_text(json.dumps([row]))
+        response = _fetch_config(client, phone_key, phone_identity)
+        assert response.status_code == 200
+        answer = response.json()
+        lines = answer["files"]["app-config"].splitlines()
+        assert [line for line in lines if "consoleSpkiSha256" in line] == [
+            f"set app.zippie.companion consoleSpkiSha256 {pin}"
+        ]
+        assert "set app.zippie.companion keepSetting true" in lines
+        assert pin not in _fetch_config(client, other_key, other_identity).text
+        assert pin not in _fetch_config(client, router_key, router_identity).text
+        revisions.add(answer["revision"])
+    assert len(revisions) == 2
+
+    # A legacy binding leaves the phone's separately assigned trust in place.
+    del row["console_spki_sha256"]
+    (tmp_path / "zippie-relays.json").write_text(json.dumps([row]))
+    config = _fetch_config(client, phone_key, phone_identity).json()["files"]["app-config"]
+    assert "set app.zippie.companion consoleSpkiSha256 old" in config.splitlines()
+
+
+@pytest.mark.parametrize("bad", ["", "not-a-pin", None, 1, "YQ==", "a" * 44])
+def test_declared_relay_rejects_malformed_pins(tmp_path, bad):
+    """An invalid pin invalidates the entire roster before distribution."""
+    from muster import policy
+
+    row = _test_binding(1)
+    row["console_spki_sha256"] = bad
+    (tmp_path / "zippie-relays.json").write_text(json.dumps([row]))
+    with pytest.raises(policy.Unreadable, match="invalid declaration"):
+        policy.Policies(root=tmp_path)._relay_declarations()
+
+
+def _test_binding(index):
+    return {
+        "phone": str(index) * 64, "router": "d" * 64, "name": f"relay-{index}",
+        "home_host": "home.example", "listen_port": 51999, "home_port": 51902,
+        "announce_token": str(index) * 40, "console_host": "127.0.0.1:8788",
+        "wifi_ssid": "relay-network",
+        "console_spki_sha256": base64.b64encode(bytes([index]) * 32).decode(),
+    }
+
+
+def test_phones_on_a_router_need_consistent_trust_and_usable_names(tmp_path):
+    """Bindings on a router must agree on trust and pass its name validator."""
+    from muster import policy
+
+    registry = policy.Policies(root=tmp_path)
+    declaration = tmp_path / "zippie-relays.json"
+    first, second = _test_binding(1), _test_binding(2)
+    declaration.write_text(json.dumps([first, second]))
+    with pytest.raises(policy.Unreadable, match="conflicting"):
+        registry._relay_declarations()
+    second["console_spki_sha256"] = first["console_spki_sha256"]
+    declaration.write_text(json.dumps([first, second]))
+    assert len(registry._relay_declarations()) == 2
+    second["name"] = "relay-"
+    declaration.write_text(json.dumps([first, second]))
+    with pytest.raises(policy.Unreadable, match="invalid declaration"):
+        registry._relay_declarations()
