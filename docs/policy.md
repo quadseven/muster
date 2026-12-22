@@ -955,6 +955,20 @@ mounted object changes on each replica at its own time, so change what a new
 replica mounts and roll the deployment, and leave the objects the old ones read
 as they are until they are gone.
 
+**What that job may read back.** To offer a build to one device at a time it has to
+know what a device runs. `GET /v1/installs/reported` answers that for one package
+and the devices you list, to a bearer token of its own, and nothing else:
+
+    {"devices": {"<key_id>": {"version_code": 520, "reported_at": "2026-12-22T17:00:00+00:00"}}}
+
+- Set `MUSTER_REPORTED_TOKEN` (from a secret, 32 characters or more),
+  `MUSTER_REPORTED_PACKAGE` and `MUSTER_REPORTED_DEVICES`. Without all three the
+  route does not exist, and a half that is set is named in the log.
+- `version_code` is null when the package is not installed. A device that is not
+  listed, not known or has not reported is not in the answer.
+- `reported_at` is muster's clock. A device reports at its check-in, so the build
+  it runs can be newer than the answer by one interval.
+
 **`kith.app-config` is never read.** It is the file that holds credentials, and
 a credential under the shared scope is a credential handed to every device in
 the estate. muster refuses to serve it rather than serving it widely, because
