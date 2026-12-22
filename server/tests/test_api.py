@@ -1855,6 +1855,36 @@ def test_an_unreadable_policy_is_503_and_not_an_empty_answer(state, tmp_path):
     assert "stays in force" in response.json()["detail"]
 
 
+def test_two_install_lines_leave_the_device_as_it_is_and_are_reported(state, tmp_path):
+    """The refusal over HTTP: no shorter answer, and the reason where an
+    administrator looks. The device is served again once one line is gone."""
+    from muster import policy
+
+    package = "app.example.companion"
+    line = f"install {package} app.apk sha256 {'1' * 64} version %d\n"
+    installs = tmp_path / "installs"
+    installs.mkdir()
+    state.policies = policy.Policies(root=tmp_path, install_root=installs)
+    (tmp_path / "kith.restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+    client = _proof_client(state)
+    key, identity, device_id = _enrolled(state, record=True)
+    (tmp_path / f"{device_id}.install-apps").write_text(line % 5)
+    (installs / f"{device_id}.install-apps").write_text(line % 7)
+
+    refused = _fetch_config(client, key, identity)
+    assert refused.status_code == 503
+    assert "files" not in refused.json()
+    assert "stays in force" in refused.json()["detail"]
+
+    concerns = _concerns(client, device_id)
+    assert concerns["known"] is False
+    assert package in concerns["reason"]
+
+    (tmp_path / f"{device_id}.install-apps").unlink()
+    served = _fetch_config(client, key, identity).json()["files"]
+    assert served == {"restrictions": "DISALLOW_SAFE_BOOT\n", "install-apps": line % 7}
+
+
 def test_a_muster_with_no_policy_source_refuses_rather_than_answering_nothing(state):
     """THE FAILURE THAT WOULD ACTUALLY HAVE HAPPENED, over HTTP.
 

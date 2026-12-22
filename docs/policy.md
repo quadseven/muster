@@ -897,6 +897,43 @@ kubectl -n muster create secret generic muster-policy \
   --from-file=<key_id>.app-config=./kitchen.appconfig
 ```
 
+**Letting a job publish builds.** `app-config` lives in the policy directory and
+holds tokens, so a job that only raises a version should not be able to read or
+write that directory. `MUSTER_INSTALL_DIR` names a second one for it, mounted from
+an object of its own:
+
+    <key_id>.install-apps    this device only; every other name is refused and logged
+
+- Each line is `install <package> <asset> sha256 <hex> version <code>` and nothing
+  more. There is no `replace-if-signer-differs` here, because it deletes data.
+- `MUSTER_INSTALL_PACKAGES` lists the packages it may name.
+- The file has the device's own scope: it wins over a role or kith line for the
+  same package, and the device report lists that override as it always has.
+- **A package named for one device in both directories is refused, even when the
+  two lines are equal.** So are a line outside the rules above and an install
+  directory that is configured and not there. That device gets a **503**, keeps
+  its apps and every setting it has, and reports the reason under `drift` and
+  `concerns`. Other devices are served. A wipe is still delivered.
+
+To move a line from one directory to the other, never let one server see both. A
+mounted object changes on each replica at its own time, so change what a new
+replica mounts and roll the deployment, and leave the objects the old ones read
+as they are until they are gone.
+
+**What that job may read back.** To offer a build to one device at a time it has to
+know what a device runs. `GET /v1/installs/reported` answers that for one package
+and the devices you list, to a bearer token of its own, and nothing else:
+
+    {"devices": {"<key_id>": {"version_code": 520, "reported_at": "2026-12-22T17:00:00+00:00"}}}
+
+- Set `MUSTER_REPORTED_TOKEN` (from a secret, 32 characters or more),
+  `MUSTER_REPORTED_PACKAGE` and `MUSTER_REPORTED_DEVICES`. Without all three the
+  route does not exist, and a half that is set is named in the log.
+- `version_code` is null when the package is not installed. A device that is not
+  listed, not known or has not reported is not in the answer.
+- `reported_at` is muster's clock. A device reports at its check-in, so the build
+  it runs can be newer than the answer by one interval.
+
 **`kith.app-config` is never read.** It is the file that holds credentials, and
 a credential under the shared scope is a credential handed to every device in
 the estate. muster refuses to serve it rather than serving it widely, because

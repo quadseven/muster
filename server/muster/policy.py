@@ -307,6 +307,17 @@ class UnusableScope(Unreadable, ValueError):
     """
 
 
+class InstallConflict(Unreadable):
+    """Two places say what this device installs, or one says what it may not.
+
+    AN UNREADABLE, so it takes the paths that already exist: the device is
+    answered 503 and keeps everything it has, and the roll's `drift` and
+    `concerns` say `known: false` with this reason. Serving the rest without
+    the line was the other choice, and it is worse: the device would withdraw
+    a file on an answer muster knows to be wrong.
+    """
+
+
 class NoSource(Exception):
     """muster cannot say what this device should be. NOT "it should be nothing".
 
@@ -452,6 +463,12 @@ def _is_managed_policy_file(entry: pathlib.Path) -> bool:
     return True
 
 
+def _is_install_dir_name(name: str) -> bool:
+    """`<key_id>.install-apps`: one device, one kind of file."""
+    scope, _, file_name = name.partition(".")
+    return bool(_KEY_ID.match(scope)) and file_name == INSTALL_APPS_FILE
+
+
 def _refuse_unusable_scope(key_id: str, role: str) -> None:
     """Both halves of a scope name, checked before either becomes a path.
 
@@ -536,6 +553,14 @@ def _merge_install_apps(scoped: list[str]) -> str:
                 out.append(line)
     return "\n".join(out) + ("\n" if out else "")
 
+
+# The only line the install directory may hold. It has no room for
+# `replace-if-signer-differs`, which deletes an app's data: a job that writes
+# this directory can move a version and nothing else.
+_INSTALL_DIR_LINE = re.compile(
+    r"install [A-Za-z][A-Za-z0-9_.]* [A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+    r" sha256 [0-9a-f]{64} version [0-9]{1,10}"
+)
 
 _VERSION_CODE = re.compile(r"\+?[0-9]+")
 
@@ -651,6 +676,13 @@ class Policies:
     # Only for status(): the operator asked for a directory that is not there.
     # Kept as text so that "which path did it want" survives into /readyz.
     configured: str = ""
+    # A second directory, holding `<key_id>.install-apps` and nothing else, so
+    # that whatever publishes a build can be given that and not the policy.
+    # Same rule for `install_configured` as for `configured` above.
+    install_root: pathlib.Path | None = None
+    install_configured: str = ""
+    # The packages that directory may name. Empty means any.
+    install_packages: frozenset[str] = frozenset()
 
     def files_held(self) -> int:
         """How many files muster would serve from, across every device.
@@ -699,11 +731,28 @@ class Policies:
         and `readable` alone cannot tell them apart - an optional secret volume
         that is absent still produces a readable, empty directory. A count can.
         """
-        return {
+        said = {
             "directory": self.configured or (str(self.root) if self.root else ""),
             "readable": self.root is not None,
             "files": self.files_held(),
         }
+        if self.install_configured or self.install_root:
+            said["install_directory"] = self.install_configured or str(self.install_root)
+            said["install_files"] = self._install_files_held()
+        return said
+
+    def _install_files_held(self) -> int:
+        """How many devices the install directory speaks for. Zero if unreadable,
+        which `for_device` refuses, exactly as `files_held` has it."""
+        if self.install_root is None:
+            return 0
+        try:
+            return sum(
+                entry.is_file() and _is_install_dir_name(entry.name)
+                for entry in self.install_root.iterdir()
+            )
+        except OSError:
+            return 0
 
     def _install_scope_texts(self, key_id: str, role: str) -> list[tuple[str, str]]:
         """The `install-apps` file texts present, with their scope, least
@@ -724,9 +773,93 @@ class Policies:
             if _present(ours):
                 scoped.append(("role", _read(ours)))
         mine = self.root / f"{key_id}.{INSTALL_APPS_FILE}"
-        if _present(mine):
-            scoped.append(("device", _read(mine)))
+        own = _read(mine) if _present(mine) else None
+        if own is not None:
+            scoped.append(("device", own))
+        published = self._published_install_text(key_id)
+        if published is not None:
+            self._refuse_two_places(own or "", published)
+            scoped.append(("device", published))
         return scoped
+
+    def _published_install_text(self, key_id: str) -> str | None:
+        """This device's file in the install directory, or None without one.
+
+        CHECKED BECAUSE A PROGRAM WRITES IT. The policy directory is an
+        operator's and its lines are the agent's to judge. This one is written
+        by whatever publishes a build, so a line outside what it is for is
+        refused here, before it reaches a device.
+        """
+        if self.install_root is None:
+            if self.install_configured:
+                raise Unreadable(
+                    "the install directory is configured and is not there "
+                    f"(MUSTER_INSTALL_DIR={self.install_configured})"
+                )
+            return None
+        self._report_strays()
+        published = self.install_root / f"{key_id}.{INSTALL_APPS_FILE}"
+        if not _present(published):
+            return None
+        text = _read(published)
+        for line in text.splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            if not _INSTALL_DIR_LINE.fullmatch(line):
+                raise InstallConflict(
+                    "the install directory holds a line for this device that is "
+                    "not a plain install line"
+                )
+            package = line.split()[1]
+            if self.install_packages and package not in self.install_packages:
+                raise InstallConflict(
+                    f"the install directory names {package} for this device, "
+                    "which MUSTER_INSTALL_PACKAGES does not allow"
+                )
+        return text
+
+    def _report_strays(self) -> None:
+        """Say which files in the install directory are not served, by name.
+
+        REFUSED AND LOGGED, as a shared wifi file is: somebody who puts
+        `kith.install-apps` or a setting there expects devices to get it. Names
+        that start with a dot are Kubernetes' own, in every mounted object.
+        """
+        try:
+            names = sorted(entry.name for entry in self.install_root.iterdir())
+        except OSError as exc:
+            raise Unreadable(f"the install directory cannot be listed: {exc}") from exc
+        refused = [
+            name
+            for name in names
+            if not name.startswith(".") and not _is_install_dir_name(name)
+        ]
+        if refused:
+            telemetry.event(
+                "muster refuses a file in the install directory: it serves "
+                "<key_id>.install-apps from there and nothing else",
+                refused_files=refused,
+            )
+
+    @staticmethod
+    def _refuse_two_places(own: str, published: str) -> None:
+        """Refuse a device whose own policy file names a published package too.
+
+        EQUAL LINES ARE REFUSED AS WELL. They agree today and stop agreeing at
+        the next build, when the older one would be the surprise. A kith or
+        role line is not a conflict: the device's own scope wins over those by
+        the merge's documented rule, and `install_apps_shadowed` reports it.
+        """
+        named = {_install_package(line) for line in own.splitlines()}
+        both = sorted(
+            {p for line in published.splitlines() if (p := _install_package(line))}
+            & {p for p in named if p}
+        )
+        if both:
+            raise InstallConflict(
+                f"{', '.join(both)} has an install line for this device in the "
+                "policy directory and in the install directory. Remove one"
+            )
 
     def _install_apps_scopes(self, key_id: str, role: str) -> list[str]:
         """The `install-apps` file texts present, least specific scope first."""
@@ -971,7 +1104,18 @@ def from_env() -> Policies:
     configured = os.environ.get("MUSTER_POLICY_DIR", "").strip()
     if not configured:
         return Policies()
+    installs = os.environ.get("MUSTER_INSTALL_DIR", "").strip()
+    return Policies(
+        root=_directory(configured),
+        configured=configured,
+        install_root=_directory(installs) if installs else None,
+        install_configured=installs,
+        install_packages=frozenset(
+            os.environ.get("MUSTER_INSTALL_PACKAGES", "").split()
+        ),
+    )
+
+
+def _directory(configured: str) -> pathlib.Path | None:
     path = pathlib.Path(configured)
-    if not path.is_dir():
-        return Policies(root=None, configured=configured)
-    return Policies(root=path, configured=configured)
+    return path if path.is_dir() else None

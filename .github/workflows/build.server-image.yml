@@ -143,10 +143,10 @@ jobs:
         run: |
           set -euo pipefail
           runs="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/check.agent-android.yml/runs"
-          run_id="$(curl -fsSL --max-time 30 --connect-timeout 10 -H "Authorization: Bearer $GH_TOKEN" \
-                      -H "Accept: application/vnd.github+json" \
-                      "$runs?branch=main&event=push&status=success&per_page=1" \
-                    | python3 -c 'import json,sys; r=json.load(sys.stdin)["workflow_runs"]; print(r[0]["id"] if r else "")')"
+          # THIS BRANCH ONLY: the agent of the image that is live, by its run. A
+          # newer agent signs proofs that this server does not know, so a device
+          # set up with it would be refused.
+          run_id=49081947408
           if [ -z "$run_id" ]; then
             echo "::error::no successful agent build from a push to main - there is no APK to serve, and an image without one publishes a server whose provisioning QR points at a 404"
             exit 1
@@ -168,6 +168,8 @@ jobs:
           # push-to-main APK on the `agent-apk` release, which never expires;
           # the next step bakes that. Its absence is the real failure, and it
           # is reported there, with this run named, before anything downloads.
+          echo "::error::the agent artifact of run $run_id is gone, and the stored release APK is a newer agent"
+          exit 1
           echo "source=release" >> "$GITHUB_OUTPUT"
           echo "::warning::agent APK artifact is missing or expired for run $run_id; falling back to the stored release APK"
 
@@ -241,6 +243,7 @@ jobs:
           APK="$(find . -maxdepth 1 -name '*.apk' | head -1)"
           [ -n "$APK" ] || { echo "::error::the agent artifact carried no APK"; exit 1; }
           mv "$APK" muster-agent.apk
+          echo "515cd32fbd911cf935814c4999ca226f3ea91b76af17ad56e1a83c072f2ff395  muster-agent.apk" | sha256sum -c -
           ls -l muster-agent.apk
           # OLDER ARTIFACTS HAVE NO VERSION FILE, because this workflow can bake
           # an APK from an agent build that predates the stamp - which is

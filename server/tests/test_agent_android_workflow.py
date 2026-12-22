@@ -122,16 +122,14 @@ def test_every_job_runs_on_a_pinned_image() -> None:
     assert not floating, f"jobs on a floating runner image: {floating}"
 
 
-def test_only_a_push_build_can_become_the_served_agent() -> None:
-    """A dispatch on main builds debug-signed; it must not be baked."""
-    run = str(_step(IMAGE_WORKFLOW_PATH, "Find the newest agent APK the mini published")["run"])
-    queries = re.findall(r'"\$runs\?([^"]*)"', run)
-    assert queries, "the agent run lookup query was not found"
-    for query in queries:
-        params = dict(part.split("=", 1) for part in query.split("&"))
-        assert params.get("event") == "push", f"agent run query without event=push: {query}"
-        assert params.get("branch") == "main"
-        assert params.get("status") == "success"
+def test_the_served_agent_is_the_one_of_the_live_image() -> None:
+    """THIS BRANCH ONLY: one push build of main, by its run and its digest."""
+    find = str(_step(IMAGE_WORKFLOW_PATH, "Find the newest agent APK the mini published")["run"])
+    assert "run_id=49081947408\n" in find
+    assert find.index("exit 1", find.index("is gone")) < find.index('"source=release"')
+    name = str(_step(IMAGE_WORKFLOW_PATH, "Name it what the image expects")["run"])
+    digest = "515cd32fbd911cf935814c4999ca226f3ea91b76af17ad56e1a83c072f2ff395"
+    assert f'echo "{digest}  muster-agent.apk" | sha256sum -c -' in name
 
 
 def test_the_start_gate_reads_the_refusal_not_just_the_exit_code() -> None:
