@@ -1407,3 +1407,137 @@ def test_wifi_text_logs_parse_failure_on_unreadable_device_wifi(
         )
     ]
 
+
+
+# ---- the install directory -------------------------------------------------
+
+APP = "app.example.companion"
+
+
+def _line(version: int, package: str = APP, extra: str = "") -> str:
+    return f"install {package} app-{version}.apk sha256 {'1' * 64} version {version}{extra}\n"
+
+
+@pytest.fixture()
+def installs(tmp_path):
+    """The policy directory and the install directory, as two mounts."""
+    (tmp_path / "policy").mkdir()
+    (tmp_path / "installs").mkdir()
+    _shared(tmp_path / "policy", "restrictions").write_text("DISALLOW_SAFE_BOOT\n")
+    return tmp_path
+
+
+def _both(installs, **more) -> policy.Policies:
+    return policy.Policies(
+        root=installs / "policy", install_root=installs / "installs", **more
+    )
+
+
+def test_the_install_directory_speaks_for_one_device_and_wins_over_the_kith(installs):
+    _shared(installs / "policy", "install-apps").write_text(
+        _line(5) + _line(9, "app.muster.agent")
+    )
+    _own(installs / "installs", A, "install-apps").write_text(_line(7))
+    source = _both(installs)
+
+    assert source.for_device(A).files["install-apps"] == (
+        _line(9, "app.muster.agent") + _line(7)
+    )
+    assert source.for_device(B).files["install-apps"] == (
+        _line(5) + _line(9, "app.muster.agent")
+    )
+    (shadowed,) = source.install_apps_shadowed(A, "")
+    assert (shadowed.scope, shadowed.winner_line) == ("device", _line(7).strip())
+
+
+def test_other_install_lines_of_the_device_are_still_served(installs):
+    _own(installs / "policy", A, "install-apps").write_text(_line(3, "app.example.other"))
+    _own(installs / "installs", A, "install-apps").write_text(_line(7))
+    assert _both(installs).for_device(A).files["install-apps"] == (
+        _line(3, "app.example.other") + _line(7)
+    )
+
+
+@pytest.mark.parametrize("old", [5, 7, 9], ids=["older", "equal", "newer"])
+def test_a_line_in_both_places_refuses_the_device_and_no_other(installs, old):
+    """AN OLD LINE MUST NOT WIN SILENTLY, and neither may a new one."""
+    _own(installs / "policy", A, "install-apps").write_text(_line(old))
+    _own(installs / "installs", A, "install-apps").write_text(_line(7))
+    source = _both(installs)
+
+    for ask in (source.for_device, lambda key: source.install_apps_shadowed(key, "")):
+        with pytest.raises(policy.InstallConflict) as refused:
+            ask(A)
+        assert APP in str(refused.value)
+        assert A not in str(refused.value)
+    assert source.for_device(B).files["restrictions"] == "DISALLOW_SAFE_BOOT\n"
+    # Nothing about builds may stand between a wipe and its device.
+    assert policy.WIPE_FILE in source.for_device(A, wipe_pending=True).files
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _line(7, "app.example.other"),
+        _line(7, extra=" replace-if-signer-differs"),
+        _line(7) + "uninstall app.example.companion\n",
+        f"install {APP} ../secret sha256 {'1' * 64} version 7\n",
+        f"install {APP} app.apk version 7\n",
+        "  " + _line(7),
+    ],
+    ids=["package", "replace", "verb", "path", "no-digest", "indented"],
+)
+def test_the_install_directory_can_only_move_a_version_of_a_named_package(
+    installs, text
+):
+    _own(installs / "installs", A, "install-apps").write_text(text)
+    source = _both(installs, install_packages=frozenset({APP}))
+    with pytest.raises(policy.InstallConflict):
+        source.for_device(A)
+
+
+def test_the_install_directory_cannot_set_anything_else(installs, monkeypatch):
+    """Every other name in it is refused and logged: a setting, a wider scope."""
+    events = []
+    monkeypatch.setattr(
+        policy.telemetry, "event", lambda message, **fields: events.append(fields)
+    )
+    (installs / "installs" / "..data").mkdir()
+    for name in (f"{A}.restrictions", f"{A}.app-config", "kith.install-apps", "role-x.install-apps"):
+        (installs / "installs" / name).write_text(_line(7))
+    served = _both(installs).for_device(A, role="x")
+    assert served.files == {"restrictions": "DISALLOW_SAFE_BOOT\n"}
+    assert events[0]["refused_files"] == sorted(
+        [f"{A}.restrictions", f"{A}.app-config", "kith.install-apps", "role-x.install-apps"]
+    )
+
+
+def test_an_install_directory_does_not_make_up_for_a_missing_policy(installs):
+    _shared(installs / "policy", "restrictions").unlink()
+    _own(installs / "installs", A, "install-apps").write_text(_line(7))
+    with pytest.raises(policy.NoSource):
+        _both(installs).for_device(A)
+
+
+def test_from_env_reads_the_install_directory(installs, monkeypatch):
+    monkeypatch.setenv("MUSTER_POLICY_DIR", str(installs / "policy"))
+    monkeypatch.delenv("MUSTER_INSTALL_DIR", raising=False)
+    assert "install_files" not in policy.from_env().status()
+
+    _own(installs / "installs", A, "install-apps").write_text(_line(7))
+    monkeypatch.setenv("MUSTER_INSTALL_DIR", str(installs / "installs"))
+    monkeypatch.setenv("MUSTER_INSTALL_PACKAGES", f"{APP} app.example.other")
+    source = policy.from_env()
+    assert source.install_packages == {APP, "app.example.other"}
+    assert source.status()["install_files"] == 1
+    assert source.device_files(A) == [f"{A}.install-apps"]
+
+
+def test_an_install_directory_that_is_not_there_refuses(installs, monkeypatch):
+    """Without it muster cannot tell which build a device should carry."""
+    monkeypatch.setenv("MUSTER_POLICY_DIR", str(installs / "policy"))
+    monkeypatch.setenv("MUSTER_INSTALL_DIR", str(installs / "nope"))
+    source = policy.from_env()
+    assert source.status()["install_files"] == 0
+    with pytest.raises(policy.Unreadable):
+        source.for_device(A)
