@@ -925,6 +925,7 @@ class Policies:
                     f"(MUSTER_INSTALL_DIR={self.install_configured})"
                 )
             return None
+        self._report_strays()
         published = self.install_root / f"{key_id}.{INSTALL_APPS_FILE}"
         if not _present(published):
             return None
@@ -944,6 +945,29 @@ class Policies:
                     "which MUSTER_INSTALL_PACKAGES does not allow"
                 )
         return text
+
+    def _report_strays(self) -> None:
+        """Say which files in the install directory are not served, by name.
+
+        REFUSED AND LOGGED, as a shared wifi file is: somebody who puts
+        `kith.install-apps` or a setting there expects devices to get it. Names
+        that start with a dot are Kubernetes' own, in every mounted object.
+        """
+        try:
+            names = sorted(entry.name for entry in self.install_root.iterdir())
+        except OSError as exc:
+            raise Unreadable(f"the install directory cannot be listed: {exc}") from exc
+        refused = [
+            name
+            for name in names
+            if not name.startswith(".") and not _is_install_dir_name(name)
+        ]
+        if refused:
+            telemetry.event(
+                "muster refuses a file in the install directory: it serves "
+                "<key_id>.install-apps from there and nothing else",
+                refused_files=refused,
+            )
 
     @staticmethod
     def _refuse_two_places(own: str, published: str) -> None:

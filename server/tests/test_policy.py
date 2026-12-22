@@ -1496,12 +1496,20 @@ def test_the_install_directory_can_only_move_a_version_of_a_named_package(
         source.for_device(A)
 
 
-def test_the_install_directory_cannot_set_anything_else(installs):
-    """Every other name in it is ignored: another setting, and another scope."""
+def test_the_install_directory_cannot_set_anything_else(installs, monkeypatch):
+    """Every other name in it is refused and logged: a setting, a wider scope."""
+    events = []
+    monkeypatch.setattr(
+        policy.telemetry, "event", lambda message, **fields: events.append(fields)
+    )
+    (installs / "installs" / "..data").mkdir()
     for name in (f"{A}.restrictions", f"{A}.app-config", "kith.install-apps", "role-x.install-apps"):
         (installs / "installs" / name).write_text(_line(7))
     served = _both(installs).for_device(A, role="x")
     assert served.files == {"restrictions": "DISALLOW_SAFE_BOOT\n"}
+    assert events[0]["refused_files"] == sorted(
+        [f"{A}.restrictions", f"{A}.app-config", "kith.install-apps", "role-x.install-apps"]
+    )
 
 
 def test_an_install_directory_does_not_make_up_for_a_missing_policy(installs):

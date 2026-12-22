@@ -937,7 +937,7 @@ holds tokens, so a job that only raises a version should not be able to read or
 write that directory. `MUSTER_INSTALL_DIR` names a second one for it, mounted from
 an object of its own:
 
-    <key_id>.install-apps    this device only; every other name is ignored
+    <key_id>.install-apps    this device only; every other name is refused and logged
 
 - Each line is `install <package> <asset> sha256 <hex> version <code>` and nothing
   more. There is no `replace-if-signer-differs` here, because it deletes data.
