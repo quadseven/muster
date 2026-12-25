@@ -480,6 +480,16 @@ def test_router_uses_the_role_token_on_each_fetch(root, monkeypatch):
     assert _own(root, A, "app-config").read_text() == router
 
 
+def test_blank_and_short_lines_do_not_hide_a_device_key(root):
+    router = "\n \t\nset\nset zippie.datapath\nset zippie.datapath key.current example\n\n"
+    _own(root, A, "app-config").write_text(router)
+    _role(root, "zippie", "app-config").write_text(
+        "\n \t\nset app.zippie.companion announceToken example\n"
+    )
+    answer = policy.Policies(root=root).for_device(A)
+    assert answer.files["app-config"] == router + "set zippie.datapath console.token example\n"
+
+
 def test_only_a_device_scoped_current_key_gets_the_console_token(root):
     _role(root, "zippie", "app-config").write_text(
         "set app.zippie.companion announceToken example\n"
@@ -543,10 +553,14 @@ def test_router_cannot_supply_a_second_console_token(root):
 
 
 def test_unreadable_role_source_only_blocks_devices_that_need_it(root):
-    _own(root, A, "app-config").write_text("set zippie.datapath key.current example\n")
-    _role(root, "zippie", "app-config").symlink_to(root / "missing")
+    router = "set zippie.datapath key.current example\n"
+    _own(root, A, "app-config").write_text(router)
     policies = policy.Policies(root=root)
-    with pytest.raises(policy.Unreadable):
+    assert policies.for_device(A).files["app-config"] == router
+
+    # The same source now has a directory entry but no readable target.
+    _role(root, "zippie", "app-config").symlink_to(root / "missing")
+    with pytest.raises(policy.Unreadable, match="could not be followed"):
         policies.for_device(A)
     assert "app-config" not in policies.for_device(B).files
 
