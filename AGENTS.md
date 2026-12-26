@@ -274,7 +274,7 @@ CI has no lint, format or type gate. Lint is the author's job all the same, and 
 
 ## Checks
 
-Required on `main`: a PR, `server tests` and `Grug - Chief` (read them live with `gh api repos/quadseven/muster/rules/branches/main`). Other checks run without being required: the leak scan, `server image (build + publish)` on `server/**`, `agent - android` on `agent/android/**`, workflow hygiene on `.github/**`, `Grug - Elder` and CodeQL. This repo calls no size ratchet, CI config freshness or close completeness guard.
+Required on `main`: a PR, `server tests`, `Grug - Chief` and `Grug - Elder` (read them live with `gh api repos/quadseven/muster/rules/branches/main`). Other checks run without being required: the leak scan, `server image (build + publish)` on `server/**`, `agent - android` on `agent/android/**`, workflow hygiene on `.github/**` and CodeQL. This repo calls no size ratchet, CI config freshness or close completeness guard.
 
 `server/tests/test_readme_standard.py` pins the README's structure, and `server/tests/test_no_live_hostnames.py` fails on a real hostname.
 
@@ -322,7 +322,7 @@ The agent implementation is Android. The wire protocol is not: enrollment, proof
 
 ## Deploy
 
-**A merge does not deploy.** `build - server image` publishes `ghcr.io/quadseven/muster-server:sha-<12>` from `main`, and a finished `agent - android` run on `main` rebuilds it, because the image carries the agent APK. The deployment manifest is pinned by digest and lives outside this repo. Take the digest from the run summary of `build - server image`, and repin before applying: `docs/what-is-deployed.md` has the order. `site/` is Cloudflare Pages. `deploy.site-pages.yml` runs on each push to `main` that touches `site/`, but it fails until the Pages deploy token is set as a repository secret (#210), so production still holds the last hand upload. Change icons only through `site/icons/src/render.py`.
+**A merge does not deploy.** It does publish: any file under `server/` starts the image build and any file under `agent/android/` the agent build, a Markdown file too, so a guide for those folders belongs here. `build - server image` publishes `ghcr.io/quadseven/muster-server:sha-<12>` from `main`, and a finished `agent - android` run on `main` rebuilds it, because the image carries the agent APK. The deployment manifest is pinned by digest and lives outside this repo. Take the digest from the run summary of `build - server image`, and repin before applying: `docs/what-is-deployed.md` has the order. `site/` is Cloudflare Pages. `deploy.site-pages.yml` runs on each push to `main` that touches `site/`, but it fails until the Pages deploy token is set as a repository secret (#210), so production still holds the last hand upload. Change icons only through `site/icons/src/render.py`.
 
 ## Ownership
 
