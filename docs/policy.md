@@ -704,9 +704,9 @@ situations - no policy set, a device that was never managed, a policy that
 configures only some keys - so treating absent as "clear" would wipe a working
 local configuration on every unmanaged phone.
 
-muster's whole job is to deliver the bundle faithfully. It does not reorder,
-rename, translate or invent keys, and it has no vocabulary of its own for them:
-the names in the file are the app's names, spelled the app's way.
+The phone receives the selected file verbatim, with the app's own key names.
+The router uses a separate device file and shares one value with the phone
+through the [router console token](#router-console-token) rule below.
 
 Three consequences follow, and they are all deliberate:
 
@@ -732,9 +732,8 @@ falls back to what it has stored.
 
 ### Secrets
 
-`announceToken` and `ddClientToken` are credentials, and **muster does not know
-which of an app's keys are.** The next app will draw that line somewhere else.
-So every value is treated as one:
+`announceToken` and `ddClientToken` are credentials. Other apps can use any key
+for a credential, so every value gets the same protection.
 
 - No value reaches a log, a refusal message, a metric or a `toString`. Refusals
   name the line number and, where muster can prove it is safe, the verb, the
@@ -903,6 +902,34 @@ So the rule is not "the device deletes what muster stopped sending". It is:
 The asymmetry is deliberate and it is the whole reason the 503 above exists. A
 device that is wrong about "add" gets a wrong file; a device that is wrong about
 "remove" gets no way back.
+
+### Router console token
+
+In the mounted `muster-policy` Secret, keep the write token in one place,
+`role-zippie.app-config`, using a string assignment.
+
+    set app.zippie.companion announceToken <write-token>
+
+On each fetch, if the device's own `<key_id>.app-config` contains
+`set zippie.datapath key.current <current-key>`, muster appends this line to
+the served copy before computing the revision.
+
+    set zippie.datapath console.token <write-token>
+
+Only that string crosses scopes. A role file cannot opt devices into receiving
+it. Phones using a device override still replace the whole role file, so let
+phones that need the shared token inherit the role file. Rotate by editing
+the role line once. Each device picks up the change on its next successful
+fetch after the mount updates.
+
+An absent role file or missing assignment leaves router policy unchanged.
+A broken source or a blank, boolean, duplicate or multiline token
+assignment causes a 503 for the router. Muster also refuses a handwritten
+`console.token` in either device or role policy. The device keeps its cached
+policy. Diagnostics never include the value.
+
+Upgrade the router reader before enabling this server change. Older readers
+refuse the entire key set on an unknown datapath key.
 
 ### Where the policy is kept
 

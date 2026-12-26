@@ -444,6 +444,149 @@ def test_the_kith_still_may_not_carry_app_config_even_beside_a_role(tmp_path):
     assert "app-config" not in served.files
 
 
+def test_router_uses_the_role_token_on_each_fetch(root, monkeypatch):
+    events = []
+    monkeypatch.setattr(
+        policy.telemetry, "event", lambda msg, **fields: events.append((msg, fields))
+    )
+    router = (
+        "set zippie.datapath key.current example\n"
+        "set zippie.datapath key.previous old"
+    )
+    _own(root, A, "app-config").write_text(router)
+    source = _role(root, "zippie", "app-config")
+    phone = (
+        "# set app.zippie.companion announceToken ignored\n"
+        "set app.example.other announceToken unrelated\n"
+        "set app.zippie.companion homeHost example.com\n"
+        "  SET\tapp.zippie.companion  announceToken  first#two  words  \n"
+    )
+    source.write_text(phone)
+    policies = policy.Policies(root=root)
+    first = policies.for_device(A)
+    assert first.files["app-config"] == (
+        router + "\nset zippie.datapath console.token first#two  words\n"
+    )
+    assert policies.for_device(B, role="zippie").files["app-config"] == phone
+    assert "first#two" not in repr(first)
+    assert "first#two" not in repr(events)
+
+    source.write_text("set app.zippie.companion announceToken replacement\n")
+    second = policies.for_device(A)
+    assert second.files["app-config"] == (
+        router + "\nset zippie.datapath console.token replacement\n"
+    )
+    assert second.revision != first.revision
+    assert _own(root, A, "app-config").read_text() == router
+
+
+def test_blank_and_short_lines_do_not_hide_a_device_key(root):
+    router = "\n \t\nset\nset zippie.datapath\nset zippie.datapath key.current example\n\n"
+    _own(root, A, "app-config").write_text(router)
+    _role(root, "zippie", "app-config").write_text(
+        "\n \t\nset app.zippie.companion announceToken example\n"
+    )
+    answer = policy.Policies(root=root).for_device(A)
+    assert answer.files["app-config"] == router + "set zippie.datapath console.token example\n"
+
+
+def test_only_a_device_scoped_current_key_gets_the_console_token(root):
+    _role(root, "zippie", "app-config").write_text(
+        "set app.zippie.companion announceToken example\n"
+    )
+    role = "set zippie.datapath key.current example\n"
+    _role(root, "other", "app-config").write_text(role)
+    own = (
+        "# set zippie.datapath key.current example\n"
+        "set example.other key.current example\n"
+        "set zippie.datapath key.previous old\n"
+    )
+    _own(root, A, "app-config").write_text(own)
+    policies = policy.Policies(root=root)
+    assert policies.for_device(A, role="other").files["app-config"] == own
+    assert policies.for_device(B, role="other").files["app-config"] == role
+    assert "app-config" not in policies.for_device(B).files
+
+
+def test_missing_role_token_leaves_the_router_file_alone(root):
+    router = "set zippie.datapath key.current example\n"
+    _own(root, A, "app-config").write_text(router)
+    other = "set app.zippie.companion announceToken unrelated\n"
+    _shared(root, "app-config").write_text(other)
+    _own(root, B, "app-config").write_text(other)
+    policies = policy.Policies(root=root)
+    assert policies.for_device(A).files["app-config"] == router
+    _role(root, "zippie", "app-config").write_text(
+        "set example.other announceToken unrelated\n"
+    )
+    assert policies.for_device(A).files["app-config"] == router
+
+
+@pytest.mark.parametrize("assignment", [
+    "set app.zippie.companion announceToken  ",
+    "set-bool app.zippie.companion announceToken true",
+    "set app.zippie.companion announceToken example\n"
+    "set app.zippie.companion announceToken second",
+    "set app.zippie.companion announceToken example\u2028set example.other k v",
+])
+def test_invalid_role_token_refuses_the_router_answer_without_values(root, assignment):
+    _own(root, A, "app-config").write_text("set zippie.datapath key.current example\n")
+    _role(root, "zippie", "app-config").write_text(assignment)
+    with pytest.raises(policy.Unreadable, match="announceToken") as caught:
+        policy.Policies(root=root).for_device(A)
+    for value in ("example", "second", "true"):
+        assert value not in str(caught.value)
+
+
+def test_router_cannot_supply_a_second_console_token(root):
+    _own(root, A, "app-config").write_text(
+        "set zippie.datapath key.current example\n"
+        "set zippie.datapath console.token handwritten\n"
+    )
+    _role(root, "zippie", "app-config").write_text(
+        "set app.zippie.companion announceToken original\n"
+    )
+    with pytest.raises(policy.Unreadable, match="console.token") as caught:
+        policy.Policies(root=root).for_device(A)
+    assert "handwritten" not in str(caught.value)
+    assert "original" not in str(caught.value)
+
+
+def test_unreadable_role_source_only_blocks_devices_that_need_it(root):
+    router = "set zippie.datapath key.current example\n"
+    _own(root, A, "app-config").write_text(router)
+    policies = policy.Policies(root=root)
+    assert policies.for_device(A).files["app-config"] == router
+
+    # The same source now has a directory entry but no readable target.
+    _role(root, "zippie", "app-config").symlink_to(root / "missing")
+    with pytest.raises(policy.Unreadable, match="could not be followed"):
+        policies.for_device(A)
+    assert "app-config" not in policies.for_device(B).files
+
+
+def test_a_key_inside_a_phone_value_cannot_select_router_policy(root):
+    _own(root, A, "app-config").write_text(
+        "set example.other message example\u2028set zippie.datapath key.current example\n"
+    )
+    _role(root, "zippie", "app-config").write_text(
+        "set app.zippie.companion announceToken example\n"
+    )
+    with pytest.raises(policy.Unreadable, match="line breaks"):
+        policy.Policies(root=root).for_device(A)
+
+
+def test_derived_router_file_still_has_a_size_limit(root, monkeypatch):
+    router = "set zippie.datapath key.current example\n"
+    _own(root, A, "app-config").write_text(router)
+    _role(root, "zippie", "app-config").write_text(
+        "set app.zippie.companion announceToken example\n"
+    )
+    monkeypatch.setattr(policy, "MAX_BYTES", 64)
+    with pytest.raises(policy.Unreadable, match="size limit"):
+        policy.Policies(root=root).for_device(A)
+
+
 def test_two_roles_do_not_see_each_other(tmp_path):
     _role(tmp_path, "zippie", "restrictions").write_text("zippie\n")
     _role(tmp_path, "kiosk", "restrictions").write_text("kiosk\n")
