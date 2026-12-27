@@ -244,3 +244,65 @@ def test_forget_is_refused_before_anything_is_written_when_the_policy_directory_
         pytest.skip("this process can read a directory with mode 000 (root)")
     assert response.status_code == 503
     assert forgettable.state.kith.member(forgettable.key).device.forgotten_at is None
+
+
+def test_a_forgotten_device_cannot_change_role_name_or_arm_short_renewal(forgettable):
+    assert _on_route(forgettable, "revoke").status_code == 200
+    assert _forget(forgettable).status_code == 200
+
+    role_res = forgettable.client.post(
+        f"/v1/kith/{forgettable.key}/role",
+        json={"role": "relay"},
+        cookies=ADMIN,
+    )
+    assert role_res.status_code == 409, role_res.text
+    assert role_res.json()["detail"] == standing.FORGOTTEN_DETAIL
+    assert forgettable.state.kith.member(forgettable.key).device.role == ""
+
+    name_res = forgettable.client.post(
+        f"/v1/kith/{forgettable.key}/name",
+        json={"name": "still-renamed"},
+        cookies=ADMIN,
+    )
+    assert name_res.status_code == 409, name_res.text
+    assert name_res.json()["detail"] == standing.FORGOTTEN_DETAIL
+    assert forgettable.state.kith.member(forgettable.key).device.admin_name is None
+
+    short_res = forgettable.client.post(
+        f"/v1/kith/{forgettable.key}/short-renewal",
+        json={"lifetime_hours": 36},
+        cookies=ADMIN,
+    )
+    assert short_res.status_code == 409, short_res.text
+    assert short_res.json()["detail"] == standing.FORGOTTEN_DETAIL
+    assert forgettable.state.short_renewals.peek(forgettable.key) is None
+
+
+def test_store_and_postgres_sql_guard_forgotten_rows_on_every_mutation():
+    from muster.kith import Kith, MemoryRecords, PostgresRecords
+    from tests.test_kith import FakeConnection, a_certificate, a_device
+
+    records = MemoryRecords()
+    kith = Kith(records, clock=Ticking())
+    dev = a_device(b"forget-guard-key", name="Tablet")
+    kith.issued(dev, a_certificate("F001"))
+    assert kith.set_revoked(dev.key_id, True)
+    assert kith.set_forgotten(dev.key_id)
+
+    assert kith.set_role(dev.key_id, "relay") is False
+    assert kith.set_admin_name(dev.key_id, "Hallway") is False
+    assert kith.member(dev.key_id).device.role == ""
+    assert kith.member(dev.key_id).device.admin_name is None
+
+    connection = FakeConnection(rows=[])
+    pg = PostgresRecords("postgresql://x", connect=lambda dsn, timeout: connection)
+    pg.record_role("abc", "relay")
+    pg.record_admin_name("abc", "Hallway")
+    pg.record_reboot_requested("abc", START)
+    pg.record_wipe_acknowledged("abc", START)
+    pg.record_reboot_acknowledged("abc")
+
+    updates = [sql for sql, _ in connection.log if sql.lstrip().startswith("UPDATE kith_device")]
+    assert len(updates) == 5, updates
+    for sql in updates:
+        assert "forgotten_at IS NULL" in sql, sql

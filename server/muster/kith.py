@@ -537,7 +537,7 @@ class MemoryRecords:
 
     def record_role(self, key_id: str, role: str) -> bool:
         device = self._devices.get(key_id)
-        if device is None:
+        if device is None or device.forgotten_at is not None:
             return False
         # `replace`, for the reason `record_seen` above gives at length. NO
         # GUARD ON AN EMPTY ROLE, unlike `record_issuance`: there an empty one
@@ -548,7 +548,7 @@ class MemoryRecords:
 
     def record_admin_name(self, key_id: str, name: str | None) -> bool:
         device = self._devices.get(key_id)
-        if device is None:
+        if device is None or device.forgotten_at is not None:
             return False
         # UNLIKE `name`, this field is never touched by `record_issuance`, so
         # there is no ordering hazard here to guard against - only a plain
@@ -1364,7 +1364,8 @@ class PostgresRecords:
             # handset; here an operator is saying "this is no longer a zippie
             # android" in as many words, and refusing would leave no way back.
             cursor.execute(
-                "UPDATE kith_device SET role = %s WHERE key_id = %s",
+                "UPDATE kith_device SET role = %s"
+                " WHERE key_id = %s AND forgotten_at IS NULL",
                 (role, key_id),
             )
             return cursor.rowcount
@@ -1377,7 +1378,8 @@ class PostgresRecords:
             # this column different from `name`: nothing else ever writes it,
             # so there is no ordering hazard to guard against here.
             cursor.execute(
-                "UPDATE kith_device SET admin_name = %s WHERE key_id = %s",
+                "UPDATE kith_device SET admin_name = %s"
+                " WHERE key_id = %s AND forgotten_at IS NULL",
                 (name, key_id),
             )
             return cursor.rowcount
@@ -1472,7 +1474,8 @@ class PostgresRecords:
                 "UPDATE kith_device"
                 "   SET revoked_at = %s, wipe_pending_at = NULL,"
                 "       revoked_before_wipe_at = NULL"
-                " WHERE key_id = %s AND wipe_pending_at IS NOT NULL",
+                " WHERE key_id = %s AND wipe_pending_at IS NOT NULL"
+                "   AND forgotten_at IS NULL",
                 (at, key_id),
             )
             return cursor.rowcount
@@ -1486,7 +1489,8 @@ class PostgresRecords:
             # on Device for why: wipe superseding revocation is correct, a
             # reboot silently readmitting a revoked device is not.
             cursor.execute(
-                "UPDATE kith_device SET reboot_requested_at = %s WHERE key_id = %s",
+                "UPDATE kith_device SET reboot_requested_at = %s"
+                " WHERE key_id = %s AND forgotten_at IS NULL",
                 (at, key_id),
             )
             return cursor.rowcount
@@ -1503,7 +1507,8 @@ class PostgresRecords:
                 " WHERE key_id = %s"
                 "   AND reboot_requested_at IS NOT NULL"
                 "   AND revoked_at IS NULL"
-                "   AND wipe_pending_at IS NULL",
+                "   AND wipe_pending_at IS NULL"
+                "   AND forgotten_at IS NULL",
                 (key_id,),
             )
             return cursor.rowcount

@@ -71,6 +71,13 @@ def _is_json_content_type(scope: Scope) -> bool:
     return False
 
 
+def _is_raw_binary_upload(scope: Scope) -> bool:
+    """An asset is stored byte for byte, whatever content type it names."""
+    return scope.get("method") == "PUT" and scope.get("path", "").startswith(
+        "/v1/assets/"
+    )
+
+
 async def _read_body(receive: Receive) -> tuple[bytes, bool]:
     chunks: list[bytes] = []
     while True:
@@ -140,7 +147,11 @@ class JsonUtf8Middleware:
         self.downstream = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not _is_json_content_type(scope):
+        if (
+            scope["type"] != "http"
+            or _is_raw_binary_upload(scope)
+            or not _is_json_content_type(scope)
+        ):
             await self.downstream(scope, receive, send)
             return
 
