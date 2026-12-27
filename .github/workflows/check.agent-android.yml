@@ -17,10 +17,12 @@ on:
     branches: [main]
     paths:
       - 'agent/android/**'
+      - '!agent/android/**/*.md'
       - '.github/workflows/check.agent-android.yml'
   pull_request:
     paths:
       - 'agent/android/**'
+      - '!agent/android/**/*.md'
       - '.github/workflows/check.agent-android.yml'
   workflow_dispatch:
   # NO `schedule`, ON PURPOSE (muster#123). A weekly run was added to keep the
