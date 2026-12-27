@@ -298,6 +298,31 @@ def test_non_json_binary_upload_passes_through_unchanged(tmp_path):
     assert (tmp_path / "assets" / "wallpaper.png").read_bytes() == raw_bytes
 
 
+def test_an_asset_upload_is_raw_bytes_whatever_its_content_type(tmp_path):
+    """An asset is raw bytes whatever its content type says, so nothing reads
+    it as JSON on the way."""
+    state = _make_state(tmp_path=tmp_path)
+    client = TestClient(create_app(state), raise_server_exceptions=False)
+    payload = b'{"raw": "' + (b"x" * (300 * 1024)) + b'\\ud800"}'
+
+    unauth = client.put(
+        "/v1/assets/config.json",
+        content=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    assert unauth.status_code == 401, unauth.text
+    assert unauth.json()["code"] == "admin-sign-in-required"
+
+    authed = client.put(
+        "/v1/assets/config.json",
+        content=payload,
+        headers={"Content-Type": "application/json"},
+        cookies=ADMIN,
+    )
+    assert authed.status_code == 200, authed.text
+    assert (tmp_path / "assets" / "config.json").read_bytes() == payload
+
+
 def test_malformed_json_and_empty_body_pass_through_to_fastapi():
     state = _make_state()
     client = _proof_client(state)
