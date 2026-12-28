@@ -275,7 +275,7 @@ Keep README.md to the sections its test pins, plus How it deploys, Layout and Do
 
 ## Traps
 
-Six things that will bite.
+Two things that will bite in every folder. The traps of the control plane are in `server/AGENTS.md`, those of the Android agent in `agent/android/AGENTS.md`.
 
 **1. muster does not use mTLS. Do not "fix" that.**
 
@@ -283,39 +283,13 @@ The name says "short-lived certificates" and the device holds one, so mTLS looks
 
 Instead the device signs a server-issued nonce and presents the signature with its certificate, and the application verifies it end to end. Nothing between the client and the app can forge that, which is the property mTLS was supposed to provide and could not here.
 
-**2. There is one place a device is authenticated, and it stays one place.**
-
-`_proven_device` in `server/muster/device_channel.py`. Its docstring says why: a second scheme invented for the second route would be a second chance to get it wrong, and the one that got it wrong would be the one nobody tested against a handset. A new route a device will reach calls it. Do not write a variant. Register it in `device_channel.py` through `_post`, which makes it an `UncachedRoute` (no-store on the answer and on every refusal), and refuse a store or policy outage through `refusing`, which answers an uncached 503 with its telemetry.
-
-It returns `key_id`, not a certificate serial. A serial changes every ninety days; the key does not, so identity survives renewal.
-
-**3. Reads raise. They never lie.**
-
-`server/muster/kith.py` files its reads under exactly that heading, and `_read` raises `Unreachable` when the store cannot be read. It does not return `None` or an empty answer.
-
-An empty answer is indistinguishable from a real one. The device agent removes a file that a *successful* fetch did not mention, so "here is nothing" is an authoritative instruction to withdraw. A route that degrades a store outage into a smaller answer strips managed files from every device in the estate. `/v1/device/config` returns 503 for exactly this reason.
-
-Code that catches `Unreachable` refuses. It does not substitute.
-
-**4. `app-config` is never served under the shared scope.**
-
-`server/muster/policy.py` excludes it deliberately: that scope carries write tokens, and a credential under a shared scope is a credential handed to everyone. Per-device and per-role scopes exist for this. A role means "these devices are interchangeable", so anything pairwise (a key that identifies one endpoint to one peer) belongs at device scope, not role scope.
-
-**5. "Lapse is the revocation mechanism" is no longer true, and older text still says it is.**
-
-It was true while renewal needed a human: declining to renew was declining to trust. Automatic renewal (#10) broke that. A device that renews itself never lapses, so a design with only lapse in it is a fleet nothing can cut off. That is why `revoked_at` and `POST /v1/kith/{key_id}/revoke` exist (#11), and why the check lives in `_proven_device`: `POST /v1/enroll/renew` inherits it, so a revoked device cannot renew its way back. Do not move the check into the routes.
-
-Revocation is a thing an administrator does; lapse is what happens to a device nobody renews.
-
-Two properties to keep. It FAILS CLOSED: an unreadable kith is a 503, never an allow, because a revocation defeated by taking the database down is not one. And `record_issuance` leaves `revoked_at` out of its `DO UPDATE SET`, so a renewal cannot readmit a revoked device. Both have tests that die on a change.
-
-**6. The device channel is not Android-only.**
+**2. The device channel is not Android-only.**
 
 The agent implementation is Android. The wire protocol is not: enrollment, proof and configuration are ordinary HTTPS with a signature, reachable by anything that can sign a nonce. `openssl` on an OpenWrt router is enough. A second channel for a non-Android device solves a problem that does not exist.
 
 ## Deploy
 
-**A merge does not deploy.** It does publish: any file under `server/` starts the image build and any file under `agent/android/` the agent build, a Markdown file too, so a guide for those folders belongs here. `build - server image` publishes `ghcr.io/quadseven/muster-server:sha-<12>` from `main`, and a finished `agent - android` run on `main` rebuilds it, because the image carries the agent APK. The deployment manifest is pinned by digest and lives outside this repo. Take the digest from the run summary of `build - server image`, and repin before applying: `docs/what-is-deployed.md` has the order. `site/` is Cloudflare Pages. `deploy.site-pages.yml` runs on each push to `main` that touches `site/`, but it fails until the Pages deploy token is set as a repository secret (#210), so production still holds the last hand upload. Change icons only through `site/icons/src/render.py`.
+**A merge does not deploy.** It does publish: any file under `server/` starts the image build and any file under `agent/android/` the agent build; Markdown starts neither (`server/tests/test_markdown_builds_nothing.py`). `build - server image` publishes `ghcr.io/quadseven/muster-server:sha-<12>` from `main`, and a finished `agent - android` run on `main` rebuilds it, because the image carries the agent APK. The deployment manifest is pinned by digest and lives outside this repo. Take the digest from the run summary of `build - server image`, and repin before applying: `docs/what-is-deployed.md` has the order. `site/` is Cloudflare Pages. `deploy.site-pages.yml` runs on each push to `main` that touches `site/`, but it fails until the Pages deploy token is set as a repository secret (#210), so production still holds the last hand upload. Change icons only through `site/icons/src/render.py`.
 
 ## Ownership
 
@@ -347,14 +321,9 @@ The section `How work moves here` above is synced. These lines are where this re
 
 ## Pitfalls
 
-One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
+One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it. A trap of one folder goes into that folder's `AGENTS.md`.
 
-- `agent/tools/jvm-tests.sh` on a machine that never ran Gradle: it stops with `missing jar: org.jetbrains.kotlin:kotlin-compiler-embeddable`; run `bash agent/tools/jvm-lane-check.sh`, which fetches the pinned jars itself.
 - A merged `site/` change: `deploy.site-pages.yml` goes red on the missing deploy token and production keeps the old page; check the run, and leave the token to the operator (#210).
 - A merged `server/` change: the image publishes but nothing redeploys, because the manifest is pinned by digest elsewhere; a ticket box about live behavior stays open until the operator repins.
-- `eval` in a test, as `server/tests/test_trust_route.py` used to read a workflow expression: CI has no lint gate here, so the suite passes and Elder flags `lint-security` S307 (3 hits on #286, #305); parse the expression instead, and before pushing run `git diff --name-only --diff-filter=AM origin/main...HEAD -- '*.py' | xargs -r uvx ruff@0.15.10 check --select S,B,ASYNC --ignore S101,B008,S603,S607` and fix what the branch adds.
 - A private-range address in a test or doc, such as a client address in an access-log fixture: `test_no_live_hostnames.py` checks names, not addresses, so the suite passes and `check.leak-scan` fails with `[rfc1918-ip]` (8 hits on #280; a deny-list term failed #265 the same way); use 192.0.2.0/24 or 203.0.113.0/24, and scan before pushing with `f=$(mktemp) && gh api -H 'Accept: application/vnd.github.raw' repos/quadseven/infra-public/contents/.github/scripts/check_private_leaks.py > "$f" && python3 -I "$f" --diff origin/main...HEAD --allow-repo-ref infra --allow-repo-ref infra-public`.
 - A new function that strips or redacts text, such as `sanitize_diagnostic` or `clean_device_name`: Elder flags `sanitizer-missing-negative-test` until a test shows ordinary text comes back unchanged (3 hits on #279, #280, #282); add that case beside the hostile ones.
-- A test that proves a store behavior by reading its private fields (`records._short_renewals`) or by evaluating the expression it pins: Elder flags `unsourced-test-oracle` (3 hits on #286, #293); assert through the public method or route, against a literal expected value.
-- An `except` around a store write or a put-back that logs and returns as if it worked: Elder flags `silent-exception-swallow` (3 hits on #264, #293); refuse through `refusing` or raise, as Trap 3 does for reads.
-- Server tests use `-n auto`. A shared runner may expose more CPUs than it can schedule and stall during collection. Set `PYTEST_XDIST_AUTO_NUM_WORKERS=2` on that runner or append `-n 0` for a focused test.

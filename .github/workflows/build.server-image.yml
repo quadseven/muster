@@ -33,11 +33,13 @@ on:
   pull_request:
     paths:
       - 'server/**'
+      - '!server/**/*.md'
       - '.github/workflows/build.server-image.yml'
   push:
     branches: [main]
     paths:
       - 'server/**'
+      - '!server/**/*.md'
       - '.github/workflows/build.server-image.yml'
   # A new agent must reach the server that serves it. Without this, merging an
   # agent change rebuilds the APK and nothing ever picks it up, and the endpoint
