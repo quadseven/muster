@@ -42,8 +42,8 @@ pull request here.
 day the repository goes public, both self-hosted workflows now enforce it
 directly. Both call `.github/workflows/_route.yml`, which marks a run trusted
 only for a push, schedule or dispatch, or a pull request whose head is a branch
-of this repository opened by a trusted author (OWNER, MEMBER, COLLABORATOR,
-loom-lanes[bot] or a listed fleet agent App). `check.agent-android.yml` runs only
+of this repository opened by a trusted author (OWNER, MEMBER, COLLABORATOR
+or a listed fleet agent App). `check.agent-android.yml` runs only
 on a trusted run; `check.server.yml` sends every other run to a GitHub-hosted
 runner with no secret.
 
@@ -233,7 +233,7 @@ anywhere near them. Three behaviours are worth knowing:
 **v1 (JAR) signing is pinned on for release**, which is where muster diverges
 from the zippie companion. apksigner chooses schemes by minSdk, and at 29 it
 signs v2/v3 and skips v1 - but muster reads the signing certificate out of the
-v1 PKCS#7 block in `META-INF`, so a v2-only APK has a certificate this cannot
+v1 PKCS #7 block in `META-INF`, so a v2-only APK has a certificate this cannot
 read. The build would stay green and the APK could never provision anything.
 `build.server-image.yml` also reads the certificate out of the baked APK and
 fails if it cannot, so this is caught twice.
