@@ -43,6 +43,8 @@ UNTRUSTED_APPS = [
     "agent-google-gemini[bot]",
     "datadog[bot]",
     "github-actions[bot]",
+    # The App of the stopped Loom: off the list since 2026-12-29.
+    "loom-lanes[bot]",
 ]
 FREE = "agent-free-models[bot]"
 MAC_MINI = ["self-hosted", "macOS", "ARM64", "mac-mini"]
@@ -133,9 +135,10 @@ PR_TABLE = [
     (C, "COLLABORATOR", "", "", REPO, True),
     # The same from a fork: never trusted.
     (C, "COLLABORATOR", "", "", FORK, False),
-    # The owner, loom-lanes or a fleet App may push or re-run a collaborator PR.
+    # The owner or a fleet App may push or re-run a collaborator PR.
     (C, "COLLABORATOR", OWNER, "", REPO, True),
-    (C, "COLLABORATOR", "loom-lanes[bot]", "", REPO, True),
+    (C, "COLLABORATOR", APPS[0], "", REPO, True),
+    (C, "COLLABORATOR", "loom-lanes[bot]", "", REPO, False),
     (C, "COLLABORATOR", "", APPS[0], REPO, True),
     # Anyone else pushing or re-running makes it untrusted, each on its own.
     (C, "COLLABORATOR", FREE, "", REPO, False),
@@ -145,19 +148,19 @@ PR_TABLE = [
     (C, "COLLABORATOR", "other-collaborator", "", REPO, False),
     # A contributor author is never trusted.
     ("a-contributor", "CONTRIBUTOR", "", "", REPO, False),
-    # loom-lanes on its own PR, with the same pusher and starter rule.
-    ("loom-lanes[bot]", "NONE", "", "", REPO, True),
-    ("loom-lanes[bot]", "NONE", "", OWNER, REPO, True),
-    ("loom-lanes[bot]", "NONE", FREE, "", REPO, False),
-    ("loom-lanes[bot]", "NONE", "", "someone-else", REPO, False),
-    ("loom-lanes[bot]", "NONE", "", "", "someone-else/muster", False),
+    # A fleet App on its own PR, with the same pusher and starter rule.
+    (APPS[0], "NONE", "", "", REPO, True),
+    (APPS[0], "NONE", "", OWNER, REPO, True),
+    (APPS[0], "NONE", FREE, "", REPO, False),
+    (APPS[0], "NONE", "", "someone-else", REPO, False),
+    (APPS[0], "NONE", "", "", "someone-else/muster", False),
 ]
 
 
 @pytest.mark.parametrize(
     "author, association, actor, triggering, head, expected", PR_TABLE
 )
-def test_collaborators_and_loom_lanes_are_trusted_only_on_a_branch_of_this_repo(
+def test_collaborators_and_fleet_apps_are_trusted_only_on_a_branch_of_this_repo(
     author: str,
     association: str,
     actor: str,
@@ -175,7 +178,7 @@ def test_only_writer_started_events_are_trusted_outside_a_pull_request() -> None
     for event in ("push", "schedule"):
         assert _trusted("someone-else", event=event)
     # A manual dispatch counts only on main, and only from the owner or a listed App.
-    for actor in (OWNER, APPS[0], "loom-lanes[bot]"):
+    for actor in (OWNER, *APPS):
         assert _trusted("unused", event="workflow_dispatch", actor=actor)
         assert not _trusted(
             "unused", event="workflow_dispatch", actor=actor, ref="refs/heads/topic"
@@ -183,7 +186,7 @@ def test_only_writer_started_events_are_trusted_outside_a_pull_request() -> None
         assert not _trusted(
             "unused", event="workflow_dispatch", actor=actor, ref="refs/tags/main"
         )
-    for actor in (FREE, "someone-else", "a-collaborator"):
+    for actor in (FREE, "loom-lanes[bot]", "someone-else", "a-collaborator"):
         assert not _trusted("unused", event="workflow_dispatch", actor=actor)
     for event in (
         "pull_request_target",

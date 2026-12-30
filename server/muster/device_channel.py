@@ -868,6 +868,21 @@ def _cannot_configure(
     )
 
 
+def _relay_allowed(state: State, key_id: str) -> bool:
+    with refusing(
+        state,
+        kith_store.Unreachable,
+        detail="the kith store is unreachable, so relay standing cannot be confirmed",
+        counter="device.config.refused",
+        tags=["reason:relay-standing"],
+    ):
+        member = state.kith.member(key_id)
+    if member is None:
+        return False
+    given = standing.served(standing.Standing.of(member.device))
+    return not given.refused and not given.wipe
+
+
 def _register_device_routes(app: FastAPI, state: State) -> None:
     """What an enrolled device asks muster for, over the identity it holds.
 
@@ -956,6 +971,7 @@ def _register_device_routes(app: FastAPI, state: State) -> None:
                 role=role,
                 wipe_pending=given.wipe,
                 reboot_requested=given.reboot,
+                relay_allowed=lambda key_id: _relay_allowed(state, key_id),
             )
 
         state.telemetry.count("device.config.served")

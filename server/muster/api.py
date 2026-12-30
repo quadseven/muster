@@ -20,6 +20,8 @@ WHO CAN REACH WHAT, because this is the part that gets it wrong:
                                GET  /v1/kith
                                GET  /v1/kith/unrecorded
                                GET  /v1/kith/{key_id}
+    a publishing job, by its   GET  /v1/installs/reported
+       own token               (only when it is set up: routes_installs.py)
     public, on their own       GET  https://<MUSTER_CRL_URL>
        hostnames               POST https://<MUSTER_OCSP_URL>
 
@@ -90,6 +92,7 @@ THIS MODULE IS THE APP FACTORY, AND THE ROUTES LIVE BY AUDIENCE (muster#218):
     routes_kith.py         kith administration
     routes_revocation.py   the CRL and OCSP Host routes
     routes_agent.py        the agent APK and the provisioning QR
+    routes_installs.py     what a publishing job may read, by its own token
 
 `create_app` registers them in the order their paths must match, and keeps the
 state, the administrator dependency, asset upload and the health probes.
@@ -115,7 +118,7 @@ from muster import administrator, console, errors, policy
 from muster import assets as asset_store
 from muster import kith as kith_store
 from muster import device_channel, routes_agent, routes_enroll, routes_kith
-from muster import request_limits, routes_revocation, telemetry, validation
+from muster import request_limits, routes_installs, routes_revocation, telemetry, validation
 from muster.enroll import Enrollment
 from muster.short_renewal import ShortRenewals
 
@@ -215,6 +218,8 @@ class State:
     # the kith uses (muster#292), so the arm, the check-in and the renewal can
     # each land on any replica. None here means "the kith's store", set below.
     short_renewals: ShortRenewals | None = None
+    # Who may read which build a device reported. None: the route is not there.
+    reported_builds: routes_installs.Reader | None = None
 
     def __post_init__(self) -> None:
         if self.short_renewals is None:
@@ -411,6 +416,7 @@ def create_app(state: State) -> FastAPI:
     device_channel.register(app, state)
     routes_agent.register(app, state, admin)
     routes_kith.register(app, state, admin)
+    routes_installs.register(app, state)
     console.register_console_routes(app, state)
 
     @app.get("/livez")
@@ -640,5 +646,6 @@ def app_from_env() -> FastAPI:
             kith=kith,
             policies=policies,
             assets=assets_held,
+            reported_builds=routes_installs.from_env(),
         )
     )

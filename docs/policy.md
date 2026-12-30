@@ -523,6 +523,33 @@ credential shared by every device carrying the role - a role is a statement that
 those devices are interchangeable, and interchangeable devices share what they
 run.
 
+### Declared Zippie relay legs
+
+A private policy directory may include `zippie-relays.json`, an array with one
+object per enrolled relay. Each object names the `phone` and `router` by
+their Muster device key IDs, a unique relay `name` on that router, the
+`console_host` with port, and the `home_host`. Set `wifi_ssid` to the assigned router network and
+provide a matching per-device `<key_id>.wifi` file. Keep the passphrase in
+that private device file. Set `listen_port` to 51999
+and `home_port` to 51902. Give each relay a distinct, randomly generated
+`announce_token` of 32 to 128 letters, digits, underscores, or hyphens.
+
+For a console with a private certificate, set `console_spki_sha256` to the
+standard padded Base64 encoding of the 32-byte SHA-256 digest of its DER
+SubjectPublicKeyInfo. Supply the same pin for every phone assigned to that
+router. Rotate those declarations together when the console key changes.
+The pin replaces the assigned phone's `consoleSpkiSha256` setting. Omit it
+on every row for the router to retain existing device trust settings.
+Use the phone's stable leg name, 2 to 32 lowercase letters, digits or
+internal hyphens, so the router accepts its announcement.
+
+The authenticated phone configuration carries the Wi-Fi profile and companion
+settings. A missing or mismatched Wi-Fi profile leaves the relay binding
+inactive until the matching device file is served. The
+assigned router receives a roster of authorized announcement names, tokens,
+and listen ports. Muster omits revoked or wipe-pending phones from the roster.
+The router's existing datapath policy continues to carry the home bond key.
+
 **A device never names its own role.** It is read from the kith on every fetch.
 A device that could name one could ask for another role's credentials.
 
@@ -931,6 +958,43 @@ kubectl -n muster create secret generic muster-policy \
   --from-file=kith.restrictions=./kitchen.restrictions \
   --from-file=<key_id>.app-config=./kitchen.appconfig
 ```
+
+**Letting a job publish builds.** `app-config` lives in the policy directory and
+holds tokens, so a job that only raises a version should not be able to read or
+write that directory. `MUSTER_INSTALL_DIR` names a second one for it, mounted from
+an object of its own:
+
+    <key_id>.install-apps    this device only; every other name is refused and logged
+
+- Each line is `install <package> <asset> sha256 <hex> version <code>` and nothing
+  more. There is no `replace-if-signer-differs` here, because it deletes data.
+- `MUSTER_INSTALL_PACKAGES` lists the packages it may name.
+- The file has the device's own scope: it wins over a role or kith line for the
+  same package, and the device report lists that override as it always has.
+- **A package named for one device in both directories is refused, even when the
+  two lines are equal.** So are a line outside the rules above and an install
+  directory that is configured and not there. That device gets a **503**, keeps
+  its apps and every setting it has, and reports the reason under `drift` and
+  `concerns`. Other devices are served. A wipe is still delivered.
+
+To move a line from one directory to the other, never let one server see both. A
+mounted object changes on each replica at its own time, so change what a new
+replica mounts and roll the deployment, and leave the objects the old ones read
+as they are until they are gone.
+
+**What that job may read back.** To offer a build to one device at a time it has to
+know what a device runs. `GET /v1/installs/reported` answers that for one package
+and the devices you list, to a bearer token of its own, and nothing else:
+
+    {"devices": {"<key_id>": {"version_code": 520, "reported_at": "2026-12-22T17:00:00+00:00"}}}
+
+- Set `MUSTER_REPORTED_TOKEN` (from a secret, 32 characters or more),
+  `MUSTER_REPORTED_PACKAGE` and `MUSTER_REPORTED_DEVICES`. Without all three the
+  route does not exist, and a half that is set is named in the log.
+- `version_code` is null when the package is not installed. A device that is not
+  listed, not known or has not reported is not in the answer.
+- `reported_at` is muster's clock. A device reports at its check-in, so the build
+  it runs can be newer than the answer by one interval.
 
 **`kith.app-config` is never read.** It is the file that holds credentials, and
 a credential under the shared scope is a credential handed to every device in

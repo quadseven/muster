@@ -184,18 +184,23 @@ def test_successful_check_in_increments_the_same_series(emitter):
     assert emitter.sent == ["custom.muster.device.check_in:1|c"]
 
 
-def test_periodic_check_in_task_emits_zeros_until_stopped(emitter):
+def test_periodic_check_in_task_emits_zeros_until_stopped(emitter, monkeypatch):
     from muster.api import _check_in_absence_ticks
 
     async def exercise():
         stop = asyncio.Event()
-        task = asyncio.create_task(_check_in_absence_ticks(emitter, stop, 0.01))
-        await asyncio.sleep(0.035)
-        stop.set()
-        await task
+        emit = emitter.check_in_absence_tick
+
+        def record_tick():
+            emit()
+            if len(emitter.sent) == 2:
+                stop.set()
+
+        monkeypatch.setattr(emitter, "check_in_absence_tick", record_tick)
+        await asyncio.wait_for(_check_in_absence_ticks(emitter, stop, 0.01), timeout=5)
 
     asyncio.run(exercise())
-    assert len(emitter.sent) >= 2
+    assert len(emitter.sent) == 2
     assert set(emitter.sent) == {"custom.muster.device.check_in:0|c"}
 
 

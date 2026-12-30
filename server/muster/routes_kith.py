@@ -266,6 +266,8 @@ def _register_short_renewal_route(app: FastAPI, state: State, admin) -> None:
             ) from exc
         if member is None:
             raise HTTPException(status_code=404, detail="no such device")
+        if member.device.forgotten_at is not None:
+            raise HTTPException(status_code=409, detail=standing.FORGOTTEN_DETAIL)
         if member.device.revoked_at is not None or member.device.wipe_pending_at is not None:
             detail = (
                 "this device is waiting to be wiped and cannot renew; call off the wipe first"
@@ -359,6 +361,20 @@ def _refuse_unless_permitted(
         raise HTTPException(status_code=answer.status, detail=answer.detail)
 
 
+def _refuse_if_forgotten(
+    state: State,
+    key_id: str,
+    unreachable: Callable[[kith_store.Unreachable], HTTPException],
+) -> None:
+    """The one answer to an administrator change on a forgotten device."""
+    try:
+        member = state.kith.member(key_id)
+    except kith_store.Unreachable as exc:
+        raise unreachable(exc) from exc
+    if member is not None and member.device.forgotten_at is not None:
+        raise HTTPException(status_code=409, detail=standing.FORGOTTEN_DETAIL)
+
+
 def _register_unrecorded_route(app: FastAPI, state: State, admin) -> None:
     """What muster signed and the store does not hold (muster#166).
 
@@ -437,8 +453,10 @@ def _register_kith_routes(app: FastAPI, state: State, admin) -> None:
         # NOT a silent success on either failure. The operator is about to go
         # and look at a handset expecting different policy.
         _require_key_id(key_id)
+        validated_role = _role_or_400(role)
+        _refuse_if_forgotten(state, key_id, _unreachable)
         _changed_or_refused(
-            lambda: state.kith.set_role(key_id, _role_or_400(role)), _unreachable
+            lambda: state.kith.set_role(key_id, validated_role), _unreachable
         )
         telemetry.event("device role changed", key_id=key_id, role=role or "(none)")
         state.telemetry.count("kith.role.changed")
@@ -482,6 +500,7 @@ def _register_kith_routes(app: FastAPI, state: State, admin) -> None:
             validation.reject_control_and_surrogate_chars(cleaned, "a device name")
         except ValueError as unusable:
             raise HTTPException(status_code=400, detail=str(unusable)) from unusable
+        _refuse_if_forgotten(state, key_id, _unreachable)
         _changed_or_refused(
             lambda: state.kith.set_admin_name(key_id, cleaned or None), _unreachable
         )
