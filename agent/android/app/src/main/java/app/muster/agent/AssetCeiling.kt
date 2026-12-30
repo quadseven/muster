@@ -3,7 +3,7 @@ package app.muster.agent
 /**
  * The most an operator asset may be, on the device side.
  *
- * WHY THIS IS ITS OWN OBJECT rather than a literal in `HttpTransport`. It is
+ * WHY THIS IS ITS OWN OBJECT rather than a literal in `AssetParts`. It is
  * one half of a two-sided contract - `assets.MAX_BYTES` in the server is the
  * other - and the two are different languages in different processes, so
  * nothing the compiler does can hold them together.

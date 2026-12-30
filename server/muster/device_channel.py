@@ -32,7 +32,7 @@ import datetime as dt
 import json
 import threading
 import time
-from typing import TYPE_CHECKING, Annotated, Callable
+from typing import TYPE_CHECKING, Annotated, Any, Callable
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
@@ -1682,6 +1682,10 @@ def _register_asset_route(app: FastAPI, state: State) -> None:
         # Validation of an unrelated field must never short-circuit
         # authentication. An empty name is then just a name no asset has.
         name: str = Body("", embed=True),
+        # THE FIRST BYTE THE DEVICE STILL LACKS (muster#416), so that a download
+        # that broke goes on where it stopped. `Any`, and checked after the
+        # proof, for the reason above.
+        start: Any = Body(0, embed=True),
     ):
         """One operator file, for the device that signed this nonce.
 
@@ -1696,8 +1700,8 @@ def _register_asset_route(app: FastAPI, state: State) -> None:
         every proxy. `_proven_device` stays the one place a device is
         authenticated; this route adds a name to that exchange and nothing else.
 
-        THE NAME IS THE ONLY CALLER-SUPPLIED INPUT, and it is turned into a
-        path on a pod that holds the CA. Proving you are a device buys you an
+        THE NAME IS THE ONLY CALLER-SUPPLIED INPUT THAT REACHES A PATH, on a
+        pod that holds the CA. Proving you are a device buys you an
         asset, not a file: `assets.Assets.fetch` refuses anything that is not a
         plain name before it joins anything, and this route does not widen that
         by reporting which kind of refusal it was.
@@ -1755,18 +1759,37 @@ def _register_asset_route(app: FastAPI, state: State) -> None:
                                 key_id=proven, name=name, error=str(too_large))
                 raise HTTPException(status_code=413, detail=str(too_large)) from too_large
 
+        size = len(asset.content)
+        # `bool` is an `int` in Python, and `true` is no byte number.
+        if type(start) is not int or start < 0:
+            raise HTTPException(status_code=422, detail="start must be a byte number")
+        if start and start >= size:
+            state.telemetry.count("device.asset.refused", tags=["reason:start-behind-end"])
+            raise HTTPException(
+                status_code=416,
+                detail="start is behind the end of the asset",
+                headers={"Content-Range": f"bytes */{size}"},
+            )
+        # 206 ONLY FOR A PART. An agent that names no start predates this and
+        # gets what it always got.
+        part = {"Content-Range": f"bytes {start}-{size - 1}/{size}"} if start else {}
+        content = asset.content[start:]
         state.telemetry.count("device.asset.served")
         telemetry.event(
             "device asset served",
             key_id=proven,
             name=asset.name,
-            bytes=len(asset.content),
+            start=start,
+            bytes=len(content),
+            size=size,
             digest=asset.digest,
         )
         return Response(
-            content=asset.content,
+            content=content,
+            status_code=206 if start else 200,
             media_type=asset.media_type,
             headers={
+                **part,
                 "Cache-Control": "no-store",
                 # Named `X-Muster-` rather than RFC 9530 `Digest`, because an
                 # intermediary is permitted to rewrite a body it re-encodes and

@@ -1,5 +1,6 @@
 package app.muster.agent
 
+import java.io.OutputStream
 import java.security.MessageDigest
 import org.json.JSONObject
 
@@ -30,6 +31,7 @@ import org.json.JSONObject
 class AssetClient(
     private val transport: Transport,
     identity: ConfigurationClient.Identity,
+    private val parts: AssetParts,
 ) {
     private val exchange = ProvenExchange(transport, identity)
 
@@ -42,20 +44,15 @@ class AssetClient(
      * that throws, which is a trap wearing a convenience.
      */
     interface Transport : EnrollmentClient.Transport {
-        fun postForBytes(path: String, body: String): BytesReply
-
         /**
-         * NOT a data class: `ByteArray` gives a generated `equals` that compares
-         * references, so two identical replies would be unequal and a test
-         * written against that would pass for the wrong reason.
-         *
-         * @param detail the error body, when there is one. Never the bytes.
+         * @param into opens the place for the bytes of a good answer, given the
+         *   number of its first byte. Written AS THEY ARRIVE, so what came
+         *   before a line broke is kept. Not called for a refusal.
          */
-        class BytesReply(
-            val status: Int,
-            val bytes: ByteArray,
-            val detail: String = "",
-        )
+        fun postForBytes(path: String, body: String, into: (start: Int) -> OutputStream): BytesReply
+
+        /** @param detail the error body, when there is one. Never the bytes. */
+        data class BytesReply(val status: Int, val detail: String = "")
     }
 
     sealed interface Fetched {
@@ -92,12 +89,26 @@ class AssetClient(
     }
 
     /**
+     * Fetch the asset, or the rest of it when an earlier try broke (muster#416).
+     *
+     * THE WHOLE FILE IS CHECKED, however many parts it came in, and the kept
+     * file is removed by that check whatever it says: good bytes are in the
+     * caller's hands, and wrong ones must not be the start of the next try.
+     *
      * @param name the asset to fetch, as the policy file named it
      * @param expectedDigest lowercase hex sha256 the bytes must have
      */
     fun fetch(name: String, expectedDigest: String): Fetched {
-        val outcome = exchange.exchange(ASSET_PATH, JSONObject().put("name", name)) { path, body ->
-            val reply = transport.postForBytes(path, body)
+        val start = parts.size(expectedDigest)
+        val fields = JSONObject().put("name", name)
+        if (start > 0) fields.put("start", start)
+        val outcome = exchange.exchange(ASSET_PATH, fields) { path, body ->
+            val reply = try {
+                transport.postForBytes(path, body) { first -> parts.writer(expectedDigest, first) }
+            } catch (declined: AssetParts.Declined) {
+                parts.drop(expectedDigest)
+                Transport.BytesReply(declined.status, declined.why)
+            }
             ProvenExchange.Raw(reply.status, reply, reply.detail)
         }
         val reply = when (outcome) {
@@ -115,23 +126,30 @@ class AssetClient(
             is ProvenExchange.Outcome.CannotSign -> return Fetched.DeviceCannotAsk(outcome.detail)
         }
 
-        if (reply.status != 200) {
+        // NOTHING_LEFT: every byte is here already, and an earlier try ended
+        // before it checked them.
+        if (reply.status !in listOf(WHOLE, REST, NOTHING_LEFT)) {
             return Fetched.Refused(reply.status, ProvenExchange.parseDetail(reply.detail))
         }
 
-        val actual = sha256(reply.bytes)
+        val bytes = parts.read(expectedDigest)
+        parts.drop(expectedDigest)
+        val actual = sha256(bytes)
         // Compared lowercase because the policy file refuses anything else, and
         // a comparison that could fail on case would be a wallpaper that never
         // applies with no line saying why.
         if (!actual.equals(expectedDigest, ignoreCase = true)) {
             return Fetched.DigestMismatch(expected = expectedDigest, actual = actual)
         }
-        return Fetched.Asset(reply.bytes)
+        return Fetched.Asset(bytes)
     }
 
     companion object {
         const val CHALLENGE_PATH = ProvenExchange.CHALLENGE_PATH
         const val ASSET_PATH = "/v1/device/asset"
+        private const val WHOLE = 200
+        private const val REST = 206
+        private const val NOTHING_LEFT = 416
         private const val REFUSAL_DETAIL_CHARS = ProvenExchange.REFUSAL_DETAIL_CHARS
 
         fun sha256(bytes: ByteArray): String =

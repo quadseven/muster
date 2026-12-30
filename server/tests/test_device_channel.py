@@ -13,6 +13,7 @@ device route is registered through that one interface.
 from __future__ import annotations
 
 import base64
+import hashlib
 import urllib.parse
 
 import pytest
@@ -518,6 +519,75 @@ def test_proof_signed_for_verify_cannot_be_replayed_to_config_or_asset(state, tm
         assert response.status_code == 401, response.text
         assert response.headers["Cache-Control"] == "no-store"
         assert _count(state, "proof.refused:1|c|#verdict:bad-signature")
+
+
+APK = b"0123456789"
+
+
+@pytest.fixture
+def ask_from(state, tmp_path):
+    """Ask for a stored asset of ten bytes, as an enrolled device, with these fields."""
+    from muster import assets as asset_store
+
+    (tmp_path / "agent.apk").write_bytes(APK)
+    state.assets = asset_store.Assets(root=tmp_path)
+    client = _proof_client(state)
+    key, identity, _ = _enrolled(state, record=True)
+    return lambda **fields: _signed(
+        client, key, identity, "/v1/device/asset", name="agent.apk", **fields
+    )
+
+
+def test_a_device_gets_the_rest_of_an_asset_from_the_byte_it_names(ask_from):
+    """A phone on a line that breaks keeps what came and asks for the rest (muster#416)."""
+    rest = ask_from(start=7)
+    assert (rest.status_code, rest.content) == (206, b"789")
+    assert rest.headers["content-range"] == "bytes 7-9/10"
+    assert rest.headers["cache-control"] == "no-store"
+    # Of the whole file: a digest of the rest would help nobody check anything.
+    assert rest.headers["x-muster-digest"] == hashlib.sha256(APK).hexdigest()
+
+
+def test_a_start_behind_the_end_of_an_asset_is_refused_by_name(ask_from):
+    for start in (10, 11, 10**30):
+        refused = ask_from(start=start)
+        assert refused.status_code == 416
+        assert refused.json()["detail"] == "start is behind the end of the asset"
+        assert refused.headers["content-range"] == "bytes */10"
+        assert refused.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("start", [-1, True, 1.5, "7", [7]])
+def test_a_start_that_is_not_a_byte_number_is_refused_after_the_proof(ask_from, state, start):
+    refused = ask_from(start=start)
+    assert (refused.status_code, refused.json()["detail"]) == (422, "start must be a byte number")
+
+    stranger = {"nonce": "x", "signature_b64": "x", "certificate_pem": "x", "name": "agent.apk"}
+    client = _proof_client(state)
+    plain, odd = (
+        client.post("/v1/device/asset", json=body) for body in (stranger, {**stranger, "start": start})
+    )
+    assert (odd.status_code, odd.text) == (plain.status_code, plain.text)
+    assert "start" not in odd.text
+
+
+def test_an_agent_that_names_no_start_gets_the_whole_asset(ask_from):
+    for whole in (ask_from(), ask_from(start=0), ask_from(start=None)):
+        assert (whole.status_code, whole.content) == (200, APK)
+        assert "content-range" not in whole.headers
+
+
+def test_the_log_says_which_part_of_an_asset_a_device_took(ask_from, monkeypatch):
+    """The proof on a real phone is read from these lines: the first try's and the second's."""
+    from muster import device_channel
+
+    said = []
+    monkeypatch.setattr(
+        device_channel.telemetry, "event", lambda message, **facts: said.append((message, facts))
+    )
+    ask_from(start=7)
+    [facts] = [facts for message, facts in said if message == "device asset served"]
+    assert (facts["start"], facts["bytes"], facts["size"]) == (7, 3, 10)
 
 
 def test_tampered_asset_name_is_refused_as_bad_signature(state, tmp_path):
