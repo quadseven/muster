@@ -31,6 +31,7 @@ import java.io.File
 class AppInstallSteward(
     private val context: Context,
     private val clientFactory: () -> AssetClient? = { defaultClient(context) },
+    private val parts: AssetParts = defaultParts(context),
     private val ledgerFactory: () -> InstallLedger = { InstallLedger(context) },
     private val clock: () -> Long = { System.currentTimeMillis() / 1000 },
 ) {
@@ -100,6 +101,7 @@ class AppInstallSteward(
     fun reconcile(only: AppInstallPolicy.Only = AppInstallPolicy.Only.ALL): Outcome {
         val configured = configFile().takeIf { it.isFile }?.readText()
         val desired = AppInstallPolicy.read(configured)
+        parts.keepOnly(desired.wanted.map { it.digest }.toSet())
         if (desired.wanted.isEmpty() && desired.refused.isEmpty()) {
             return Outcome()
         }
@@ -582,6 +584,14 @@ class AppInstallSteward(
     companion object {
         private const val TAG = "muster"
 
+        /**
+         * In the cache, because Android may clear that when storage runs out,
+         * and a lost part only costs a longer download.
+         */
+        private fun defaultParts(context: Context) = AssetParts(
+            File(context.createDeviceProtectedStorageContext().cacheDir, "app-parts")
+        )
+
         private fun defaultClient(context: Context): AssetClient? {
             val serverUrl = KeystoreIdentity.serverBaseUrl(context)
             if (serverUrl.isBlank()) return null
@@ -591,6 +601,7 @@ class AppInstallSteward(
             return AssetClient(
                 HttpTransport(serverUrl, connectTimeoutMs = 10_000, readTimeoutMs = 120_000),
                 KeystoreIdentity(context),
+                defaultParts(context),
             )
         }
     }

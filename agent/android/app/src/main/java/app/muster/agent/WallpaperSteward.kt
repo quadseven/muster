@@ -33,6 +33,7 @@ import java.security.MessageDigest
 class WallpaperSteward(
     private val context: Context,
     private val clientFactory: () -> AssetClient? = { defaultClient(context) },
+    private val parts: AssetParts = defaultParts(context),
 ) {
 
     // `Outcome` lives in WallpaperPolicy, not here. It is plain data with no
@@ -149,6 +150,7 @@ class WallpaperSteward(
             is ConfigRead.Unreadable -> return read.outcome
         }
         val desired = WallpaperPolicy.read(configured)
+        parts.keepOnly(setOfNotNull(desired.digest))
 
         // A file that names nothing usable configures nothing, and the refusals
         // are what says so - returning early without them would report "no
@@ -291,6 +293,14 @@ class WallpaperSteward(
         private const val APPLIED_SURFACES = "applied-surfaces"
 
         /**
+         * In the cache, because Android may clear that when storage runs out,
+         * and a lost part only costs a longer download.
+         */
+        private fun defaultParts(context: Context) = AssetParts(
+            File(context.createDeviceProtectedStorageContext().cacheDir, "wallpaper-parts")
+        )
+
+        /**
          * The client this step uses on a handset.
          *
          * A FACTORY RATHER THAN A CONSTRUCTED CLIENT, so that a device with no
@@ -308,6 +318,7 @@ class WallpaperSteward(
             return AssetClient(
                 HttpTransport(serverUrl, connectTimeoutMs = 8_000, readTimeoutMs = 20_000),
                 KeystoreIdentity(context),
+                defaultParts(context),
             )
         }
     }

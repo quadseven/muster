@@ -581,6 +581,12 @@ by a file the device fetched over its own identity, rather than trusted because
 it arrived - and this estate has already had a CDN serve a handset a stale APK
 for four hours while the endpoint describing it stayed current.
 
+**A download that breaks goes on where it stopped (muster#416).** The device
+keeps what came, asks at the next try for the rest from that byte with a new
+proof, and checks the whole file against the digest. A file that fails the check
+is thrown away and the next try starts at zero. This holds for `install-apps`
+too. A kept part is removed when the policy no longer names its digest.
+
 `surfaces` may name `system`, `lock`, or both, and defaults to both. Before
 muster#41 the agent called the one-argument `setBitmap`, which sets `FLAG_SYSTEM`
 alone - so a managed appliance carried its own background behind the apps and a

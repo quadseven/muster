@@ -1,5 +1,7 @@
 package app.muster.agent
 
+import java.io.OutputStream
+import java.nio.file.Files
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -18,6 +20,7 @@ class AssetClientTest {
 
     private val bytes = "a wallpaper, pretend".toByteArray()
     private val digest = AssetClient.sha256(bytes)
+    private val parts = AssetParts(Files.createTempDirectory("asset-parts").toFile())
 
     private class FakeIdentity(
         private val certificate: String? = "-----BEGIN CERTIFICATE-----",
@@ -48,17 +51,22 @@ class AssetClientTest {
 
         override fun get(path: String) = EnrollmentClient.Transport.Reply(404, "")
 
-        override fun postForBytes(path: String, body: String): AssetClient.Transport.BytesReply {
+        override fun postForBytes(
+            path: String,
+            body: String,
+            into: (start: Int) -> OutputStream,
+        ): AssetClient.Transport.BytesReply {
             posted.add(path to body)
             if (throwsOnAsset) throw java.io.IOException("no route to host")
-            return AssetClient.Transport.BytesReply(assetStatus, bytes, detail)
+            if (assetStatus == 200) into(0).use { it.write(bytes) }
+            return AssetClient.Transport.BytesReply(assetStatus, detail)
         }
     }
 
     @Test
     fun anAssetThatMatchesItsDigestIsTheAsset() {
         val transport = FakeTransport(bytes = bytes)
-        val fetched = AssetClient(transport, FakeIdentity()).fetch("wall.png", digest)
+        val fetched = AssetClient(transport, FakeIdentity(), parts).fetch("wall.png", digest)
         assertTrue(fetched.toString(), fetched is AssetClient.Fetched.Asset)
         assertTrue((fetched as AssetClient.Fetched.Asset).bytes.contentEquals(bytes))
     }
@@ -68,7 +76,7 @@ class AssetClientTest {
         // THE TEST THIS CLASS EXISTS FOR. An intermediary served something
         // else; the device must not apply it and must say so distinctly.
         val transport = FakeTransport(bytes = "something else entirely".toByteArray())
-        val fetched = AssetClient(transport, FakeIdentity()).fetch("wall.png", digest)
+        val fetched = AssetClient(transport, FakeIdentity(), parts).fetch("wall.png", digest)
         assertTrue(fetched.toString(), fetched is AssetClient.Fetched.DigestMismatch)
         assertEquals(digest, (fetched as AssetClient.Fetched.DigestMismatch).expected)
     }
@@ -76,7 +84,7 @@ class AssetClientTest {
     @Test
     fun anEmptyBodyWithA200IsAMismatchAndNotAnEmptyAsset() {
         // A truncated response and a captive portal both look like this.
-        val fetched = AssetClient(FakeTransport(bytes = ByteArray(0)), FakeIdentity())
+        val fetched = AssetClient(FakeTransport(bytes = ByteArray(0)), FakeIdentity(), parts)
             .fetch("wall.png", digest)
         assertTrue(fetched.toString(), fetched is AssetClient.Fetched.DigestMismatch)
     }
@@ -84,7 +92,7 @@ class AssetClientTest {
     @Test
     fun theNonceIsTheServersAndTravelsWithTheFetch() {
         val transport = FakeTransport(bytes = bytes)
-        AssetClient(transport, FakeIdentity()).fetch("wall.png", digest)
+        AssetClient(transport, FakeIdentity(), parts).fetch("wall.png", digest)
         assertEquals(AssetClient.CHALLENGE_PATH, transport.posted[0].first)
         assertEquals(AssetClient.ASSET_PATH, transport.posted[1].first)
         val body = JSONObject(transport.posted[1].second)
@@ -100,7 +108,7 @@ class AssetClientTest {
     @Test
     fun aDeviceWithNoIdentityHasNothingToFetchWith() {
         val transport = FakeTransport(bytes = bytes)
-        val fetched = AssetClient(transport, FakeIdentity(certificate = null))
+        val fetched = AssetClient(transport, FakeIdentity(certificate = null), parts)
             .fetch("wall.png", digest)
         assertEquals(AssetClient.Fetched.NotEnrolled, fetched)
         assertTrue("nothing should have been asked", transport.posted.isEmpty())
@@ -108,7 +116,7 @@ class AssetClientTest {
 
     @Test
     fun aKeystoreThatWillNotSignIsThisDevicesProblem() {
-        val fetched = AssetClient(FakeTransport(), FakeIdentity(signs = false))
+        val fetched = AssetClient(FakeTransport(), FakeIdentity(signs = false), parts)
             .fetch("wall.png", digest)
         assertTrue(fetched.toString(), fetched is AssetClient.Fetched.DeviceCannotAsk)
     }
@@ -117,7 +125,7 @@ class AssetClientTest {
     fun anUnreachableServerIsNotAMissingAsset() {
         // The device keeps the wallpaper it already has. Collapsing this into
         // "no asset" would strip a device every time its network went away.
-        val fetched = AssetClient(FakeTransport(throwsOnAsset = true), FakeIdentity())
+        val fetched = AssetClient(FakeTransport(throwsOnAsset = true), FakeIdentity(), parts)
             .fetch("wall.png", digest)
         assertTrue(fetched.toString(), fetched is AssetClient.Fetched.Unreachable)
     }
@@ -126,13 +134,13 @@ class AssetClientTest {
     fun aStrangerIsToldSoDistinctlyFromBeingRefused() {
         assertEquals(
             AssetClient.Fetched.Unrecognized,
-            AssetClient(FakeTransport(assetStatus = 401), FakeIdentity()).fetch("w.png", digest),
+            AssetClient(FakeTransport(assetStatus = 401), FakeIdentity(), parts).fetch("w.png", digest),
         )
     }
 
     @Test
     fun anAssetMusterDoesNotHaveIsRefusedWithItsStatus() {
-        val fetched = AssetClient(FakeTransport(assetStatus = 404, detail = "no such asset"), FakeIdentity())
+        val fetched = AssetClient(FakeTransport(assetStatus = 404, detail = "no such asset"), FakeIdentity(), parts)
             .fetch("wall.png", digest)
         assertTrue(fetched.toString(), fetched is AssetClient.Fetched.Refused)
         assertEquals(404, (fetched as AssetClient.Fetched.Refused).status)
@@ -143,28 +151,28 @@ class AssetClientTest {
         // 503 from the server means "muster has no asset store" - a deployment
         // problem, not a policy one - and the device must not conclude the
         // operator removed the wallpaper.
-        val fetched = AssetClient(FakeTransport(assetStatus = 503), FakeIdentity())
+        val fetched = AssetClient(FakeTransport(assetStatus = 503), FakeIdentity(), parts)
             .fetch("wall.png", digest)
         assertEquals(503, (fetched as AssetClient.Fetched.Refused).status)
     }
 
     @Test
     fun aChallengeThatFailsStopsBeforeAnythingIsSigned() {
-        val fetched = AssetClient(FakeTransport(challengeStatus = 500), FakeIdentity())
+        val fetched = AssetClient(FakeTransport(challengeStatus = 500), FakeIdentity(), parts)
             .fetch("wall.png", digest)
         assertTrue(fetched.toString(), fetched is AssetClient.Fetched.Refused)
     }
 
     @Test
     fun theDigestComparisonIsNotCaseSensitiveEvenThoughThePolicyIs() {
-        val fetched = AssetClient(FakeTransport(bytes = bytes), FakeIdentity())
+        val fetched = AssetClient(FakeTransport(bytes = bytes), FakeIdentity(), parts)
             .fetch("wall.png", digest.uppercase())
         assertTrue(fetched.toString(), fetched is AssetClient.Fetched.Asset)
     }
 
     @Test
     fun aFetchedAssetNeverPrintsItsOwnBytes() {
-        val fetched = AssetClient(FakeTransport(bytes = bytes), FakeIdentity())
+        val fetched = AssetClient(FakeTransport(bytes = bytes), FakeIdentity(), parts)
             .fetch("wall.png", digest)
         assertTrue(fetched.toString(), !fetched.toString().contains("wallpaper, pretend"))
     }

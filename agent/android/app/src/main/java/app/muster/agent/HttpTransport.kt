@@ -1,7 +1,8 @@
 package app.muster.agent
 
 import java.io.BufferedReader
-import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -38,23 +39,6 @@ class HttpTransport(
     private val baseUrl: String,
     private val connectTimeoutMs: Int = 10_000,
     private val readTimeoutMs: Int = 20_000,
-    /**
-     * The most an asset may be.
-     *
-     * MUST MATCH `assets.MAX_BYTES` ON THE SERVER, and this is the second time
-     * that has been written down because the first time did not hold: the
-     * server's ceiling was raised to 32 MiB when the asset store moved to a
-     * share so it could carry an APK, and THIS was left at 8. The result was a
-     * handset refusing a 16.9 MB install with `413 asset is larger than this
-     * device will hold` while the server served it happily - a drift between
-     * two numbers that are one contract, discovered on a real phone.
-     *
-     * Kept as a device-side ceiling rather than deferring to the server's,
-     * because a device that only works when the other end is well-behaved is
-     * not the property that matters. But the number is the same number, and
-     * `AssetCeiling` is what stops it drifting again.
-     */
-    private val maxAssetBytes: Int = AssetCeiling.MAX_BYTES,
 ) : AssetClient.Transport {
 
     override fun post(path: String, body: String): EnrollmentClient.Transport.Reply =
@@ -66,17 +50,18 @@ class HttpTransport(
     /**
      * A reply that is not text: an operator asset (muster#45).
      *
-     * READ WITH A CEILING. Without one this reads whatever arrives into the
-     * heap of an app running at BOOT_COMPLETED, and the size is decided by the
-     * other end of a connection - a captive portal, a proxy, or a file an
-     * operator put in the store by mistake. The server caps what it will serve;
-     * this caps what the device will hold, because a device that only works
-     * when the server is well-behaved is not the property that matters.
+     * WRITTEN AS IT ARRIVES, into the place the caller opens, which also holds
+     * the ceiling on its size. A line that breaks throws from here, and what
+     * came before is already written (muster#416).
      *
      * The ERROR body is read as text and kept short: muster's refusals say the
      * reason, and a 404 body is worth having in the log.
      */
-    override fun postForBytes(path: String, body: String): AssetClient.Transport.BytesReply {
+    override fun postForBytes(
+        path: String,
+        body: String,
+        into: (start: Int) -> OutputStream,
+    ): AssetClient.Transport.BytesReply {
         val connection = (URL(requireBaseUrl() + path).openConnection() as HttpURLConnection)
         connection.requestMethod = "POST"
         connection.connectTimeout = connectTimeoutMs
@@ -89,29 +74,20 @@ class HttpTransport(
             if (status !in 200..299) {
                 val detail = connection.errorStream?.bufferedReader()
                     ?.use(BufferedReader::readText).orEmpty()
-                AssetClient.Transport.BytesReply(status, ByteArray(0), detail.take(REFUSAL_CHARS))
+                AssetClient.Transport.BytesReply(status, detail.take(REFUSAL_CHARS))
             } else {
-                val buffer = ByteArrayOutputStream()
-                val chunk = ByteArray(16 * 1024)
-                connection.inputStream.use { input ->
-                    while (true) {
-                        val read = input.read(chunk)
-                        if (read <= 0) break
-                        buffer.write(chunk, 0, read)
-                        if (buffer.size() > maxAssetBytes) {
-                            // Reported as a REFUSAL rather than a truncated
-                            // body: a short read would fail the digest check
-                            // and be reported as a substituted asset, which
-                            // would send somebody looking for an attacker.
-                            return AssetClient.Transport.BytesReply(
-                                HTTP_TOO_LARGE,
-                                ByteArray(0),
-                                "asset is larger than this device will hold ($maxAssetBytes bytes)",
-                            )
-                        }
-                    }
+                val start =
+                    if (status == PARTIAL) firstByte(connection.getHeaderField("Content-Range")) else 0
+                val came = into(start).use { out ->
+                    connection.inputStream.use { it.copyTo(out, CHUNK_BYTES) }
                 }
-                AssetClient.Transport.BytesReply(status, buffer.toByteArray())
+                // Not every platform says that a body ended early, and a short
+                // file would fail its digest and read as a substituted one.
+                val announced = connection.contentLengthLong
+                if (announced >= 0 && came < announced) {
+                    throw EOFException("the answer ended after $came of $announced bytes")
+                }
+                AssetClient.Transport.BytesReply(status)
             }
         } finally {
             connection.disconnect()
@@ -149,11 +125,12 @@ class HttpTransport(
     companion object {
         private const val REFUSAL_CHARS = 500
 
-        /**
-         * 413, said by the DEVICE about a body it declined to finish reading.
-         * Not a status muster sent - it is how "I stopped" reaches the caller
-         * as a refusal rather than as bytes that fail their digest.
-         */
-        private const val HTTP_TOO_LARGE = 413
+        private const val CHUNK_BYTES = 16 * 1024
+        private const val PARTIAL = 206
+        private val CONTENT_RANGE = Regex("bytes (\\d+)-.*")
+
+        /** The first byte a part names, or -1, which no kept part ends at. */
+        private fun firstByte(contentRange: String?): Int =
+            CONTENT_RANGE.matchEntire(contentRange.orEmpty())?.groupValues?.get(1)?.toIntOrNull() ?: -1
     }
 }
