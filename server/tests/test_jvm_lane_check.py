@@ -13,6 +13,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "agent" / "tools" / "jvm-lane-check.sh"
 
@@ -262,16 +264,27 @@ def test_concurrent_runs_stage_atomically(tmp_path: Path) -> None:
         server.shutdown()
 
 
-def test_http_429_retries_with_backoff_and_recovers(tmp_path: Path) -> None:
+@pytest.mark.parametrize("entry_index", [0, 1], ids=[entry[1] for entry in LOCK_ENTRIES])
+def test_http_429_retries_with_backoff_and_recovers(tmp_path: Path, entry_index: int) -> None:
     script = _setup_workspace(tmp_path)
     cache_home = tmp_path / "retry-cache"
-    # Three consecutive 429s exceed the old --retry 2 limit and prove backoff recovery.
+    # One jar per case: the other jar lies verified in the cache, so this run
+    # downloads exactly one jar and meets its three consecutive 429s alone.
+    # Three exceed the old --retry 2 limit and prove backoff recovery. The two
+    # cases together cover the same eight requests one sequential test used to
+    # pay for, with the suite's workers playing them side by side.
+    other = LOCK_ENTRIES[1 - entry_index]
+    seeded = _jar_path(cache_home, other)
+    seeded.parent.mkdir(parents=True)
+    seeded.write_bytes(other[4])
     server, _thread = _start_server(_default_payloads(), rate_limit_count=3, retry_after="1")
     try:
         run = _run_lane_check(script, server.base_url, {"GRADLE_USER_HOME": str(cache_home)})
         assert run.returncode == 0, run.stderr
-        assert len(server.requests) == 8
-        assert _jar_path(cache_home, LOCK_ENTRIES[0]).read_bytes() == ALPHA_JAR
+        own = LOCK_ENTRIES[entry_index]
+        own_rel = f"/{own[0].replace('.', '/')}/{own[1]}/{own[2]}/{own[1]}-{own[2]}.jar"
+        assert server.requests == [own_rel] * 4
+        assert _jar_path(cache_home, own).read_bytes() == own[4]
     finally:
         server.shutdown()
 
