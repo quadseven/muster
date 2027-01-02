@@ -6,13 +6,13 @@ import datetime as dt
 
 import psycopg
 import pytest
-from fastapi.testclient import TestClient
 
 from muster import short_renewal, telemetry
-from muster.api import State, create_app
+from muster.api import State
 from muster.ca import Authority
 from muster.enroll import Enrollment, PairingCode, Shape
 from muster.kith import Kith, MemoryRecords, PostgresRecords
+from tests.app_pool import pooled_client
 from tests.test_api import _ADMIN_PROVIDER, ADMIN, Clock
 from tests.test_device_channel import _enrolled
 
@@ -106,7 +106,7 @@ def test_vouch_and_decline_reject_malformed_request_id_without_querying_store(
 ):
     store = _SpyEnrollmentStore()
     state = _make_state(enrollment=Enrollment(clock=Clock(), store=store))
-    client = TestClient(create_app(state), raise_server_exceptions=False)
+    client = pooled_client(state, raise_server_exceptions=False)
 
     res = client.post(
         path_template.format(request_id=bad_id),
@@ -125,7 +125,7 @@ def test_vouch_and_decline_reject_malformed_request_id_without_querying_store(
 def test_vouch_and_decline_valid_unknown_request_id_queries_store():
     store = _SpyEnrollmentStore()
     state = _make_state(enrollment=Enrollment(clock=Clock(), store=store))
-    client = TestClient(create_app(state), raise_server_exceptions=False)
+    client = pooled_client(state, raise_server_exceptions=False)
 
     vouch_res = client.post(
         "/v1/enroll/requests/valid_req-123/vouch",
@@ -170,7 +170,7 @@ def test_kith_routes_reject_malformed_key_id_without_querying_stores(
     spy_kith = _SpyKith()
     spy_short = _SpyShortRenewals()
     state = _make_state(kith=spy_kith, short_renewals=spy_short)
-    client = TestClient(create_app(state), raise_server_exceptions=False)
+    client = pooled_client(state, raise_server_exceptions=False)
 
     res = client.request(
         method,
@@ -202,7 +202,7 @@ def test_kith_routes_reject_malformed_key_id_without_querying_stores(
 def test_set_device_name_rejects_control_chars_without_touching_kith(bad_name):
     spy_kith = _SpyKith()
     state = _make_state(kith=spy_kith)
-    client = TestClient(create_app(state), raise_server_exceptions=False)
+    client = pooled_client(state, raise_server_exceptions=False)
 
     res = client.post(
         f"/v1/kith/{VALID_KEY_ID}/name",
@@ -218,7 +218,7 @@ def test_set_device_name_rejects_control_chars_without_touching_kith(bad_name):
 def test_set_device_name_rejects_lone_surrogate_without_touching_kith():
     spy_kith = _SpyKith()
     state = _make_state(kith=spy_kith)
-    client = TestClient(create_app(state), raise_server_exceptions=False)
+    client = pooled_client(state, raise_server_exceptions=False)
 
     res = client.post(
         f"/v1/kith/{VALID_KEY_ID}/name",
@@ -235,7 +235,7 @@ def test_set_device_name_rejects_lone_surrogate_without_touching_kith():
 def test_set_device_name_preserves_ordinary_cap_and_clear_behavior():
     state = _make_state()
     _key, _identity, dev_key_id = _enrolled(state, record=True)
-    client = TestClient(create_app(state), raise_server_exceptions=False)
+    client = pooled_client(state, raise_server_exceptions=False)
 
     ok_200 = client.post(
         f"/v1/kith/{dev_key_id}/name",

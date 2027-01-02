@@ -35,6 +35,7 @@ from tests.conftest import (
     STRANGER_SUBJECT,
     TOKEN_URL,
 )
+from tests.app_pool import pooled_client
 from tests.test_provisioning import _fake_apk
 
 def build_state(provider, **overrides) -> State:
@@ -63,7 +64,7 @@ def state(provider):
 
 @pytest.fixture()
 def client(state):
-    return TestClient(create_app(state))
+    return pooled_client(state)
 
 
 def sign_in_with(client, provider) -> None:
@@ -125,7 +126,7 @@ def test_signing_out_says_where_to_end_it_at_the_provider_too(provider):
             )
         ),
     )
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     sign_in_with(client, provider)
 
     onward = client.post("/auth/signout").json()["next"]
@@ -161,7 +162,7 @@ def test_callback_refusal_page_scrubs_provider_transport_errors(provider):
         provider,
         sign_in=provider.sign_in(transport=httpx.MockTransport(refuse)),
     )
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     started = client.get("/auth/signin", follow_redirects=False)
     code, flow = provider.redeem(started.headers["location"])
 
@@ -244,7 +245,7 @@ def test_the_session_cookie_is_out_of_reach_of_any_script(client, provider):
 
 def test_the_session_cookie_is_marked_secure_unless_told_otherwise(provider):
     state = build_state(provider, cookie_secure=True)
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     started = client.get("/auth/signin", follow_redirects=False)
     code, flow = provider.redeem(started.headers["location"])
     landed = client.get(
@@ -336,7 +337,7 @@ def test_a_provider_having_a_bad_morning_does_not_sign_anybody_out(provider):
     state = build_state(
         provider, sign_in=provider.sign_in(transport=httpx.MockTransport(unreachable))
     )
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     client.cookies.set(console.SESSION_COOKIE, provider.id_token())
 
     response = client.get("/v1/enroll/requests")
@@ -368,7 +369,7 @@ def test_a_server_with_no_sign_in_configured_says_so_rather_than_pretending(
     provider,
 ):
     state = build_state(provider, sign_in=None)
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     assert client.get("/v1/session").json()["sign_in_configured"] is False
     assert client.get("/auth/signin").status_code == 503
@@ -444,7 +445,7 @@ def test_get_provision_qr_svg_is_read_only_with_embedding_headers(provider, tmp_
     headers, and refuses hands_free=true or role parameters."""
     apk, _cert = _fake_apk(tmp_path / "agent.apk")
     state = build_state(provider, agent_apk=str(apk))
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     sign_in_with(client, provider)
 
     plain = client.get("/v1/provision/qr.svg")
@@ -475,7 +476,7 @@ def test_post_provision_qr_enforces_csrf_and_audits_minted_code(
     and on same-origin mints one scanned code while logging the admin actor."""
     apk, _cert = _fake_apk(tmp_path / "agent.apk")
     state = build_state(provider, agent_apk=str(apk))
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     sign_in_with(client, provider)
     caplog.set_level(logging.INFO, logger="muster")
     caplog.clear()
@@ -2141,7 +2142,7 @@ def test_callback_with_malformed_sealed_flow_cookie_returns_403(provider, payloa
         provider,
         sign_in=provider.sign_in(clock=lambda: 1000.0, flow_seal=seal),
     )
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     sealed = seal.encrypt_at_time(json.dumps(payload).encode("utf-8"), 1000).decode()
     client.cookies.set(console.FLOW_COOKIE, sealed, path="/auth")
 
@@ -2167,7 +2168,7 @@ def test_non_object_token_response_refuses_callback_and_degrades_renewal(
             transport=_raw_token_body_transport(provider, raw_body)
         ),
     )
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
     started = client.get("/auth/signin", follow_redirects=False)
     code, flow = provider.redeem(started.headers["location"])
 
@@ -2228,7 +2229,7 @@ def test_jwks_unhashable_kid_does_not_500_session_or_renewal(provider, bad_kid):
     valid_entry = provider.jwks()["keys"][0]
     provider.jwks = lambda: {"keys": [{"kty": "RSA", "kid": bad_kid}, valid_entry]}
     state = build_state(provider)
-    client = TestClient(create_app(state))
+    client = pooled_client(state)
 
     client.cookies.set(console.SESSION_COOKIE, provider.id_token())
     active = client.get("/v1/session")
